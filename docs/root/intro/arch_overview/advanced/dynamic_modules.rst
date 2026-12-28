@@ -335,7 +335,8 @@ The library counts the usable size of every allocation made through ``operator n
 two batches of up to 64 KiB per thread slot, since the limit is checked against that sum, and a
 thread that exits returns its credit. A batch is 1/8192 of the limit, between 1 KiB and 64 KiB, and
 the library keeps 256 thread slots, so once each thread has freed memory under a limit, the idle
-credit is at most 32 MiB and at most a sixteenth of a limit of 8 MiB or more. Set the limit that
+credit is at most 32 MiB, at most a sixteenth of a limit of 8 MiB or more, and at most 512 KiB
+under a smaller limit. Set the limit that
 much above what the module uses. Before a limit is set, each live thread can hold up to two batches
 of 64 KiB, so a first limit set on a module that already runs needs up to 128 KiB more per live
 thread. It does not count memory that C libraries allocate with ``malloc``, memory that the module
@@ -346,10 +347,10 @@ effect, an allocation made under the previous one can hold the reserved bytes ab
 which can refuse an allocation that fits.
 
 A refused allocation throws ``std::bad_alloc``, or returns null from a ``std::nothrow`` form. An
-event hook that does not catch the exception fails as it does on any other exception, and the SDK
-logs the first, second, fourth and each later power of two ``std::bad_alloc`` that its hooks catch.
-An HTTP filter then fails closed as on any other exception, so a request headers hook that a
-refusal fails answers with a 500 reply. A refused allocation in a destructor, in a ``noexcept``
+event hook that does not catch the exception fails as it does on any other exception, as the C++
+SDK's error handling above describes, so a request headers hook of an HTTP filter that a refusal
+fails answers with a 500 reply unless the filter sent its own local reply. The SDK logs the first,
+second, fourth and each later power of two ``std::bad_alloc`` that its hooks catch. A refused allocation in a destructor, in a ``noexcept``
 function or on a thread that the module owns terminates the process, so such code does not allocate,
 or allocates only with a ``std::nothrow`` form and checks for null, which the standard containers do
 not do. The library logs the first refusal under each limit, and counts an allocation that the new
