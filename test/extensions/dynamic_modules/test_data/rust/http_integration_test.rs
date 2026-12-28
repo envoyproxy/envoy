@@ -1510,8 +1510,8 @@ const INJECTED_REQUEST_BODY: &[u8] = b"injected request body";
 const INJECTED_RESPONSE_BODY: &[u8] = b"injected response body";
 
 /// This gives a header-only request and a header-only response a body. Each headers hook returns
-/// ContinueAndDontEndStream and schedules an event, from which the filter injects the body with the
-/// end of the stream. An injection from inside a headers hook has to be dropped, so the filter
+/// `ContinueAndDontEndStream` and schedules an event, from which the filter injects the body with
+/// the end of the stream. An injection from inside a headers hook has to be dropped, so the filter
 /// injects from the events only when Envoy dropped both. The unit tests of the filter pin the drop
 /// itself.
 struct InjectBodyAfterHeadersFilter {
@@ -1581,10 +1581,10 @@ impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for InjectHeldBodyConfig {
   }
 }
 
-/// This holds every request body chunk with StopIterationNoBuffer and, once the body ends, injects
-/// it upper-cased from a scheduled event. An injection from inside the body hook has to be dropped,
-/// so only then does the filter upper-case the body and inject it from the event, and an allowed
-/// in-hook injection sends the body unchanged, which the test catches.
+/// This holds every request body chunk with `StopIterationNoBuffer` and, once the body ends,
+/// injects it upper-cased from a scheduled event. An injection from inside the body hook has to be
+/// dropped, so only then does the filter upper-case the body and inject it from the event, and an
+/// allowed in-hook injection sends the body unchanged, which the test catches.
 struct InjectHeldBodyFilter {
   scheduler: RefCell<Option<Box<dyn EnvoyHttpFilterScheduler>>>,
   held: RefCell<Vec<u8>>,

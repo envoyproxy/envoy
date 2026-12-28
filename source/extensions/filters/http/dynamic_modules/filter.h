@@ -383,15 +383,15 @@ private:
 
   // Set once the end of the direction left this filter, or the filter manager holds it at this
   // filter to send on later: when a headers or body callback that saw the end returns any status
-  // but ContinueAndDontEndStream or StopIterationNoBuffer, when a trailers callback lets the
+  // but `ContinueAndDontEndStream` or `StopIterationNoBuffer`, when a trailers callback lets the
   // trailers on, when a continue releases trailers this filter held, and when an injection ends the
   // direction. An injection after that would send data past the end of the stream, which the
   // filter manager drops on the request and passes to the codec on the response.
   bool request_end_passed_ = false;
   bool response_end_passed_ = false;
 
-  // Set when a headers hook returns ContinueAndDontEndStream on the end of the stream, or a body
-  // hook holds the chunk that ends it with StopIterationNoBuffer. The filter then holds the end of
+  // Set when a headers hook returns `ContinueAndDontEndStream` on the end of the stream, or a body
+  // hook holds the chunk that ends it with `StopIterationNoBuffer`. The filter then holds the end of
   // its direction, and only then may an injection end the stream. An injected end before the
   // stream's own end reaches the filter would leave the client's later frames behind the end, which
   // the filter manager asserts against.

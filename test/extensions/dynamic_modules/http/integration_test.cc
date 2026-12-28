@@ -1482,7 +1482,7 @@ TEST_P(DynamicModulesIntegrationTest, ContinueAfterAReplayedBodyStopsAgain) {
 }
 
 // A module gives a header-only request and a header-only response a body. Each headers hook returns
-// ContinueAndDontEndStream, and a scheduled event injects the body with the end of the stream, so
+// `ContinueAndDontEndStream`, and a scheduled event injects the body with the end of the stream, so
 // the upstream and the client see the headers without the end of the stream and then the body.
 // Without the injection the upstream never sees the end of the request, and the wait for it fails.
 TEST_P(DynamicModulesIntegrationTest, InjectBodyAfterContinueAndDontEndStream) {
@@ -1509,7 +1509,7 @@ TEST_P(DynamicModulesIntegrationTest, InjectBodyAfterContinueAndDontEndStream) {
   EXPECT_EQ("injected response body", response->body());
 }
 
-// A module holds the request body with StopIterationNoBuffer and injects it upper-cased from a
+// A module holds the request body with `StopIterationNoBuffer` and injects it upper-cased from a
 // scheduled event once the body ends, as a filter that transforms a body off its hooks does. Every
 // SDK's test module carries the filter, so this covers each SDK's inject call.
 TEST_P(DynamicModulesIntegrationTest, InjectHeldRequestBody) {

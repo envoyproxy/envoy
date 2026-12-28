@@ -5382,7 +5382,7 @@ void injectingStreamComplete(envoy_dynamic_module_type_http_filter_envoy_ptr fil
 
 } // namespace
 
-// A module that returns ContinueAndDontEndStream, or holds body data with StopIterationNoBuffer,
+// A module that returns `ContinueAndDontEndStream`, or holds body data with `StopIterationNoBuffer`,
 // ends or feeds the stream by injecting data from outside the filter chain.
 class DynamicModuleHttpFilterInjectTest : public testing::Test {
 public:
@@ -5414,7 +5414,7 @@ public:
     resetTestHookStatuses();
   }
 
-  // Ends both header-only directions with ContinueAndDontEndStream, as a module that adds a body
+  // Ends both header-only directions with `ContinueAndDontEndStream`, as a module that adds a body
   // does.
   void continueBothHeadersWithoutTheEnd() {
     test_request_headers_status =
@@ -5463,7 +5463,7 @@ public:
   TestResponseTrailerMapImpl response_trailers_{{"trailer", "value"}};
 };
 
-// The done signal: once the headers hooks returned ContinueAndDontEndStream, a scheduled event
+// The done signal: once the headers hooks returned `ContinueAndDontEndStream`, a scheduled event
 // injects each body with the end of the stream into the filters after this one.
 TEST_F(DynamicModuleHttpFilterInjectTest, ScheduledEventEndsTheStreamWithInjectedData) {
   continueBothHeadersWithoutTheEnd();
@@ -5476,7 +5476,7 @@ TEST_F(DynamicModuleHttpFilterInjectTest, ScheduledEventEndsTheStreamWithInjecte
   EXPECT_TRUE(g_inject_response_result);
 }
 
-// Data held with StopIterationNoBuffer goes on in pieces, and only the last ends the stream.
+// Data held with `StopIterationNoBuffer` goes on in pieces, and only the last ends the stream.
 TEST_F(DynamicModuleHttpFilterInjectTest, InjectsHeldBodyDataInPieces) {
   EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
   EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
@@ -5634,7 +5634,7 @@ TEST_F(DynamicModuleHttpFilterInjectTest, DisabledResponseHeadersHookCountsTheHe
       static_cast<void*>(filter_.get()), {"x", 1}, false));
 }
 
-// ContinueAndDontEndStream on headers that do not end the stream breaks its contract, and it does
+// `ContinueAndDontEndStream` on headers that do not end the stream breaks its contract, and it does
 // not let the module inject an end ahead of the body still to come.
 TEST_F(DynamicModuleHttpFilterInjectTest, ContinueAndDontEndStreamWithoutTheEndHoldsNoEnd) {
   expectNoInjection();
