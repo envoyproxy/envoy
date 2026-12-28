@@ -1133,8 +1133,9 @@ protected:
     // A clean upstream reset waiting for encoder filters to deliver the complete response.
     bool deferred_no_error_reset_{};
 
-    // Latched when end_stream enters the encoder chain from the response producer. Unlike
-    // observed_encode_end_stream_, partial data injection cannot clear this flag in legacy
+    // Latched when end_stream enters the encoder chain from an upstream response or a locally
+    // generated response sent through the filter chain. Unlike observed_encode_end_stream_,
+    // partial data injection cannot clear this flag in legacy
     // shared-buffer mode. Once the filter_manager_per_filter_buffer runtime guard and its legacy
     // path are removed, use observed_encode_end_stream_ instead and remove this latch.
     bool received_encode_end_stream_{};

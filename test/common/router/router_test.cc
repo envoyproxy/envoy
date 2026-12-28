@@ -9799,6 +9799,7 @@ TEST_P(RouterDeferredResetTest, BufferedUpstreamResponseDoesNotRemoveRequestTwic
   encoder.stream_.resetStream(Http::StreamResetReason::RemoteResetNoError);
   EXPECT_TRUE(watermark_callbacks_removed);
   EXPECT_FALSE(filter->callbacks_->upstreamCallbacks()->upstream().has_value());
+  EXPECT_FALSE(upstream_request->createPerTryTimeoutOnRequestComplete());
   EXPECT_FALSE(response_complete);
   EXPECT_FALSE(filters_destroyed);
   EXPECT_EQ(1, router_->upstreamRequests().size());
@@ -9808,6 +9809,136 @@ TEST_P(RouterDeferredResetTest, BufferedUpstreamResponseDoesNotRemoveRequestTwic
   EXPECT_TRUE(filters_destroyed);
   EXPECT_TRUE(router_->upstreamRequests().empty());
   router_->onDestroy();
+}
+
+class RouterDeferredResetTimerTest
+    : public RouterTest,
+      public testing::WithParamInterface<std::tuple<BufferedResponseEnd, bool>> {
+public:
+  ~RouterDeferredResetTimerTest() override {
+    // Requests can own timers on timer_dispatcher_, which must outlive their destruction.
+    router_->onDestroy();
+    callbacks_.dispatcher_.clearDeferredDeleteList();
+  }
+
+  void advancePastUpstreamDeadlines() {
+    test_time_.advanceTimeAndRun(std::chrono::seconds(2), *timer_dispatcher_,
+                                 Event::Dispatcher::RunType::NonBlock);
+  }
+
+  Api::ApiPtr timer_api_{Api::createApiForTest(test_time_.timeSystem())};
+  Event::DispatcherPtr timer_dispatcher_{timer_api_->allocateDispatcher("upstream_deadlines")};
+};
+
+INSTANTIATE_TEST_SUITE_P(ResponseEnd, RouterDeferredResetTimerTest,
+                         testing::Combine(testing::Values(BufferedResponseEnd::Headers,
+                                                          BufferedResponseEnd::Data,
+                                                          BufferedResponseEnd::Trailers),
+                                          testing::Bool()));
+
+TEST_P(RouterDeferredResetTimerTest, BufferedCleanResponseDrainsWithoutUpstreamTimeouts) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues({{"envoy.reloadable_features.filter_manager_defer_no_error_reset", "true"},
+                       {"envoy.reloadable_features.filter_manager_per_filter_buffer",
+                        std::get<1>(GetParam()) ? "true" : "false"}});
+  const auto response_end = std::get<0>(GetParam());
+  ON_CALL(callbacks_.route_->route_entry_, timeout())
+      .WillByDefault(Return(std::chrono::milliseconds(0)));
+  callbacks_.route_->route_entry_.retry_policy_->per_try_timeout_ = std::chrono::milliseconds(100);
+  callbacks_.route_->route_entry_.retry_policy_->per_try_idle_timeout_ =
+      std::chrono::milliseconds(100);
+  setUpstreamMaxStreamDuration(1000);
+  uint32_t timers_created = 0;
+  EXPECT_CALL(callbacks_.dispatcher_, createTimer_(_)).WillRepeatedly([&](Event::TimerCb callback) {
+    ++timers_created;
+    return timer_dispatcher_->createTimer(std::move(callback)).release();
+  });
+
+  auto filter = std::make_shared<testing::StrictMock<Http::MockStreamEncoderFilter>>();
+  EXPECT_CALL(*filter, setEncoderFilterCallbacks(_));
+  EXPECT_CALL(*filter, encodeComplete());
+  EXPECT_CALL(*filter, onDestroy());
+  EXPECT_CALL(*cm_.thread_local_cluster_.cluster_.info_, createFilterChain(_))
+      .WillOnce([&](Http::FilterChainFactoryCallbacks& callbacks) {
+        callbacks.addStreamEncoderFilter(filter);
+        callbacks.addStreamDecoderFilter(std::make_shared<UpstreamCodecFilter>());
+        return true;
+      });
+  NiceMock<Http::MockRequestEncoder> encoder;
+  Http::ResponseDecoder* response_decoder = nullptr;
+  expectNewStreamWithImmediateEncoder(encoder, &response_decoder, Http::Protocol::Http2);
+  EXPECT_CALL(callbacks_, addDownstreamWatermarkCallbacks(_));
+  EXPECT_CALL(callbacks_, removeDownstreamWatermarkCallbacks(_));
+  EXPECT_CALL(callbacks_, resetStream(_, _)).Times(0);
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
+                        std::optional<uint64_t>(std::nullopt)));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginTimeout, _))
+      .Times(0);
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  EXPECT_EQ(3, timers_created);
+
+  bool response_complete = false;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(testing::Ne(Upstream::Outlier::Result::LocalOriginTimeout),
+                        std::optional<uint64_t>(200)));
+  if (response_end == BufferedResponseEnd::Headers) {
+    EXPECT_CALL(*filter, encodeHeaders(_, true))
+        .WillOnce(Return(Http::FilterHeadersStatus::StopIteration));
+    EXPECT_CALL(callbacks_, encodeHeaders_(_, true)).WillOnce([&] { response_complete = true; });
+  } else {
+    EXPECT_CALL(*filter, encodeHeaders(_, false))
+        .WillOnce(Return(Http::FilterHeadersStatus::Continue));
+    EXPECT_CALL(callbacks_, encodeHeaders_(_, false));
+  }
+  response_decoder->decodeHeaders(std::make_unique<Http::TestResponseHeaderMapImpl>(
+                                      Http::TestResponseHeaderMapImpl{{":status", "200"}}),
+                                  response_end == BufferedResponseEnd::Headers);
+
+  Buffer::OwnedImpl held_data;
+  if (response_end == BufferedResponseEnd::Data) {
+    EXPECT_CALL(*filter, encodeData(_, true)).WillOnce([&](Buffer::Instance& data, bool) {
+      held_data.move(data);
+      return Http::FilterDataStatus::StopIterationNoBuffer;
+    });
+    Buffer::OwnedImpl data("buffered response");
+    response_decoder->decodeData(data, true);
+  } else if (response_end == BufferedResponseEnd::Trailers) {
+    EXPECT_CALL(*filter, encodeTrailers(_))
+        .WillOnce(Return(Http::FilterTrailersStatus::StopIteration));
+    EXPECT_CALL(callbacks_, encodeTrailers_(ContainsHeader("trailer", "value"))).WillOnce([&] {
+      response_complete = true;
+    });
+    response_decoder->decodeTrailers(std::make_unique<Http::TestResponseTrailerMapImpl>(
+        Http::TestResponseTrailerMapImpl{{"trailer", "value"}}));
+  }
+  encoder.stream_.resetStream(Http::StreamResetReason::RemoteResetNoError);
+  advancePastUpstreamDeadlines();
+  EXPECT_FALSE(response_complete);
+  ASSERT_EQ(1, router_->upstreamRequests().size());
+
+  if (response_end == BufferedResponseEnd::Data) {
+    EXPECT_CALL(callbacks_, encodeData(BufferString("buffered "), false));
+    Buffer::OwnedImpl chunk;
+    chunk.move(held_data, 9);
+    filter->callbacks_->injectEncodedDataToFilterChain(chunk, false);
+    // Partial delivery must not re-arm the idle timer while the final data is still held.
+    advancePastUpstreamDeadlines();
+    ASSERT_EQ(1, router_->upstreamRequests().size());
+    EXPECT_CALL(callbacks_, encodeData(BufferString("response"), true)).WillOnce([&] {
+      response_complete = true;
+    });
+    filter->callbacks_->injectEncodedDataToFilterChain(held_data, true);
+  } else {
+    filter->callbacks_->continueEncoding();
+  }
+  EXPECT_TRUE(response_complete);
+  EXPECT_TRUE(router_->upstreamRequests().empty());
+  EXPECT_EQ(3, timers_created);
+  EXPECT_EQ(0, cm_.thread_local_cluster_.conn_pool_.host_->stats().rq_timeout_.value());
 }
 
 class CustomRetryStateTestPolicy : public TestRetryPolicy {

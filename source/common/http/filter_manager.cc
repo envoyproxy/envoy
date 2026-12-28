@@ -2039,6 +2039,8 @@ void FilterManager::maybeEndEncode(bool end_stream) {
   if (end_stream) {
     ASSERT(!state_.encoder_filter_chain_complete_);
     state_.encoder_filter_chain_complete_ = true;
+    // A direct local reply can also finish encoding while the original response is held. Apply
+    // the deferred reset after that replacement response reaches the codec as well.
     if (state_.deferred_no_error_reset_) {
       state_.deferred_no_error_reset_ = false;
       resetStream(StreamResetReason::RemoteResetNoError, "");

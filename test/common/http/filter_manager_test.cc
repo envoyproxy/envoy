@@ -5206,6 +5206,37 @@ TEST_P(FilterManagerDeferredResetTest, CleanResetWaitsForResponseTrailers) {
   filter_manager_->destroyFilters();
 }
 
+TEST_P(FilterManagerDeferredResetTest, DirectLocalReplyCompletesBeforeDeferredCleanReset) {
+  EncoderTrailerChain chain = setupEncoderTrailerChain(
+      /*with_middle_filter=*/false, FilterHeadersStatus::Continue,
+      FilterHeadersStatus::StopIteration, /*request_end_stream=*/false);
+  EXPECT_CALL(*chain.first_filter, encodeData(_, true))
+      .WillOnce(Return(FilterDataStatus::StopIterationAndBuffer));
+  Buffer::OwnedImpl payload("held upstream response");
+  chain.router_filter->callbacks_->encodeData(payload, true);
+
+  EXPECT_CALL(filter_manager_callbacks_, resetStream(StreamResetReason::RemoteResetNoError, ""))
+      .Times(deferReset() ? 0 : 1);
+  chain.router_filter->callbacks_->resetStream(StreamResetReason::RemoteResetNoError, "");
+  testing::Mock::VerifyAndClearExpectations(&filter_manager_callbacks_);
+
+  EXPECT_CALL(filter_manager_callbacks_, endStream()).Times(0);
+  if (deferReset()) {
+    InSequence sequence;
+    EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(ContainsHeader(":status", "502"), false));
+    EXPECT_CALL(filter_manager_callbacks_, encodeData(BufferString("replacement response"), true));
+    EXPECT_CALL(filter_manager_callbacks_, resetStream(StreamResetReason::RemoteResetNoError, ""));
+  } else {
+    // A reset already propagated with the guard off, so a subsequent local reply is ignored.
+    EXPECT_CALL(filter_manager_callbacks_, encodeHeaders(_, _)).Times(0);
+    EXPECT_CALL(filter_manager_callbacks_, encodeData(_, _)).Times(0);
+    EXPECT_CALL(filter_manager_callbacks_, resetStream(_, _)).Times(0);
+  }
+  chain.first_filter->callbacks_->sendLocalReply(Code::BadGateway, "replacement response", nullptr,
+                                                 std::nullopt, "replacement_while_draining");
+  filter_manager_->destroyFilters();
+}
+
 TEST_P(FilterManagerDeferredResetTest, ErrorResetDoesNotWaitForResponse) {
   EncoderTrailerChain chain = setupEncoderTrailerChain(/*with_middle_filter=*/false);
   EXPECT_CALL(*chain.first_filter, encodeData(_, true))
