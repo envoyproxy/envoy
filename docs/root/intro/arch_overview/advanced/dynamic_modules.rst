@@ -337,14 +337,17 @@ two batches of up to 64 KiB per thread slot, since the limit is checked against 
 thread that exits returns its credit. A batch is 1/8192 of the limit, between 1 KiB and 64 KiB, and
 the library keeps 256 thread slots, so once each thread has freed memory under a limit, the idle
 credit is at most 32 MiB, at most a sixteenth of a limit of 8 MiB or more, and at most 512 KiB under
-a smaller limit. Set the limit that much above what the module uses. Before a limit is set, each
-live thread can hold up to two batches of 64 KiB, so a first limit set on a module that already runs
-needs up to 128 KiB more per live thread. It does not count memory that C libraries allocate with
-``malloc``, memory that the module maps with ``mmap``, or memory that Envoy holds for the module.
-Apart from the rules above for modules loaded globally, a module accepts a limit at or above the
-current one, the removal of the limit, and a stricter limit when the reserved bytes fit under it.
-While a stricter limit takes effect, an allocation made under the previous one can hold the reserved
-bytes above it for a moment, which can refuse an allocation that fits.
+a smaller limit. Set the limit that much above what the module uses. An allocation whose usable size
+is above two batches, which is 1/4096 of the limit and at most 128 KiB, takes its credit from the
+pool that every thread shares and returns it on its free, each an atomic operation on one cache line
+that every thread contends on, so under a limit below 64 MiB an allocation of 16 KiB does. Before a
+limit is set, each live thread can hold up to two batches of 64 KiB, so a first limit set on a
+module that already runs needs up to 128 KiB more per live thread. It does not count memory that C
+libraries allocate with ``malloc``, memory that the module maps with ``mmap``, or memory that Envoy
+holds for the module. Apart from the rules above for modules loaded globally, a module accepts a
+limit at or above the current one, the removal of the limit, and a stricter limit when the reserved
+bytes fit under it. While a stricter limit takes effect, an allocation made under the previous one
+can hold the reserved bytes above it for a moment, which can refuse an allocation that fits.
 
 A refused allocation throws ``std::bad_alloc``, or returns null from a ``std::nothrow`` form. An
 event hook that does not catch the exception fails as it does on any other exception, as the C++
