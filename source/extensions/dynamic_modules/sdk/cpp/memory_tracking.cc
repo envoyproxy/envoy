@@ -29,6 +29,9 @@
 // this library exports envoy_dynamic_module_on_program_get_memory_usage and
 // envoy_dynamic_module_on_program_set_memory_limit. A module that does not link it exports neither,
 // so Envoy reports no memory for it and fails every load whose configuration requests a limit.
+// Envoy looks the hooks up through the handle of the module, which also finds them in a shared
+// object that the module depends on, so link the library into the module itself and into no shared
+// object that a module depends on.
 //
 // The module must reach this operator new and its own virtual tables, and Envoy may export its own.
 // The library therefore links the module with -Wl,-Bsymbolic, and a module that lacks it, or that

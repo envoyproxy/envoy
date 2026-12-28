@@ -306,7 +306,9 @@ allocation aborts the process unless the module allocates with a fallible API su
 A module built with the C++ SDK reports these statistics and enforces the limit when it links
 ``//source/extensions/dynamic_modules/sdk/cpp:memory_tracking``. The library replaces the global
 ``operator new`` and ``operator delete`` of the module and implements both event hooks, and a module
-that does not link it implements neither. The module must reach that ``operator new`` and its own
+that does not link it implements neither. Envoy looks the hooks up through the handle of the module,
+which also finds them in a shared object that the module depends on, so a shared object that a
+module depends on does not link the library. The module must reach that ``operator new`` and its own
 vtables even when Envoy exports its own, so the library links the module with ``-Wl,-Bsymbolic``,
 along with ``-Wl,-z,nodelete``, ``-ldl`` and ``-pthread``. A module built outside Bazel passes
 ``-Wl,-Bsymbolic``, ``-ldl`` and ``-pthread`` itself, and the library keeps the module loaded
