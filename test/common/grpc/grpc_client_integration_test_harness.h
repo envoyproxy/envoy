@@ -320,7 +320,8 @@ using HelloworldRequestPtr = std::unique_ptr<HelloworldRequest>;
 template <class TimeSystemVariant> class GrpcClientIntegrationTestBase {
 public:
   GrpcClientIntegrationTestBase()
-      : method_descriptor_(helloworld::Greeter::descriptor()->FindMethodByName("SayHello")),
+      : method_descriptor_(Protobuf::DescriptorPool::generated_pool()->FindMethodByName(
+            "helloworld.Greeter.SayHello")),
         api_(Api::createApiForTest(stats_store_, time_system_)),
         dispatcher_(api_->allocateDispatcher("test_thread")),
         http_context_(stats_store_.symbolTable()), router_context_(stats_store_.symbolTable()) {

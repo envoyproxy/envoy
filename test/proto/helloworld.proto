@@ -1,6 +1,5 @@
 syntax = "proto3";
 
-option cc_generic_services = true;
 option java_package = "io.grpc.examples.helloworld";
 option java_outer_classname = "HelloWorldProto";
 

@@ -26,7 +26,8 @@ namespace {
 class EnvoyAsyncClientImplTest : public testing::Test {
 public:
   EnvoyAsyncClientImplTest()
-      : method_descriptor_(helloworld::Greeter::descriptor()->FindMethodByName("SayHello")) {
+      : method_descriptor_(Protobuf::DescriptorPool::generated_pool()->FindMethodByName(
+            "helloworld.Greeter.SayHello")) {
 
     config.mutable_envoy_grpc()->set_cluster_name("test_cluster");
 
