@@ -452,12 +452,12 @@ filter chain and never sheds there, as no upstream filter does.
 
 The filter answers a shed stream from the first of its request headers, body or trailers hooks that
 runs, or from its response headers, body or trailers hooks for a response with the
-``via_upstream`` response code details, which the router sets, as does a filter that fetches the
-response from the upstream itself. A filter that a composite filter creates late, or whose other
-delegated filter holds the headers, can see a later hook first. An answer on the response path
-replaces a response that the upstream already produced, and an answer after the response started
-resets the stream instead. Any other response, such as a local reply of another filter or of the
-connection manager, or a cache hit, passes through unchanged.
+``via_upstream`` response code details, which the router sets on a response from the upstream. A
+filter that a composite filter creates late, or whose other delegated filter holds the headers, can
+see a later hook first. An answer on the response path replaces a response that the upstream
+already produced, and an answer after the response started resets the stream instead. Any other
+response, such as a local reply of another filter or of the connection manager, or a response that
+another filter sends with response code details of its own, passes through unchanged.
 
 The filter's ``503`` carries the ``OM``
 :ref:`response flag <config_access_log_format_response_flags>` and the ``overload``
