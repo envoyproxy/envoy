@@ -257,9 +257,8 @@ TEST_F(HboneHttpPoolTest, DrainingTunnelIsDiscardedWhenRetryIsAvailable) {
   EXPECT_CALL(*upstream, resetStream());
   StrictMock<Network::MockConnection> connection;
   EXPECT_CALL(connection, connectionInfoProvider());
-  EXPECT_CALL(callbacks_,
-              onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
-                            PeerDrainingReason, host_));
+  EXPECT_CALL(callbacks_, onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                        PeerDrainingReason, host_));
   adapter_callbacks_->onPoolReady(std::move(upstream), host_, connection.connectionInfoProvider(),
                                   upstream_info_, Http::Protocol::Http11);
   run();
@@ -297,9 +296,8 @@ TEST_F(HboneHttpPoolTest, DrainingHttp2TunnelIsDecidedPerRequest) {
   expectRetryState(1, 1);
   auto discarded = std::make_unique<StrictMock<MockHttpUpstream>>();
   EXPECT_CALL(*discarded, resetStream());
-  EXPECT_CALL(callbacks_,
-              onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
-                            PeerDrainingReason, host_));
+  EXPECT_CALL(callbacks_, onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                        PeerDrainingReason, host_));
   adapter_callbacks_->onPoolReady(std::move(discarded), host_, connection.connectionInfoProvider(),
                                   upstream_info_, Http::Protocol::Http2);
   // The strict mock verifies that the first request's stream was not touched.
@@ -407,9 +405,8 @@ TEST_F(HboneHttpPoolTest, DrainingTunnelIsDiscardedWithinRouteRetryBuffer) {
   EXPECT_CALL(*upstream, resetStream());
   StrictMock<Network::MockConnection> connection;
   EXPECT_CALL(connection, connectionInfoProvider());
-  EXPECT_CALL(callbacks_,
-              onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
-                            PeerDrainingReason, host_));
+  EXPECT_CALL(callbacks_, onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                        PeerDrainingReason, host_));
   adapter_callbacks_->onPoolReady(std::move(upstream), host_, connection.connectionInfoProvider(),
                                   upstream_info_, Http::Protocol::Http11);
   run();

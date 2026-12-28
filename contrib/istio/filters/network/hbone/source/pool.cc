@@ -69,10 +69,9 @@ public:
                    Upstream::HostDescriptionConstSharedPtr host,
                    const Network::ConnectionInfoProvider& address_provider,
                    StreamInfo::StreamInfo& info, std::optional<Http::Protocol> protocol) override {
-    const auto* state =
-        discard_draining_tunnels_
-            ? info.filterState()->getDataReadOnly<ConnectState>(ConnectState::Key)
-            : nullptr;
+    const auto* state = discard_draining_tunnels_
+                            ? info.filterState()->getDataReadOnly<ConnectState>(ConnectState::Key)
+                            : nullptr;
     if (state != nullptr && state->peerDraining() && retryAvailable()) {
       // Nothing has been encoded on this upstream. Release it and report a connection
       // failure so that the router selects another host.
@@ -380,9 +379,8 @@ Router::GenericConnPoolPtr HttpPoolFactory::createGenericConnPool(
     return inner;
   }
   const auto* pool_config = dynamic_cast<const PoolConfig*>(&config);
-  return std::make_unique<HttpPool>(std::move(inner), *router,
-                                    pool_config != nullptr &&
-                                        pool_config->discard_draining_tunnels());
+  return std::make_unique<HttpPool>(
+      std::move(inner), *router, pool_config != nullptr && pool_config->discard_draining_tunnels());
 }
 
 TcpProxy::GenericConnPoolPtr TcpPoolFactory::createGenericConnPool(
