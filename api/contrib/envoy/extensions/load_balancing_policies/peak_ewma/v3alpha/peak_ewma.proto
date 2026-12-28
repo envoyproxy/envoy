@@ -69,7 +69,8 @@ message PeakEwma {
   // records into the same buffer of a host. This bounds memory usage while allowing burst traffic
   // handling.
   //
-  // Buffer capacity formula: max_samples_per_host / aggregation_interval = RPS capacity per host
+  // Buffer capacity formula: max_samples_per_host / aggregation_interval = attempts per second per
+  // host
   // Memory formula: max_samples_per_host × num_hosts × 16 bytes
   //
   // If not specified, defaults to 1,000 samples per host. It must be greater than 0.

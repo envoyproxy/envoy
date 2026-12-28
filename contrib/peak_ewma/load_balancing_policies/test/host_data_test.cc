@@ -42,8 +42,8 @@ TEST_F(HostDataTest, UpstreamRequestResultWithoutResponseRecordsNoSample) {
   EXPECT_EQ(host_data_.getNewSampleRange().second, 0);
 }
 
-// A response whose latency is not positive, such as one timed from a 1xx that arrived before the
-// whole request was sent, takes no slot of the ring.
+// A response whose latency is not positive, as when the clock did not advance between the request
+// and the response, takes no slot of the ring.
 TEST_F(HostDataTest, UpstreamRequestResultWithNonPositiveLatencyRecordsNoSample) {
   time_system_.setMonotonicTime(MonotonicTime(std::chrono::seconds(5)));
 

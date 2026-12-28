@@ -41,7 +41,8 @@ does not send as HTTP requests, such as plain TCP proxy connections.
   Peak EWMA considers latency and load when making routing decisions. It does **not** handle
   unhealthy hosts or error responses directly. This is especially critical because upstream hosts
   that fast-fail (return errors quickly) may appear to have low latency, causing Peak EWMA to send
-  them a greater proportion of traffic — exactly the opposite of what you want.
+  them a greater proportion of traffic — exactly the opposite of what you want. Retried attempts
+  count too, so each fast error on a retry also lowers the host's latency.
 
   Always configure Envoy's :ref:`health checking <arch_overview_health_checking>` and
   :ref:`outlier detection <arch_overview_outlier_detection>` to automatically remove failing
@@ -95,7 +96,7 @@ Peak EWMA supports the following configuration parameters:
   Ring buffer size per host for RTT samples, shared by every thread. Larger values handle
   traffic bursts better but consume more memory. It must be greater than 0.
 
-  Buffer capacity = max_samples_per_host / aggregation_interval = RPS capacity per host.
+  Buffer capacity = max_samples_per_host / aggregation_interval = attempts per second per host.
 
 **default_rtt** (``google.protobuf.Duration``, default: 10ms)
   Baseline RTT for cost calculations when no measurements are available yet. Should
@@ -120,17 +121,17 @@ Example configuration
 Statistics
 ----------
 
-The Peak EWMA load balancer outputs statistics in the ``cluster.<cluster_name>.peak_ewma.`` namespace.
+The Peak EWMA load balancer outputs per-host gauges in the
+``cluster.<cluster_name>.peak_ewma.<host_address>.`` namespace. A worker sets them when it folds the
+recorded RTT samples while selecting a host, and each holds a whole number.
 
 .. csv-table::
   :header: Name, Type, Description
   :widths: 1, 1, 2
 
-  samples_recorded, Counter, Total RTT samples recorded across all hosts
-  samples_dropped, Counter, Samples dropped due to buffer overflow
-  ewma_calculations, Counter, Number of EWMA calculations performed
-  hosts_with_data, Gauge, Number of hosts with available EWMA data
-  aggregation_cycles, Counter, Number of aggregation timer cycles executed
+  ewma_rtt_ms, Gauge, The host's RTT EWMA in milliseconds
+  active_requests, Gauge, The host's active requests
+  cost, Gauge, The cost the host is selected by
 
 Performance Characteristics
 ---------------------------
@@ -139,7 +140,8 @@ Peak EWMA provides the following performance characteristics:
 
 * **Selection complexity**: O(1) per request using Power of Two Choices algorithm
 * **Memory usage**: Configurable via ``max_samples_per_host`` parameter
-* **CPU overhead**: Minimal during request processing, periodic aggregation every 100ms
+* **CPU overhead**: Minimal during request processing, with each worker folding the recorded
+  samples while selecting a host once ``aggregation_interval`` has elapsed
 
 The load balancer maintains constant selection time regardless of cluster size.
 
