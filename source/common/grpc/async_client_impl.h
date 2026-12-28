@@ -104,8 +104,10 @@ public:
 
   void removeWatermarkCallbacks() override {
     if (options_.sidestream_watermark_callbacks != nullptr) {
-      stream_->removeWatermarkCallbacks();
       options_.sidestream_watermark_callbacks = nullptr;
+      if (stream_ != nullptr) {
+        stream_->removeWatermarkCallbacks();
+      }
     }
   }
 
