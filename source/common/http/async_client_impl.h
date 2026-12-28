@@ -352,6 +352,7 @@ public:
   OptRef<AsyncClient::RequestContext> context() const final {
     return makeOptRefFromPtr(context_.get());
   }
+  OptRef<const StreamInfo::StreamInfo> asyncStreamInfo() const final { return streamInfo(); }
 
 protected:
   AsyncRequestSharedImpl(AsyncClientImpl& parent, AsyncClient::Callbacks& callbacks,

@@ -159,6 +159,7 @@ ClientConfig::ClientConfig(const envoy::extensions::filters::http::ext_authz::v3
       path_prefix_(THROW_OR_RETURN_VALUE(validatePathPrefix(path_prefix), std::string)),
       path_override_(THROW_OR_RETURN_VALUE(
           validatePathOverride(config.http_service().path_override()), std::string)),
+      propagate_error_response_(config.http_service().propagate_error_response()),
       tracing_name_(fmt::format("async {} egress", config.http_service().server_uri().cluster())),
       request_headers_parser_(THROW_OR_RETURN_VALUE(
           Router::HeaderParser::configure(
@@ -195,6 +196,7 @@ ClientConfig::ClientConfig(
           THROW_OR_RETURN_VALUE(validatePathPrefix(http_service.path_prefix()), std::string)),
       path_override_(
           THROW_OR_RETURN_VALUE(validatePathOverride(http_service.path_override()), std::string)),
+      propagate_error_response_(http_service.propagate_error_response()),
       tracing_name_(fmt::format("async {} egress", http_service.server_uri().cluster())),
       request_headers_parser_(THROW_OR_RETURN_VALUE(
           Router::HeaderParser::configure(
@@ -367,11 +369,23 @@ void RawHttpClientImpl::check(RequestCallbacks& callbacks,
   }
 }
 
-void RawHttpClientImpl::onSuccess(const Http::AsyncClient::Request&,
+void RawHttpClientImpl::onSuccess(const Http::AsyncClient::Request& request,
                                   Http::ResponseMessagePtr&& message) {
   RequestCallbacks* callbacks = callbacks_;
   callbacks_ = nullptr;
-  callbacks->onComplete(toResponse(std::move(message)));
+  callbacks->onComplete(toResponse(std::move(message), request));
+}
+
+bool RawHttpClientImpl::propagateErrorResponse(const Http::AsyncClient::Request& request) const {
+  // Only a response the authorization server sent is propagated. A local reply, such as the
+  // router's reply to a timeout or a connection failure, stays a bare error, which the filter
+  // answers with status_on_error or allows under failure_mode_allow.
+  if (!config_->propagateErrorResponse()) {
+    return false;
+  }
+  const auto request_stream_info = request.asyncStreamInfo();
+  return request_stream_info.has_value() && request_stream_info->responseCodeDetails() ==
+                                                StreamInfo::ResponseCodeDetails::get().ViaUpstream;
 }
 
 void RawHttpClientImpl::onFailure(const Http::AsyncClient::Request&,
@@ -396,13 +410,16 @@ void RawHttpClientImpl::onBeforeFinalizeUpstreamSpan(
   }
 }
 
-ResponsePtr RawHttpClientImpl::toResponse(Http::ResponseMessagePtr message) {
+ResponsePtr RawHttpClientImpl::toResponse(Http::ResponseMessagePtr message,
+                                          const Http::AsyncClient::Request& request) {
   const uint64_t status_code = Http::Utility::getResponseStatus(message->headers());
+  const bool is_5xx = Http::CodeUtility::is5xx(status_code);
 
   // Set an error status if the call to the authorization server returns any of the 5xx HTTP error
-  // codes. A Forbidden response is sent to the client if the filter has not been configured with
-  // failure_mode_allow.
-  if (Http::CodeUtility::is5xx(status_code)) {
+  // codes. Unless the error response is propagated, it carries no status code, body or headers,
+  // so the filter answers with status_on_error, or allows the request when it has been configured
+  // with failure_mode_allow.
+  if (is_5xx && !propagateErrorResponse(request)) {
     return errorResponse();
   }
 
@@ -456,16 +473,17 @@ ResponsePtr RawHttpClientImpl::toResponse(Http::ResponseMessagePtr message) {
     return std::move(ok.response_);
   }
 
-  // Create a Denied authorization response.
-  // For denied responses, only headers_to_set which is populated by the first matcher is
-  // used by the ext_authz filter when sending the local reply. The headers_to_add and
+  // Create a Denied authorization response, or an Error response that carries the authorization
+  // server's 5xx status, body and allowed client headers when propagate_error_response is set.
+  // For both, only headers_to_set which is populated by the first matcher is used by the
+  // ext_authz filter when sending the local reply. The headers_to_add and
   // response_headers_to_add fields are not used, so we pass a never-matching matcher.
   SuccessResponse denied{message->headers(),
                          config_->clientHeaderMatchers(),
                          neverMatchingMatcher(),
                          neverMatchingMatcher(),
                          config_->dynamicMetadataMatchers(),
-                         Response{CheckStatus::Denied,
+                         Response{is_5xx ? CheckStatus::Error : CheckStatus::Denied,
                                   UnsafeHeaderVector{},
                                   UnsafeHeaderVector{},
                                   UnsafeHeaderVector{},

@@ -59,9 +59,12 @@ message ExtAuthz {
   //   the authorization service has failed, or if the authorization service has returned an HTTP 5xx
   //   error.
   //
-  // * When set to ``false``, the filter will ``reject`` client requests and return ``Forbidden``
+  // * When set to ``false``, the filter will ``reject`` client requests and return
+  //   :ref:`status_on_error <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.status_on_error>`
   //   if communication with the authorization service has failed, or if the authorization service
-  //   has returned an HTTP 5xx error.
+  //   has returned an HTTP 5xx error. With :ref:`propagate_error_response
+  //   <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.HttpService.propagate_error_response>`
+  //   set, an HTTP 5xx error keeps its own status.
   //
   // Errors can always be tracked in the :ref:`stats <config_http_filters_ext_authz_stats>`.
   //
@@ -137,7 +140,10 @@ message ExtAuthz {
   // Sets the HTTP status that is returned to the client when the authorization server returns an error
   // or cannot be reached.
   //
-  // The default status is ``HTTP 403 Forbidden``.
+  // The default status is ``HTTP 403 Forbidden``. A ``5xx`` response from an HTTP authorization
+  // server keeps its own status when :ref:`propagate_error_response
+  // <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.HttpService.propagate_error_response>`
+  // is set.
   type.v3.HttpStatus status_on_error = 7;
 
   // When set to ``true``, the filter will check the :ref:`ext_authz response
@@ -402,7 +408,8 @@ message ExtAuthz {
   bool emit_filter_state_stats = 29;
 
   // Sets the maximum size (in bytes) of the response body that the filter will send downstream
-  // when a request is denied by the external authorization service.
+  // when a request is denied by the external authorization service, or when the service's error
+  // response carries a body.
   //
   // If the authorization server returns a response body larger than this configured limit,
   // the body will be truncated to ``max_denied_response_body_bytes`` before being sent to the
@@ -558,7 +565,7 @@ message BufferSettings {
 // metadata as well as body may be added to the client's response. See :ref:`allowed_client_headers
 // <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.AuthorizationResponse.allowed_client_headers>`
 // for details.
-// [#next-free-field: 11]
+// [#next-free-field: 12]
 message HttpService {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.filter.http.ext_authz.v2.HttpService";
@@ -588,6 +595,41 @@ message HttpService {
   // .. note::
   //   When this field is set, the ``ext_authz`` filter will buffer the request body for retry purposes.
   config.core.v3.RetryPolicy retry_policy = 9;
+
+  // When set to ``true``, a ``5xx`` response that the authorization server sent is sent to the client
+  // with the server's status code, its body and the headers that :ref:`allowed_client_headers
+  // <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.AuthorizationResponse.allowed_client_headers>`
+  // selects, as the gRPC service does for a :ref:`CheckResponse.error_response
+  // <envoy_v3_api_field_service.auth.v3.CheckResponse.error_response>`. The headers that
+  // :ref:`dynamic_metadata_from_headers
+  // <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.AuthorizationResponse.dynamic_metadata_from_headers>`
+  // selects are emitted as dynamic metadata, also when the request is then allowed. The check still
+  // counts as an error, so
+  // :ref:`failure_mode_allow
+  // <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.failure_mode_allow>` still
+  // allows the request and :ref:`max_denied_response_body_bytes
+  // <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.max_denied_response_body_bytes>`
+  // still truncates the body.
+  //
+  // A call that Envoy itself fails, such as a timeout, a connection failure or no healthy host, has no
+  // response from upstream, so it gets :ref:`status_on_error
+  // <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.status_on_error>` whatever
+  // this field says. A ``5xx`` from a proxy or load balancer between Envoy and the authorization
+  // server is an upstream response, so it is propagated as the server's own.
+  //
+  // When set to ``false``, the default, every ``5xx`` gets ``status_on_error`` with an empty body, or
+  // is allowed under ``failure_mode_allow``.
+  //
+  // .. attention::
+  //
+  //   The authorization server's error body and the selected headers reach the client unchanged,
+  //   and when ``allowed_client_headers`` is not set, that is every header but ``Host``. Enable this
+  //   only when the ``5xx`` responses of the authorization server, and of any proxy in front of it,
+  //   hold nothing the client should not see.
+  //
+  //   Clients that saw ``status_on_error``, ``403`` by default, now see the server's ``5xx``, which
+  //   they and any proxy in front of Envoy may retry or count as an upstream failure.
+  bool propagate_error_response = 11;
 }
 
 message AuthorizationRequest {

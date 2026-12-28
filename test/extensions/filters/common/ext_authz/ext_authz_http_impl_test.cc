@@ -209,6 +209,51 @@ public:
   Tracing::MockSpan parent_span_;
   Tracing::MockSpan child_span_;
   NiceMock<StreamInfo::MockStreamInfo> stream_info_;
+
+  // The stream info of the request to the authorization server, whose response code details tell
+  // a response the authorization server sent from a local reply.
+  void setResponseCodeDetails(absl::string_view details) {
+    request_stream_info_.setResponseCodeDetails(details);
+    ON_CALL(async_request_, asyncStreamInfo())
+        .WillByDefault(Return(OptRef<const StreamInfo::StreamInfo>(request_stream_info_)));
+  }
+
+  void initializePropagateErrorResponse() {
+    initialize(R"EOF(
+    http_service:
+      server_uri:
+        uri: "ext_authz:9000"
+        cluster: "ext_authz"
+        timeout: 0.25s
+      propagate_error_response: true
+      authorization_response:
+        allowed_client_headers:
+          patterns:
+          - exact: "x-error-detail"
+            ignore_case: true
+          - exact: "x-envoy-auth-headers-to-remove"
+            ignore_case: true
+        dynamic_metadata_from_headers:
+          patterns:
+          - exact: "x-metadata"
+            ignore_case: true
+    )EOF");
+  }
+
+  Http::ResponseMessagePtr makePropagatedErrorResponse() {
+    return TestCommon::makeMessageResponse(
+        TestCommon::makeHeaderValueOption({
+            {":status", "503", false},
+            {"x-error-detail", "backend down", false},
+            {"x-metadata", "meta", false},
+            {"x-not-allowed", "internal", false},
+            {"x-envoy-auth-headers-to-remove", "x-error-detail", false},
+        }),
+        propagated_body_);
+  }
+
+  NiceMock<StreamInfo::MockStreamInfo> request_stream_info_;
+  const std::string propagated_body_{"authorization backend unavailable"};
 };
 
 // Verify ClientConfig could be built directly from HttpService and that the
@@ -229,8 +274,28 @@ TEST_F(ExtAuthzHttpClientTest, ClientConfigFromHttpService) {
   EXPECT_EQ(cfg->cluster(), "ext_authz");
   EXPECT_EQ(cfg->pathPrefix(), "/prefix");
   EXPECT_TRUE(cfg->pathOverride().empty());
+  EXPECT_FALSE(cfg->propagateErrorResponse());
   EXPECT_EQ(cfg->timeout(), std::chrono::milliseconds{123});
   EXPECT_TRUE(cfg->encodeRawHeaders());
+}
+
+// Verify that propagate_error_response is wired through both ClientConfig constructors.
+TEST_F(ExtAuthzHttpClientTest, ClientConfigWithPropagateErrorResponse) {
+  envoy::extensions::filters::http::ext_authz::v3::HttpService http_service;
+  http_service.mutable_server_uri()->set_uri("ext_authz:9000");
+  http_service.mutable_server_uri()->set_cluster("ext_authz");
+  http_service.mutable_server_uri()->mutable_timeout()->set_seconds(0);
+  http_service.set_propagate_error_response(true);
+  auto per_route_cfg = std::make_shared<ClientConfig>(http_service, /*encode_raw_headers=*/false,
+                                                      /*timeout_ms=*/456, factory_context_);
+  EXPECT_TRUE(per_route_cfg->propagateErrorResponse());
+
+  envoy::extensions::filters::http::ext_authz::v3::ExtAuthz proto_config;
+  *proto_config.mutable_http_service() = http_service;
+  auto filter_cfg = std::make_shared<ClientConfig>(proto_config, /*timeout=*/250,
+                                                   /*path_prefix=*/"", factory_context_);
+  EXPECT_TRUE(filter_cfg->propagateErrorResponse());
+  EXPECT_FALSE(config_->propagateErrorResponse());
 }
 
 TEST_F(ExtAuthzHttpClientTest, ClientConfigFromHttpServiceWithPathOverride) {
@@ -726,6 +791,119 @@ TEST_F(ExtAuthzHttpClientTest, Http5xxResponseDoesNotSetStatusCode) {
   EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
                                       AuthzErrorResponseWithAttributes(expected_response))));
   client_->onSuccess(async_request_, std::move(check_response));
+}
+
+// Test that with propagate_error_response set, a 5xx response the authorization server sent
+// becomes an error that carries its status code, body, allowed client headers and dynamic
+// metadata. The allowed list names the headers-to-remove storage header, so the test also shows
+// that header is removed before the copy.
+TEST_F(ExtAuthzHttpClientTest, Http5xxResponseWithPropagateErrorResponse) {
+  initializePropagateErrorResponse();
+  setResponseCodeDetails(StreamInfo::ResponseCodeDetails::get().ViaUpstream);
+
+  envoy::service::auth::v3::CheckRequest request;
+  client_->check(request_callbacks_, request, parent_span_, stream_info_);
+
+  auto expected_response = Response{};
+  expected_response.status = CheckStatus::Error;
+  expected_response.status_code = Http::Code::ServiceUnavailable;
+  expected_response.body = propagated_body_;
+  expected_response.headers_to_set = {{":status", "503"}, {"x-error-detail", "backend down"}};
+
+  Protobuf::Struct expected_dynamic_metadata;
+  (*expected_dynamic_metadata.mutable_fields())["x-metadata"] = ValueUtil::stringValue("meta");
+
+  EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
+                                      AuthzErrorResponseWithAttributes(expected_response))))
+      .WillOnce([&expected_dynamic_metadata](ResponsePtr& response) {
+        EXPECT_TRUE(TestUtility::protoEqual(response->dynamic_metadata, expected_dynamic_metadata));
+        EXPECT_TRUE(response->headers_to_append.empty());
+        EXPECT_TRUE(response->response_headers_to_add.empty());
+      });
+  client_->onSuccess(async_request_, makePropagatedErrorResponse());
+}
+
+// Test that propagate_error_response leaves a 5xx local reply, such as the router's 504 for a
+// timed-out check, a bare error, so the filter still uses status_on_error.
+TEST_F(ExtAuthzHttpClientTest, Http5xxLocalReplyWithPropagateErrorResponseIsNotPropagated) {
+  initializePropagateErrorResponse();
+  setResponseCodeDetails(StreamInfo::ResponseCodeDetails::get().ResponseTimeout);
+
+  envoy::service::auth::v3::CheckRequest request;
+  client_->check(request_callbacks_, request, parent_span_, stream_info_);
+
+  auto expected_response = Response{};
+  expected_response.status = CheckStatus::Error;
+  expected_response.status_code = static_cast<Http::Code>(0);
+
+  EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
+                                      AuthzErrorResponseWithAttributes(expected_response))));
+  client_->onSuccess(async_request_, makePropagatedErrorResponse());
+}
+
+// Test that propagate_error_response propagates nothing when the request has no stream info to
+// show that the upstream sent the response.
+TEST_F(ExtAuthzHttpClientTest, Http5xxWithoutStreamInfoWithPropagateErrorResponseIsNotPropagated) {
+  initializePropagateErrorResponse();
+
+  envoy::service::auth::v3::CheckRequest request;
+  client_->check(request_callbacks_, request, parent_span_, stream_info_);
+
+  auto expected_response = Response{};
+  expected_response.status = CheckStatus::Error;
+  expected_response.status_code = static_cast<Http::Code>(0);
+
+  EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
+                                      AuthzErrorResponseWithAttributes(expected_response))));
+  client_->onSuccess(async_request_, makePropagatedErrorResponse());
+}
+
+// Test that propagate_error_response leaves a 4xx response denied as before.
+TEST_F(ExtAuthzHttpClientTest, Http4xxResponseWithPropagateErrorResponseIsDenied) {
+  const std::string yaml = R"EOF(
+  http_service:
+    server_uri:
+      uri: "ext_authz:9000"
+      cluster: "ext_authz"
+      timeout: 0.25s
+    propagate_error_response: true
+  )EOF";
+  initialize(yaml);
+
+  envoy::service::auth::v3::CheckRequest request;
+  client_->check(request_callbacks_, request, parent_span_, stream_info_);
+
+  const auto headers = TestCommon::makeHeaderValueOption({{":status", "401", false}});
+  const auto authz_response = TestCommon::makeAuthzResponse(
+      CheckStatus::Denied, Http::Code::Unauthorized, "denied", headers);
+  EXPECT_CALL(request_callbacks_,
+              onComplete_(WhenDynamicCastTo<ResponsePtr&>(AuthzDeniedResponse(authz_response))));
+  client_->onSuccess(async_request_, TestCommon::makeMessageResponse(headers, "denied"));
+}
+
+// Test that propagate_error_response has nothing to send when the call to the authorization
+// server fails, so status_code stays unset and the filter uses status_on_error.
+TEST_F(ExtAuthzHttpClientTest, HttpCallFailureWithPropagateErrorResponseDoesNotSetStatusCode) {
+  const std::string yaml = R"EOF(
+  http_service:
+    server_uri:
+      uri: "ext_authz:9000"
+      cluster: "ext_authz"
+      timeout: 0.25s
+    propagate_error_response: true
+  )EOF";
+  initialize(yaml);
+
+  auto expected_response = Response{};
+  expected_response.status = CheckStatus::Error;
+  expected_response.status_code = static_cast<Http::Code>(0);
+
+  envoy::service::auth::v3::CheckRequest request;
+  client_->check(request_callbacks_, request, parent_span_, stream_info_);
+
+  EXPECT_CALL(request_callbacks_, onComplete_(WhenDynamicCastTo<ResponsePtr&>(
+                                      AuthzErrorResponseWithAttributes(expected_response))));
+  client_->onFailure(async_request_, Http::AsyncClient::FailureReason::Reset);
 }
 
 // Test that missing cluster leaves status_code unset. This allows the filter to use

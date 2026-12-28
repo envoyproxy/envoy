@@ -1012,9 +1012,10 @@ public:
   }
 
   void initializeConfig(bool legacy_allowed_headers = true, bool failure_mode_allow = true,
-                        uint64_t timeout_ms = 300, uint32_t status_on_error_code = 0) {
+                        uint64_t timeout_ms = 300, uint32_t status_on_error_code = 0,
+                        bool propagate_error_response = false) {
     config_helper_.addConfigModifier([this, legacy_allowed_headers, failure_mode_allow, timeout_ms,
-                                      status_on_error_code](
+                                      status_on_error_code, propagate_error_response](
                                          envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       auto* ext_authz_cluster = bootstrap.mutable_static_resources()->add_clusters();
       ext_authz_cluster->MergeFrom(bootstrap.static_resources().clusters()[0]);
@@ -1035,6 +1036,7 @@ public:
         proto_config_.mutable_status_on_error()->set_code(
             static_cast<envoy::type::v3::StatusCode>(status_on_error_code));
       }
+      proto_config_.mutable_http_service()->set_propagate_error_response(propagate_error_response);
 
       envoy::extensions::filters::network::http_connection_manager::v3::HttpFilter ext_authz_filter;
       ext_authz_filter.set_name("envoy.filters.http.ext_authz");
@@ -1977,6 +1979,112 @@ TEST_P(ExtAuthzHttpIntegrationTest, Http5xxResponseUsesStatusOnError) {
   ASSERT_TRUE(response_->waitForEndStream());
   EXPECT_TRUE(response_->complete());
   EXPECT_EQ("503", response_->headers().getStatusValue());
+
+  cleanup();
+}
+
+// Test that with propagate_error_response set, a 5xx response from the HTTP ext_authz server
+// reaches the client with its status code, body and headers instead of status_on_error.
+TEST_P(ExtAuthzHttpIntegrationTest, Http5xxResponsePropagatedToClient) {
+  initializeConfig(false, /*failure_mode_allow=*/false, /*timeout_ms=*/300000,
+                   /*status_on_error_code=*/403, /*propagate_error_response=*/true);
+  HttpIntegrationTest::initialize();
+  initiateClientConnection();
+  waitForExtAuthzRequest();
+
+  const std::string body{"authorization backend unavailable"};
+  Http::TestResponseHeaderMapImpl response_headers{
+      {":status", "503"},
+      {"content-length", absl::StrCat(body.size())},
+      {"x-error-detail", "backend down"},
+      {"x-envoy-auth-headers-to-remove", "x-error-detail"},
+  };
+  ext_authz_request_->encodeHeaders(response_headers, false);
+  ext_authz_request_->encodeData(body, true);
+
+  ASSERT_TRUE(response_->waitForEndStream());
+  EXPECT_TRUE(response_->complete());
+  EXPECT_EQ("503", response_->headers().getStatusValue());
+  EXPECT_EQ(body, response_->body());
+  EXPECT_EQ(absl::StrCat(body.size()), response_->headers().getContentLengthValue());
+  EXPECT_THAT(response_->headers(), ContainsHeader("x-error-detail", "backend down"));
+  EXPECT_TRUE(response_->headers()
+                  .get(Http::LowerCaseString("x-envoy-auth-headers-to-remove"))
+                  .empty());
+  test_server_->waitForCounter("http.config_test.ext_authz.error", Eq(1));
+
+  cleanup();
+}
+
+// Test that propagate_error_response leaves failure_mode_allow in charge of a 5xx response, so
+// the request still reaches the upstream.
+TEST_P(ExtAuthzHttpIntegrationTest, Http5xxResponsePropagatedFailOpen) {
+  initializeConfig(false, /*failure_mode_allow=*/true, /*timeout_ms=*/300000,
+                   /*status_on_error_code=*/0, /*propagate_error_response=*/true);
+  HttpIntegrationTest::initialize();
+  initiateClientConnection();
+  waitForExtAuthzRequest();
+
+  ext_authz_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "503"}}, false);
+  ext_authz_request_->encodeData("authorization backend unavailable", true);
+
+  AssertionResult result =
+      fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_);
+  RELEASE_ASSERT(result, result.message());
+  result = fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_);
+  RELEASE_ASSERT(result, result.message());
+  result = upstream_request_->waitForEndStream(*dispatcher_);
+  RELEASE_ASSERT(result, result.message());
+  EXPECT_THAT(upstream_request_->headers(),
+              ContainsHeader("x-envoy-auth-failure-mode-allowed", "true"));
+
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  ASSERT_TRUE(response_->waitForEndStream());
+  EXPECT_TRUE(response_->complete());
+  EXPECT_EQ("200", response_->headers().getStatusValue());
+
+  cleanup();
+}
+
+// Test that propagate_error_response leaves the router's own 504 for a timed-out check alone, so
+// the client still gets status_on_error with no body.
+TEST_P(ExtAuthzHttpIntegrationTest, Http5xxPropagationTimeoutUsesStatusOnError) {
+  initializeConfig(false, /*failure_mode_allow=*/false, /*timeout_ms=*/1,
+                   /*status_on_error_code=*/0, /*propagate_error_response=*/true);
+  HttpIntegrationTest::initialize();
+  initiateClientConnection();
+
+  // Do not sendExtAuthzResponse(). The check times out and the router answers it with a 504.
+  ASSERT_TRUE(response_->waitForEndStream(Envoy::Seconds(10)));
+  EXPECT_TRUE(response_->complete());
+  EXPECT_EQ("403", response_->headers().getStatusValue());
+  EXPECT_EQ("", response_->body());
+
+  cleanup();
+}
+
+// Test that propagate_error_response leaves a timed-out check to failure_mode_allow, so the
+// request still reaches the upstream.
+TEST_P(ExtAuthzHttpIntegrationTest, Http5xxPropagationTimeoutFailOpen) {
+  initializeConfig(false, /*failure_mode_allow=*/true, /*timeout_ms=*/1,
+                   /*status_on_error_code=*/0, /*propagate_error_response=*/true);
+  HttpIntegrationTest::initialize();
+  initiateClientConnection();
+
+  AssertionResult result =
+      fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_);
+  RELEASE_ASSERT(result, result.message());
+  result = fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_);
+  RELEASE_ASSERT(result, result.message());
+  result = upstream_request_->waitForEndStream(*dispatcher_);
+  RELEASE_ASSERT(result, result.message());
+  EXPECT_THAT(upstream_request_->headers(),
+              ContainsHeader("x-envoy-auth-failure-mode-allowed", "true"));
+
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  ASSERT_TRUE(response_->waitForEndStream());
+  EXPECT_TRUE(response_->complete());
+  EXPECT_EQ("200", response_->headers().getStatusValue());
 
   cleanup();
 }
