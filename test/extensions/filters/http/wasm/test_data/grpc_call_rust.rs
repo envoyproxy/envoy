@@ -43,7 +43,7 @@ impl HttpContext for TestGrpcCall {
       "bogus grpc_service",
       "service",
       "method",
-      vec![("source", b"grpc_call")],
+      vec![("source", b"grpc_call"), ("traceparent", b"plugin")],
       Some(&message),
       Duration::from_secs(1),
     ) {
@@ -56,7 +56,7 @@ impl HttpContext for TestGrpcCall {
         "cluster",
         "service",
         "method",
-        vec![("source", b"grpc_call")],
+        vec![("source", b"grpc_call"), ("traceparent", b"plugin")],
         Some(&message),
         Duration::from_secs(1),
       ) {
@@ -69,7 +69,7 @@ impl HttpContext for TestGrpcCall {
         "cluster",
         "service",
         "method",
-        vec![("source", b"grpc_call")],
+        vec![("source", b"grpc_call"), ("traceparent", b"plugin")],
         Some(&message),
         Duration::from_secs(1),
       ) {
