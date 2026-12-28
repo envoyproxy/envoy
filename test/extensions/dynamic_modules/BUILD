@@ -111,6 +111,16 @@ envoy_cc_test(
 )
 
 envoy_cc_test(
+    name = "worker_runtime_test",
+    srcs = ["worker_runtime_test.cc"],
+    deps = [
+        "//source/extensions/dynamic_modules:dynamic_modules_lib",
+        "//test/mocks/server:server_factory_context_mocks",
+        "//test/test_common:utility_lib",
+    ],
+)
+
+envoy_cc_test(
     name = "metric_registry_test",
     srcs = ["metric_registry_test.cc"],
     deps = [

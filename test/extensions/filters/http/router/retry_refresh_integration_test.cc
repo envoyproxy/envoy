@@ -6,6 +6,8 @@
 #include "envoy/config/cluster/v3/cluster.pb.h"
 #include "envoy/config/core/v3/protocol.pb.h"
 #include "envoy/config/route/v3/route_components.pb.h"
+#include "envoy/extensions/filters/http/router/v3/router.pb.h"
+#include "envoy/extensions/filters/http/upstream_codec/v3/upstream_codec.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
 #include "envoy/router/retry.h"
 
@@ -635,6 +637,359 @@ TEST_P(RetryRefreshIntegrationTest, RuntimeGuardDisablesLbMetadataRefreshOnRetry
 
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_EQ("200", response->headers().getStatusValue());
+
+  cleanupUpstreamAndDownstream();
+}
+
+class BufferedRetryBodyState : public StreamInfo::FilterState::Object {
+public:
+  static constexpr absl::string_view key() { return "test.buffered_retry_body"; }
+  std::string body;
+};
+
+// Upstream HTTP filter that buffers Attempt 1's request body into downstream FilterState and
+// injects the pre-buffered body on retry attempts via addDecodedData().
+class UpstreamRetryBodyBufferFilter : public Http::PassThroughFilter {
+public:
+  constexpr static char name[] = "upstream-retry-body-buffer-filter";
+
+  Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool end_stream) override {
+    auto& downstream_info = decoder_callbacks_->upstreamCallbacks()->downstreamStreamInfo();
+    if (downstream_info.attemptCount().value_or(1) == 1 && !end_stream) {
+      downstream_info.setShouldDisableRequestBodyBuffering(true);
+    } else if (downstream_info.attemptCount().value_or(1) > 1 && end_stream) {
+      injectBufferedBody(downstream_info);
+    }
+    return Http::FilterHeadersStatus::Continue;
+  }
+
+  Http::FilterDataStatus decodeData(Buffer::Instance& data, bool) override {
+    auto& downstream_info = decoder_callbacks_->upstreamCallbacks()->downstreamStreamInfo();
+    if (downstream_info.attemptCount().value_or(1) == 1) {
+      auto* state = downstream_info.filterState()->getDataMutable<BufferedRetryBodyState>(
+          BufferedRetryBodyState::key());
+      if (state == nullptr) {
+        auto obj = std::make_shared<BufferedRetryBodyState>();
+        state = obj.get();
+        downstream_info.filterState()->setData(BufferedRetryBodyState::key(), std::move(obj),
+                                               StreamInfo::FilterState::LifeSpan::FilterChain);
+      }
+      state->body.append(data.toString());
+    }
+    return Http::FilterDataStatus::Continue;
+  }
+
+  Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
+    auto& downstream_info = decoder_callbacks_->upstreamCallbacks()->downstreamStreamInfo();
+    if (downstream_info.attemptCount().value_or(1) > 1) {
+      injectBufferedBody(downstream_info);
+    }
+    return Http::FilterTrailersStatus::Continue;
+  }
+
+private:
+  void injectBufferedBody(StreamInfo::StreamInfo& downstream_info) {
+    const auto* state = downstream_info.filterState()->getDataReadOnly<BufferedRetryBodyState>(
+        BufferedRetryBodyState::key());
+    if (state != nullptr && !state->body.empty()) {
+      Buffer::OwnedImpl replayed(state->body);
+      decoder_callbacks_->addDecodedData(replayed, false);
+    }
+  }
+};
+
+TEST_P(RetryRefreshIntegrationTest, UpstreamFilterBuffersAndReplaysRequestBodyOnRetry) {
+  UniqueSimpleFilterConfig<UpstreamRetryBodyBufferFilter, Protobuf::StringValue>
+      upstream_filter_factory;
+  Registry::InjectFactory<Server::Configuration::UpstreamHttpFilterConfigFactory>
+      upstream_filter_registration(upstream_filter_factory);
+
+  upstream_configs_ = {{/*is_tls=*/false, /*autonomous=*/false}};
+  setUpstreamCount(1);
+  setDownstreamProtocol(Http::CodecType::HTTP2);
+  setUpstreamProtocol(Http::CodecType::HTTP2);
+
+  config_helper_.addConfigModifier([](envoy::extensions::filters::network::http_connection_manager::
+                                          v3::HttpConnectionManager& hcm) {
+    auto* route_action =
+        hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0)->mutable_route();
+    auto* retry_policy = route_action->mutable_retry_policy();
+    retry_policy->set_retry_on("5xx");
+    retry_policy->mutable_num_retries()->set_value(1);
+    retry_policy->mutable_retry_back_off()->mutable_base_interval()->set_nanos(1000000);
+
+    auto* router_filter_config = hcm.mutable_http_filters(hcm.http_filters_size() - 1);
+    envoy::extensions::filters::http::router::v3::Router router_filter;
+    std::ignore = router_filter_config->typed_config().UnpackTo(&router_filter);
+    auto* buffer_filter = router_filter.add_upstream_http_filters();
+    buffer_filter->set_name(UpstreamRetryBodyBufferFilter::name);
+    std::ignore = buffer_filter->mutable_typed_config()->PackFrom(Protobuf::StringValue());
+    auto* codec = router_filter.add_upstream_http_filters();
+    codec->set_name("envoy.filters.http.upstream_codec");
+    std::ignore = codec->mutable_typed_config()->PackFrom(
+        envoy::extensions::filters::http::upstream_codec::v3::UpstreamCodec::default_instance());
+    std::ignore = router_filter_config->mutable_typed_config()->PackFrom(router_filter);
+  });
+
+  HttpIntegrationTest::initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  // Case 1: Body-only POST retry (upstream filter injects body in decodeHeaders(end_stream=true)).
+  {
+    const std::string payload = "upstream-buffered-body-only";
+    auto response =
+        codec_client_->makeRequestWithBody(Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                                          {":path", "/body-only"},
+                                                                          {":scheme", "http"},
+                                                                          {":authority", "host"}},
+                                           payload);
+
+    ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+    ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+    EXPECT_EQ(payload, upstream_request_->body().toString());
+    upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "503"}}, true);
+
+    FakeStreamPtr retry_request;
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, retry_request));
+    ASSERT_TRUE(retry_request->waitForEndStream(*dispatcher_));
+    EXPECT_EQ(payload, retry_request->body().toString());
+    retry_request->encodeHeaders(default_response_headers_, true);
+
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+  }
+
+  // Case 2: Body + trailers POST retry (upstream filter injects body in decodeTrailers()).
+  {
+    const std::string payload = "upstream-buffered-with-trailers";
+    auto encoder_decoder =
+        codec_client_->startRequest(Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                                   {":path", "/with-trailers"},
+                                                                   {":scheme", "http"},
+                                                                   {":authority", "host"}});
+    request_encoder_ = &encoder_decoder.first;
+    auto response = std::move(encoder_decoder.second);
+    codec_client_->sendData(*request_encoder_, payload, false);
+    Http::TestRequestTrailerMapImpl trailers{{"x-test-trailer", "yes"}};
+    codec_client_->sendTrailers(*request_encoder_, trailers);
+
+    FakeStreamPtr attempt1;
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, attempt1));
+    ASSERT_TRUE(attempt1->waitForEndStream(*dispatcher_));
+    EXPECT_EQ(payload, attempt1->body().toString());
+    ASSERT_NE(nullptr, attempt1->trailers());
+    EXPECT_EQ("yes", attempt1->trailers()
+                         ->get(Http::LowerCaseString("x-test-trailer"))[0]
+                         ->value()
+                         .getStringView());
+    attempt1->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "503"}}, true);
+
+    FakeStreamPtr attempt2;
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, attempt2));
+    ASSERT_TRUE(attempt2->waitForEndStream(*dispatcher_));
+    EXPECT_EQ(payload, attempt2->body().toString());
+    ASSERT_NE(nullptr, attempt2->trailers());
+    EXPECT_EQ("yes", attempt2->trailers()
+                         ->get(Http::LowerCaseString("x-test-trailer"))[0]
+                         ->value()
+                         .getStringView());
+    attempt2->encodeHeaders(default_response_headers_, true);
+
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+  }
+
+  cleanupUpstreamAndDownstream();
+}
+
+// Upstream HTTP filter matching the async StopIteration + injectDecodedDataToFilterChain() replay
+// flow (e.g., ai_protocol_manager) when the router sends headers with end_stream=true on retry.
+class AsyncUpstreamRetryBodyBufferFilter : public Http::PassThroughFilter {
+public:
+  constexpr static char name[] = "async-upstream-retry-body-buffer-filter";
+
+  void onDestroy() override {
+    if (replay_cb_ != nullptr) {
+      replay_cb_->cancel();
+    }
+  }
+
+  Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap&, bool end_stream) override {
+    auto& downstream_info = decoder_callbacks_->upstreamCallbacks()->downstreamStreamInfo();
+    if (downstream_info.attemptCount().value_or(1) == 1 && !end_stream) {
+      downstream_info.setShouldDisableRequestBodyBuffering(true);
+      return Http::FilterHeadersStatus::Continue;
+    }
+    if (downstream_info.attemptCount().value_or(1) > 1) {
+      if (end_stream) {
+        replay_cb_ = decoder_callbacks_->dispatcher().createSchedulableCallback(
+            [this]() { replayBufferedBody(/*has_trailers=*/false); });
+        replay_cb_->scheduleCallbackCurrentIteration();
+      }
+      return Http::FilterHeadersStatus::StopIteration;
+    }
+    return Http::FilterHeadersStatus::Continue;
+  }
+
+  Http::FilterDataStatus decodeData(Buffer::Instance& data, bool) override {
+    auto& downstream_info = decoder_callbacks_->upstreamCallbacks()->downstreamStreamInfo();
+    if (downstream_info.attemptCount().value_or(1) == 1) {
+      auto* state = downstream_info.filterState()->getDataMutable<BufferedRetryBodyState>(
+          BufferedRetryBodyState::key());
+      if (state == nullptr) {
+        auto obj = std::make_shared<BufferedRetryBodyState>();
+        state = obj.get();
+        downstream_info.filterState()->setData(BufferedRetryBodyState::key(), std::move(obj),
+                                               StreamInfo::FilterState::LifeSpan::FilterChain);
+      }
+      state->body.append(data.toString());
+    }
+    return Http::FilterDataStatus::Continue;
+  }
+
+  Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap&) override {
+    auto& downstream_info = decoder_callbacks_->upstreamCallbacks()->downstreamStreamInfo();
+    if (downstream_info.attemptCount().value_or(1) > 1) {
+      replay_cb_ = decoder_callbacks_->dispatcher().createSchedulableCallback(
+          [this]() { replayBufferedBody(/*has_trailers=*/true); });
+      replay_cb_->scheduleCallbackCurrentIteration();
+      return Http::FilterTrailersStatus::StopIteration;
+    }
+    return Http::FilterTrailersStatus::Continue;
+  }
+
+private:
+  void replayBufferedBody(bool has_trailers) {
+    const auto* state =
+        decoder_callbacks_->upstreamCallbacks()
+            ->downstreamStreamInfo()
+            .filterState()
+            ->getDataReadOnly<BufferedRetryBodyState>(BufferedRetryBodyState::key());
+    if (state != nullptr && !state->body.empty()) {
+      const size_t split = state->body.size() / 2;
+      Buffer::OwnedImpl chunk1(state->body.substr(0, split));
+      decoder_callbacks_->injectDecodedDataToFilterChain(chunk1, /*end_stream=*/false);
+      Buffer::OwnedImpl chunk2(state->body.substr(split));
+      decoder_callbacks_->injectDecodedDataToFilterChain(chunk2, /*end_stream=*/false);
+    }
+    if (has_trailers) {
+      decoder_callbacks_->continueDecoding();
+    } else {
+      Buffer::OwnedImpl end_marker;
+      decoder_callbacks_->injectDecodedDataToFilterChain(end_marker, /*end_stream=*/true);
+    }
+  }
+
+  Event::SchedulableCallbackPtr replay_cb_;
+};
+
+TEST_P(RetryRefreshIntegrationTest,
+       UpstreamFilterAsyncReplaysRequestBodyExceedingRouterBufferLimitOnRetry) {
+  UniqueSimpleFilterConfig<AsyncUpstreamRetryBodyBufferFilter, Protobuf::StringValue>
+      upstream_filter_factory;
+  Registry::InjectFactory<Server::Configuration::UpstreamHttpFilterConfigFactory>
+      upstream_filter_registration(upstream_filter_factory);
+
+  upstream_configs_ = {{/*is_tls=*/false, /*autonomous=*/false}};
+  setUpstreamCount(1);
+  setDownstreamProtocol(Http::CodecType::HTTP2);
+  setUpstreamProtocol(Http::CodecType::HTTP2);
+
+  config_helper_.addConfigModifier([](envoy::extensions::filters::network::http_connection_manager::
+                                          v3::HttpConnectionManager& hcm) {
+    auto* route = hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0);
+    // Keep the route buffer limit smaller than the request body so router-side retry buffering
+    // would overflow and abandon retries if shouldDisableRequestBodyBuffering() were not honored.
+    route->mutable_request_body_buffer_limit()->set_value(16);
+    auto* retry_policy = route->mutable_route()->mutable_retry_policy();
+    retry_policy->set_retry_on("5xx");
+    retry_policy->mutable_num_retries()->set_value(1);
+    retry_policy->mutable_retry_back_off()->mutable_base_interval()->set_nanos(1000000);
+
+    auto* router_filter_config = hcm.mutable_http_filters(hcm.http_filters_size() - 1);
+    envoy::extensions::filters::http::router::v3::Router router_filter;
+    std::ignore = router_filter_config->typed_config().UnpackTo(&router_filter);
+    auto* buffer_filter = router_filter.add_upstream_http_filters();
+    buffer_filter->set_name(AsyncUpstreamRetryBodyBufferFilter::name);
+    std::ignore = buffer_filter->mutable_typed_config()->PackFrom(Protobuf::StringValue());
+    auto* codec = router_filter.add_upstream_http_filters();
+    codec->set_name("envoy.filters.http.upstream_codec");
+    std::ignore = codec->mutable_typed_config()->PackFrom(
+        envoy::extensions::filters::http::upstream_codec::v3::UpstreamCodec::default_instance());
+    std::ignore = router_filter_config->mutable_typed_config()->PackFrom(router_filter);
+  });
+
+  HttpIntegrationTest::initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  // Case 1: Body-only POST exceeding route request_body_buffer_limit, replayed asynchronously via
+  // StopIteration on decodeHeaders(end_stream=true) + injectDecodedDataToFilterChain().
+  {
+    const std::string payload = "async-upstream-buffered-body-larger-than-route-buffer-limit";
+    auto response =
+        codec_client_->makeRequestWithBody(Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                                          {":path", "/async-body"},
+                                                                          {":scheme", "http"},
+                                                                          {":authority", "host"}},
+                                           payload);
+
+    ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+    ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+    EXPECT_EQ(payload, upstream_request_->body().toString());
+    upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "503"}}, true);
+
+    FakeStreamPtr retry_request;
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, retry_request));
+    ASSERT_TRUE(retry_request->waitForEndStream(*dispatcher_));
+    EXPECT_EQ(payload, retry_request->body().toString());
+    retry_request->encodeHeaders(default_response_headers_, true);
+
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+  }
+
+  // Case 2: Body + trailers POST exceeding route request_body_buffer_limit, replayed
+  // asynchronously via injectDecodedDataToFilterChain() + continueDecoding() in decodeTrailers().
+  {
+    const std::string payload = "async-upstream-buffered-body-with-trailers-exceeding-limit";
+    auto encoder_decoder =
+        codec_client_->startRequest(Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                                   {":path", "/async-trailers"},
+                                                                   {":scheme", "http"},
+                                                                   {":authority", "host"}});
+    request_encoder_ = &encoder_decoder.first;
+    auto response = std::move(encoder_decoder.second);
+    codec_client_->sendData(*request_encoder_, payload, false);
+    Http::TestRequestTrailerMapImpl trailers{{"x-test-trailer", "yes"}};
+    codec_client_->sendTrailers(*request_encoder_, trailers);
+
+    FakeStreamPtr attempt1;
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, attempt1));
+    ASSERT_TRUE(attempt1->waitForEndStream(*dispatcher_));
+    EXPECT_EQ(payload, attempt1->body().toString());
+    ASSERT_NE(nullptr, attempt1->trailers());
+    EXPECT_EQ("yes", attempt1->trailers()
+                         ->get(Http::LowerCaseString("x-test-trailer"))[0]
+                         ->value()
+                         .getStringView());
+    attempt1->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "503"}}, true);
+
+    FakeStreamPtr attempt2;
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, attempt2));
+    ASSERT_TRUE(attempt2->waitForEndStream(*dispatcher_));
+    EXPECT_EQ(payload, attempt2->body().toString());
+    ASSERT_NE(nullptr, attempt2->trailers());
+    EXPECT_EQ("yes", attempt2->trailers()
+                         ->get(Http::LowerCaseString("x-test-trailer"))[0]
+                         ->value()
+                         .getStringView());
+    attempt2->encodeHeaders(default_response_headers_, true);
+
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+  }
 
   cleanupUpstreamAndDownstream();
 }

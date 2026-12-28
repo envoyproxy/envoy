@@ -189,6 +189,16 @@ void WorkerImpl::removeListenerAddresses(const Network::ListenerConfig& listener
   dispatcher_->post([this, &listener]() -> void { handler_->removeListenerAddresses(listener); });
 }
 
+void WorkerImpl::countFilterChainConnections(
+    uint64_t listener_tag,
+    std::shared_ptr<const absl::flat_hash_set<const Network::FilterChain*>> filter_chains,
+    std::function<void(uint64_t)> on_count) {
+  dispatcher_->post([this, listener_tag, filter_chains = std::move(filter_chains),
+                     on_count = std::move(on_count)]() -> void {
+    on_count(handler_->numConnectionsOnFilterChains(listener_tag, *filter_chains));
+  });
+}
+
 void WorkerImpl::threadRoutine(OptRef<GuardDog> guard_dog, const std::function<void()>& cb) {
   ENVOY_LOG(debug, "worker entering dispatch loop");
   // The watch dog must be created after the dispatcher starts running and has post events flushed,

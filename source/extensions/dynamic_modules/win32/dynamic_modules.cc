@@ -24,6 +24,7 @@
 #include "source/extensions/dynamic_modules/background_fetch_manager.h"
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
 #include "source/extensions/dynamic_modules/program_init_state.h"
+#include "source/extensions/dynamic_modules/worker_runtime.h"
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -78,6 +79,10 @@ bool fileContentEquals(const std::filesystem::path& path, absl::string_view expe
 absl::StatusOr<DynamicModulePtr>
 newDynamicModule(const std::filesystem::path& object_file_absolute_path, const bool do_not_close,
                  const bool load_globally) {
+  // Every shared object load ends here, and newStaticModule() does the same, so this is where the
+  // module runtime getters learn to read the server's runtime on its worker threads. Off the main
+  // thread there is no server context, and this does nothing.
+  registerWorkerRuntime();
   // Windows has no equivalent of RTLD_GLOBAL: every DLL resolves its imports against the modules
   // named in its import table, so load_globally has no effect. Likewise, the loader always binds
   // imports at load time, so the RTLD_NOW / RTLD_LAZY runtime guard does not apply.
@@ -365,6 +370,7 @@ absl::StatusOr<DynamicModulePtr> newDynamicModuleFromBytes(const absl::string_vi
 }
 
 absl::StatusOr<DynamicModulePtr> newStaticModule(const absl::string_view module_name) {
+  registerWorkerRuntime();
   auto dynamic_module = std::make_unique<DynamicModule>(module_name);
 
   const auto init_function =

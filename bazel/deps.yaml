@@ -274,7 +274,7 @@ envoy_toolshed:
   project_name: "envoy_toolshed"
   project_desc: "Tooling, libraries, runners and checkers for Envoy proxy's CI"
   project_url: "https://github.com/envoyproxy/toolshed"
-  release_date: "2026-12-05"
+  release_date: "2026-12-18"
   use_category:
   - build
   - controlplane
@@ -398,7 +398,7 @@ gperftools:
   project_name: "gperftools"
   project_desc: "tcmalloc and profiling libraries"
   project_url: "https://github.com/gperftools/gperftools"
-  release_date: "2026-03-06"
+  release_date: "2026-11-10"
   use_category:
   - dataplane_core
   - controlplane
@@ -511,7 +511,7 @@ jemalloc:
   project_name: "jemalloc"
   project_desc: "General-purpose scalable concurrent memory allocator"
   project_url: "https://github.com/jemalloc/jemalloc"
-  release_date: "2026-03-31"
+  release_date: "2026-04-13"
   use_category:
   - dataplane_core
   - controlplane
@@ -745,7 +745,7 @@ opentelemetry-cpp:
   project_desc: "Observability framework and toolkit designed to create and manage telemetry data such as traces, metrics, and logs."
   project_url: "https://opentelemetry.io"
   apparent_name: opentelemetry-cpp
-  release_date: "2026-09-13"
+  release_date: "2026-10-22"
   use_category:
   - observability_ext
   extensions:
@@ -1016,7 +1016,7 @@ rules_go:
   project_desc: "Bazel rules for the Go language"
   project_url: "https://github.com/bazelbuild/rules_go"
   apparent_name: io_bazel_rules_go
-  release_date: "2026-08-16"
+  release_date: "2026-10-22"
   use_category:
   - build
   - api

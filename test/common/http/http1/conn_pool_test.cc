@@ -8,6 +8,7 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/event/dispatcher_impl.h"
 #include "source/common/http/codec_client.h"
+#include "source/common/http/conn_pool_base.h"
 #include "source/common/http/http1/conn_pool.h"
 #include "source/common/http/utility.h"
 #include "source/common/network/raw_buffer_socket.h"
@@ -425,6 +426,24 @@ TEST_F(Http1ConnPoolImplTest, RequestAndResponseWithoutDecoderHandle) {
   conn_pool_->expectAndRunUpstreamReady();
   conn_pool_->test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
   dispatcher_.clearDeferredDeleteList();
+}
+
+// An attach context reads use_response_decoder_handle when it is created, so a runtime change
+// applies to the next stream.
+TEST(HttpAttachContextTest, DecoderHandleFollowsRuntimeGuard) {
+  TestScopedRuntime runtime;
+  NiceMock<MockResponseDecoder> decoder;
+  NiceMock<ConnectionPool::MockCallbacks> callbacks;
+  const auto has_decoder_handle = [&]() -> bool {
+    HttpAttachContext context(&decoder, &callbacks);
+    return context.decoder_handle_ != nullptr && context.decoder_handle_->get().has_value();
+  };
+
+  EXPECT_TRUE(has_decoder_handle());
+  runtime.mergeValues({{"envoy.reloadable_features.use_response_decoder_handle", "false"}});
+  EXPECT_FALSE(has_decoder_handle());
+  runtime.mergeValues({{"envoy.reloadable_features.use_response_decoder_handle", "true"}});
+  EXPECT_TRUE(has_decoder_handle());
 }
 
 /**

@@ -87,7 +87,7 @@ public:
       dst_port_ = port;
     }
 
-    void setWriteReturnsEgain() {
+    void setWriteReturnsEagain() {
       setWriteOverride(Network::IoSocketError::getIoSocketEagainError());
     }
 

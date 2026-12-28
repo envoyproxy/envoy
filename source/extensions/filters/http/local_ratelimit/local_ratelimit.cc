@@ -48,7 +48,7 @@ const std::string& PerConnectionRateLimiter::key() {
 FilterConfig::FilterConfig(
     const envoy::extensions::filters::http::local_ratelimit::v3::LocalRateLimit& config,
     Server::Configuration::CommonFactoryContext& context, Stats::Scope& scope,
-    absl::Status& creation_status, const bool per_route)
+    absl::Status& creation_status)
     : dispatcher_(context.mainThreadDispatcher()), status_(toErrorCode(config.status().code())),
       stats_(generateStats(config.stat_prefix(), scope)),
       fill_interval_(std::chrono::milliseconds(
@@ -102,17 +102,6 @@ FilterConfig::FilterConfig(
   request_headers_parser_ = std::move(request_headers_parser_or.value());
 
   const bool is_peek = isPeekMode();
-
-  // Note: no token bucket is fine for the global config, which would be the case for enabling
-  //       the filter globally but disabled and then applying limits at the virtual host or
-  //       route level. At the virtual or route level, CONSUME mode requires a token bucket,
-  //       while PEEK mode ignores the default token bucket and may omit it.
-  if (per_route && !is_peek && !config.has_token_bucket()) {
-    creation_status = absl::InvalidArgumentError(
-        "local rate limit token bucket must be set for per filter configs");
-    return;
-  }
-
   // TODO(wbpcode): support the per connection rate limiting with the rate limits override option
   // after the per connection limiter is fixed to be keyed by the config that creates it.
   if (rate_limit_per_connection_ &&
@@ -649,8 +638,10 @@ Filter::evaluateByConfigs(const Http::RequestHeaderMap& headers, bool skip_peek)
         return false;
       }
 
-      // Keep the result of the most specific level, or the first shadow mode rejection.
-      if (!result.has_value() || (result->allowed && !level_result.allowed)) {
+      // Keep the result of the most specific level that used a token bucket, or the first shadow
+      // mode rejection.
+      if (!result.has_value() ||
+          (result->allowed && (!level_result.allowed || result->token_bucket_context == nullptr))) {
         result = std::move(level_result);
       }
     }
@@ -698,8 +689,11 @@ Filter::evaluatePeekConfigs(const Http::RequestHeaderMap& headers,
       continue;
     }
 
+    // Keep the result of the most specific level that used a token bucket, or the first shadow mode
+    // rejection.
     if (!saw_enforced_rejection &&
-        (!result.has_value() || (result->allowed && !level_result.allowed))) {
+        (!result.has_value() ||
+         (result->allowed && (!level_result.allowed || result->token_bucket_context == nullptr)))) {
       result = std::move(level_result);
     }
   }

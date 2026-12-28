@@ -68,7 +68,8 @@ FilterHeadersStatus AsyncCallContext::onRequestHeaders(uint32_t, bool) {
                          {{"trail", "cow"}}, 1000, callback) == WasmResult::Ok) {
       logError("emissing path accepted error");
     }
-    root()->httpCall("cluster", {{":method", "POST"}, {":path", "/"}, {":authority", "foo"}},
+    root()->httpCall("cluster",
+                     {{":method", "POST"}, {":path", "/"}, {":authority", "foo"}, {"b3", "plugin"}},
                      "hello world", {{"trail", "cow"}}, 1000, callback);
     logInfo("onRequestHeaders");
   }

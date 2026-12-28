@@ -20,7 +20,7 @@ namespace AiProtocolManager {
 Coroutine::Task<absl::Status> streamPayload(PayloadReader& source, uint64_t offset, uint64_t length,
                                             ChainWriter& writer) {
   if (source.hasFailed()) {
-    co_return absl::DataLossError("external buffer failed");
+    co_return externalBufferError("external buffer failed");
   }
   if (offset > source.length() || length > source.length() - offset) {
     co_return absl::InvalidArgumentError("payload stream range out of bounds");

@@ -237,7 +237,8 @@ public:
     RELEASE_ASSERT(result, result.message());
     vhds_stream_->startGrpcStream();
 
-    EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+    EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost,
+                                             initial_vhds_subscribe_names_, {},
                                              vhds_stream_.get()));
   }
 
@@ -334,6 +335,8 @@ public:
 
   FakeStreamPtr vhds_stream_;
   bool use_rds_with_vhosts{false};
+  // Resource names expected in the initial VHDS request's resource_names_subscribe.
+  std::vector<std::string> initial_vhds_subscribe_names_;
 };
 
 // VHDS Integration tests are similar to other xDS-dynamic config tests, but

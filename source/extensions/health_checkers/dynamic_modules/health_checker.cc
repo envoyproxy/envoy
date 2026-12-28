@@ -17,33 +17,13 @@ DynamicModuleHealthChecker::DynamicModuleHealthChecker(
                             health_flag_callbacks),
       module_config_(std::move(module_config)) {}
 
-void DynamicModuleHealthCheckerScheduler::report(envoy_dynamic_module_type_host_health health) {
-  auto control_block = control_block_;
-  // Lock the checker so its dispatcher stays valid across `post`. If it has been torn down, the
-  // dispatcher (and the session) are gone too, so this is a safe no-op.
-  auto checker = control_block->checker_.lock();
-  if (checker == nullptr) {
-    return;
-  }
-  // The control block's checker is always a DynamicModuleHealthChecker.
-  auto& dispatcher = static_cast<DynamicModuleHealthChecker&>(*checker).dispatcher();
-  // Move the locked checker into the posted callback so the last reference is always released on
-  // the main thread (when the callback runs, or when the dispatcher is destroyed). Otherwise this
-  // worker thread could drop the final reference and run ~HealthCheckerImplBase off the main
-  // thread.
-  dispatcher.post([control_block, checker = std::move(checker), health]() {
-    if (control_block->receiver_ != nullptr) {
-      control_block->receiver_->reportResult(health);
-    }
-  });
-}
-
 DynamicModuleHealthChecker::DynamicModuleActiveHealthCheckSession::
     DynamicModuleActiveHealthCheckSession(DynamicModuleHealthChecker& parent,
                                           const Upstream::HostSharedPtr& host)
     : ActiveHealthCheckSession(parent, host), config_(parent.module_config_),
-      control_block_(std::make_shared<DynamicModuleHealthCheckSessionControlBlock>(
-          parent.weak_from_this(), *this)) {
+      scheduler_target_(std::make_shared<DynamicModuleHealthCheckerSchedulerTarget>()),
+      result_forwarder_(std::make_shared<HealthCheckResultForwarder>(*this)) {
+  scheduler_target_->initialize(parent.dispatcher_, result_forwarder_);
   session_module_ptr_ = config_->on_session_new_(config_->in_module_config_, this);
 }
 
@@ -74,7 +54,10 @@ void DynamicModuleHealthChecker::DynamicModuleActiveHealthCheckSession::onTimeou
 
 void DynamicModuleHealthChecker::DynamicModuleActiveHealthCheckSession::onDeferredDelete() {
   awaiting_result_ = false;
-  control_block_->receiver_ = nullptr;
+  // A report made during or after the destroy hook is not posted, and releasing the forwarder drops
+  // the reports that are already queued.
+  scheduler_target_->clear();
+  result_forwarder_.reset();
   if (session_module_ptr_ != nullptr) {
     config_->on_session_destroy_(session_module_ptr_);
     session_module_ptr_ = nullptr;

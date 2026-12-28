@@ -13,6 +13,7 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl BIO_get_mem_data \
   --uncomment-func-decl BIO_get_mem_ptr \
   --uncomment-func-decl BIO_up_ref \
+  --uncomment-func-decl BIO_dup_ref \
   --uncomment-func-decl BIO_read \
   --uncomment-func-decl BIO_write \
   --uncomment-func-decl BIO_puts \
@@ -43,6 +44,9 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl BIO_ctrl_get_write_guarantee \
   --uncomment-func-decl BIO_shutdown_wr \
   --uncomment-func-decl BIO_meth_new \
+  --uncomment-func-decl BIO_meth_free \
+  --uncomment-func-decl BIO_meth_set_create \
+  --uncomment-func-decl BIO_meth_set_destroy \
   --uncomment-func-decl BIO_meth_set_read \
   --uncomment-func-decl BIO_meth_set_write \
   --uncomment-func-decl BIO_meth_set_ctrl \
@@ -58,6 +62,7 @@ uncomment.sh "$1" --comment -h \
   --uncomment-func-decl BIO_set_shutdown \
   --uncomment-func-decl BIO_get_shutdown \
   --uncomment-regex 'BORINGSSL_MAKE_DELETER(BIO,' \
+  --uncomment-regex 'BORINGSSL_MAKE_DELETER(BIO_METHOD,' \
   --uncomment-regex 'BORINGSSL_MAKE_UP_REF(BIO,' \
   --uncomment-macro BIO_TYPE_MEM \
   --uncomment-macro BIO_TYPE_SOCKET \

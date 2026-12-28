@@ -47,6 +47,9 @@ void ReusableSchedulableCallback::cancel() {
 }
 
 std::optional<absl::Status> FilterChainWritable::tryImmediate() {
+  if (bridge_.detached()) {
+    return absl::CancelledError("filter chain bridge detached");
+  }
   if (!bridge_.writePaused()) {
     return absl::OkStatus();
   }
@@ -66,6 +69,10 @@ void FilterChainWritable::onCancel() {
 void FilterChainWritable::arm() {
   bridge_.setWriteResumeCallback([this]() {
     resume_cb_.scheduleCurrentIteration([this]() {
+      if (bridge_.detached()) {
+        complete(absl::CancelledError("filter chain bridge detached"));
+        return;
+      }
       if (bridge_.writePaused()) {
         arm();
         return;
@@ -76,6 +83,9 @@ void FilterChainWritable::arm() {
 }
 
 std::optional<absl::Status> InjectionBudgetAvailable::tryImmediate() {
+  if (bridge_.detached()) {
+    return absl::CancelledError("filter chain bridge detached");
+  }
   if (bridge_.tryConsumeInjectBudget()) {
     return absl::OkStatus();
   }
@@ -84,6 +94,10 @@ std::optional<absl::Status> InjectionBudgetAvailable::tryImmediate() {
 
 void InjectionBudgetAvailable::onStart() {
   budget_cb_.scheduleNextIteration([this]() {
+    if (bridge_.detached()) {
+      complete(absl::CancelledError("filter chain bridge detached"));
+      return;
+    }
     bridge_.resetInjectBudget();
     const bool consumed = bridge_.tryConsumeInjectBudget();
     ASSERT(consumed);
@@ -94,6 +108,9 @@ void InjectionBudgetAvailable::onStart() {
 void InjectionBudgetAvailable::onCancel() { budget_cb_.cancel(); }
 
 std::optional<absl::Status> InjectChunk::tryImmediate() {
+  if (bridge_.detached()) {
+    return absl::CancelledError("filter chain bridge detached");
+  }
   bridge_.injectData(chunk_);
   if (context().cancellation()->cancelled()) {
     return absl::CancelledError("coroutine cancelled");

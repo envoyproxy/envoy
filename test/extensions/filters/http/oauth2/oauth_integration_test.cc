@@ -338,9 +338,9 @@ typed_config:
   }
 
   virtual void checkClientSecretInRequest(absl::string_view token_secret) {
-    std::string request_body = oauth2_request_->body().toString();
-    const auto query_parameters =
-        Http::Utility::QueryParamsMulti::parseParameters(request_body, 0, true);
+    const auto query_parameters = Http::Utility::QueryParamsMulti::parseParameters(
+        oauth2_request_->body().toString(), 0, true);
+    last_oauth2_request_scope_ = query_parameters.getFirstValue("scope");
     auto secret = query_parameters.getFirstValue("client_secret");
 
     ASSERT_TRUE(secret.has_value());
@@ -501,6 +501,8 @@ typed_config:
 
   // The access token the fake authorization server returns.
   std::string access_token_value_{"bar"};
+  // The `scope` parameter of the last token endpoint request, if any.
+  std::optional<std::string> last_oauth2_request_scope_;
 
   const CookieNames default_cookie_names_{"BearerToken",  "OauthHMAC",  "OauthExpires", "IdToken",
                                           "RefreshToken", "OauthNonce", "CodeVerifier"};
@@ -586,6 +588,8 @@ TEST_P(OauthIntegrationTest, RefreshTokenFlow) {
 
   // 1. Do one authentication flow.
   doRefreshTokenFlow("token_secret", "hmac_secret");
+  // By default the refresh request carries no `scope`.
+  EXPECT_FALSE(last_oauth2_request_scope_.has_value());
 
   // 2. Reload secrets.
   EXPECT_EQ(test_server_->counter("sds.token.update_success")->value(), 1);
@@ -598,6 +602,55 @@ TEST_P(OauthIntegrationTest, RefreshTokenFlow) {
   test_server_->waitForCounter("sds.hmac.update_success", Eq(2), std::chrono::milliseconds(5000));
   // 3. Do another one refresh token flow.
   doRefreshTokenFlow("token_secret_1", "hmac_secret_1");
+}
+
+class OauthClientAssertionIntegrationTest : public OauthIntegrationTest {
+public:
+  void setOauthConfig() override {
+    OauthIntegrationTest::setOauthConfig();
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          auto* filter = hcm.mutable_http_filters(0);
+          envoy::extensions::filters::http::oauth2::v3::OAuth2 oauth2;
+          ASSERT_TRUE(filter->typed_config().UnpackTo(&oauth2));
+          oauth2.mutable_config()->set_auth_type(
+              envoy::extensions::filters::http::oauth2::v3::OAuth2Config::CLIENT_ASSERTION);
+          std::ignore = filter->mutable_typed_config()->PackFrom(oauth2);
+        });
+  }
+
+  void checkClientSecretInRequest(absl::string_view assertion) override {
+    const auto params = Http::Utility::QueryParamsMulti::parseParameters(
+        oauth2_request_->body().toString(), 0, true);
+    EXPECT_EQ("foo", params.getFirstValue("client_id").value_or(""));
+    EXPECT_EQ(assertion, params.getFirstValue("client_assertion").value_or(""));
+    EXPECT_EQ("urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+              params.getFirstValue("client_assertion_type").value_or(""));
+    EXPECT_FALSE(params.getFirstValue("client_secret").has_value());
+    EXPECT_TRUE(oauth2_request_->headers().get(Http::CustomHeaders::get().Authorization).empty());
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsAndGrpcTypes, OauthClientAssertionIntegrationTest,
+                         GRPC_CLIENT_INTEGRATION_PARAMS_WITH_GCM_FLAG,
+                         OauthIntegrationTest::oauthIntegrationParamsToString);
+
+TEST_P(OauthClientAssertionIntegrationTest, AuthenticationAndRefreshUseRotatedAssertion) {
+  on_server_init_function_ = [&]() {
+    createLdsStream();
+    sendLdsResponse({MessageUtil::getYamlStringFromMessage(listener_config_)}, "initial");
+  };
+  initialize();
+
+  doAuthenticationFlow("token_secret", "hmac_secret", TEST_STATE_CSRF_TOKEN, TEST_ENCODED_STATE,
+                       TEST_ENCRYPTED_CODE_VERIFIER);
+
+  TestEnvironment::renameFile(TestEnvironment::temporaryPath("token_secret_1.yaml"),
+                              TestEnvironment::temporaryPath("token_secret.yaml"));
+  test_server_->waitForCounter("sds.token.update_success", Eq(2), std::chrono::milliseconds(5000));
+
+  doRefreshTokenFlow("token_secret_1", "hmac_secret");
 }
 
 // Verify the behavior when the callback param is missing the state query param.
@@ -753,6 +806,62 @@ TEST_P(OauthIntegrationTestWithBasicAuth, AuthenticationFlow) {
   initialize();
   doAuthenticationFlow("token_secret", "hmac_secret", TEST_STATE_CSRF_TOKEN, TEST_ENCODED_STATE,
                        TEST_ENCRYPTED_CODE_VERIFIER);
+}
+
+class OauthIntegrationTestSendScopesOnRefresh : public OauthIntegrationTest {
+  void setOauthConfig() override {
+    config_helper_.prependFilter(TestEnvironment::substitute(R"EOF(
+name: oauth
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2
+  config:
+    token_endpoint:
+      cluster: oauth
+      uri: oauth.com/token
+      timeout: 3s
+    authorization_endpoint: https://oauth.com/oauth/authorize/
+    redirect_uri: "%REQ(x-forwarded-proto)%://%REQ(:authority)%/callback"
+    redirect_path_matcher:
+      path:
+        exact: /callback
+    signout_path:
+      path:
+        exact: /signout
+    credentials:
+      client_id: foo
+      token_secret:
+        name: token
+        sds_config:
+          path_config_source:
+            path: "{{ test_tmpdir }}/token_secret.yaml"
+      hmac_secret:
+        name: hmac
+        sds_config:
+          path_config_source:
+            path: "{{ test_tmpdir }}/hmac_secret.yaml"
+    auth_scopes:
+    - user
+    - openid
+    - email
+    send_scopes_on_refresh: true
+)EOF"));
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsAndGrpcTypes, OauthIntegrationTestSendScopesOnRefresh,
+                         GRPC_CLIENT_INTEGRATION_PARAMS_WITH_GCM_FLAG,
+                         OauthIntegrationTest::oauthIntegrationParamsToString);
+
+// With send_scopes_on_refresh, the refresh request to the token endpoint carries the configured
+// auth_scopes as a space-separated `scope` parameter.
+TEST_P(OauthIntegrationTestSendScopesOnRefresh, RefreshTokenFlowSendsScopes) {
+  on_server_init_function_ = [&]() {
+    createLdsStream();
+    sendLdsResponse({MessageUtil::getYamlStringFromMessage(listener_config_)}, "initial");
+  };
+  initialize();
+  doRefreshTokenFlow("token_secret", "hmac_secret");
+  EXPECT_EQ(last_oauth2_request_scope_, std::optional<std::string>("user openid email"));
 }
 
 class OauthUseRefreshTokenDisabled : public OauthIntegrationTest {
