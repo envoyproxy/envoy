@@ -15,17 +15,23 @@ namespace Tls {
 
 class TlsCertificateConfigImplTest : public SslCertsTest {};
 
-TEST_F(TlsCertificateConfigImplTest, RejectsCertificateLevelSslConfCommands) {
+TEST_F(TlsCertificateConfigImplTest, RejectsContextOnlyTlsParameters) {
   envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls;
   auto* cert = tls.mutable_common_tls_context()->add_tls_certificates();
   cert->mutable_certificate_chain()->set_inline_string("certificate");
   cert->mutable_private_key()->set_inline_string("key");
-  auto* command = cert->mutable_tls_params()->add_ssl_conf_commands();
-  command->set_name("Ciphersuites");
-  command->set_value("TLS_AES_128_GCM_SHA256");
-  auto config = ServerContextConfigImpl::create(tls, factory_context_, {}, false);
-  EXPECT_EQ(config.status().message(),
-            "ssl_conf_commands must be configured in common_tls_context");
+  auto* params = cert->mutable_tls_params();
+  auto check = [&] {
+    auto config = ServerContextConfigImpl::create(tls, factory_context_, {}, false);
+    EXPECT_EQ(config.status().message(),
+              "tls13_cipher_suites and client_signature_algorithms are supported only in "
+              "common_tls_context.tls_params");
+  };
+  params->add_tls13_cipher_suites("TLS_AES_128_GCM_SHA256");
+  check();
+  params->clear_tls13_cipher_suites();
+  params->add_client_signature_algorithms("rsa_pss_rsae_sha256");
+  check();
 }
 
 TEST_F(TlsCertificateConfigImplTest, NoCertLevelParamsIsNull) {

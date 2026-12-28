@@ -18,8 +18,7 @@
 #include "source/common/tls/ssl_handshaker.h"
 #include "source/common/tls/utility.h"
 
-#include "absl/algorithm/container.h"
-#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/strip.h"
 #include "openssl/crypto.h"
 #include "openssl/ssl.h"
@@ -158,6 +157,35 @@ getCipherSuitesPool(Singleton::Manager& singleton_manager, Event::Dispatcher& di
       });
 }
 
+absl::Status validateOpenSslList(const Protobuf::RepeatedPtrField<std::string>& names,
+                                 absl::string_view field, bool has_compliance_policy,
+                                 bool provided_by_handshaker) {
+  if (names.empty()) {
+    return absl::OkStatus();
+  }
+  if (has_compliance_policy) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(field, " cannot be combined with compliance_policies"));
+  }
+  if (provided_by_handshaker) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(field, " cannot override a setting provided by a custom handshaker"));
+  }
+#ifdef ENVOY_SSL_OPENSSL
+  // OpenSSL splits lists at colons and treats a '?' prefix as permission to skip unknown names.
+  for (const auto& name : names) {
+    if (name.empty() || name.find_first_of(":?") != std::string::npos ||
+        name.find('\0') != std::string::npos) {
+      return absl::InvalidArgumentError(
+          absl::StrCat(field, " requires one non-empty name per entry"));
+    }
+  }
+  return absl::OkStatus();
+#else
+  return absl::InvalidArgumentError(absl::StrCat(field, " requires an OpenSSL build"));
+#endif
+}
+
 } // namespace
 
 ContextConfigImpl::ContextConfigImpl(
@@ -179,9 +207,12 @@ ContextConfigImpl::ContextConfigImpl(
               ->getObject(StringUtil::nonEmptyStringOrDefault(
                   RepeatedPtrUtil::join(config.tls_params().cipher_suites(), ":"),
                   default_cipher_suites))),
+      tls13_cipher_suites_(RepeatedPtrUtil::join(config.tls_params().tls13_cipher_suites(), ":")),
       ecdh_curves_(StringUtil::nonEmptyStringOrDefault(
           RepeatedPtrUtil::join(config.tls_params().ecdh_curves(), ":"), default_curves)),
       signature_algorithms_(RepeatedPtrUtil::join(config.tls_params().signature_algorithms(), ":")),
+      client_signature_algorithms_(
+          RepeatedPtrUtil::join(config.tls_params().client_signature_algorithms(), ":")),
       tls_certificate_providers_(
           getTlsCertificateConfigProviders(config, factory_context, creation_status)),
       certificate_validation_context_provider_(getCertificateValidationContextConfigProvider(
@@ -271,35 +302,14 @@ ContextConfigImpl::ContextConfigImpl(
   capabilities_ = handshaker_factory->capabilities();
   sslctx_cb_ = handshaker_factory->sslctxCb(handshaker_factory_context);
 
-  const auto& commands = config.tls_params().ssl_conf_commands();
-  if (!commands.empty()) {
-#ifdef ENVOY_SSL_OPENSSL
-    // Keep certificate selection, OCSP and peer verification under Envoy's control.
-    // OpenSSL configuration file command names are case insensitive.
-    static constexpr absl::string_view kSupportedCommands[] = {
-        "Ciphersuites", "Groups",     "Curves", "SignatureAlgorithms", "ClientSignatureAlgorithms",
-        "MinProtocol",  "MaxProtocol"};
-    for (int i = 0; i < commands.size(); ++i) {
-      const auto& command = commands[i];
-      if (command.name().empty() || command.name().find('\0') != std::string::npos ||
-          command.value().find('\0') != std::string::npos) {
-        creation_status = absl::InvalidArgumentError(
-            "ssl_conf_commands requires non-empty names and disallows embedded NUL bytes");
-        return;
-      }
-      if (absl::c_none_of(kSupportedCommands, [&command](absl::string_view name) {
-            return absl::EqualsIgnoreCase(name, command.name());
-          })) {
-        creation_status = absl::InvalidArgumentError(
-            fmt::format("Unsupported command in ssl_conf_commands[{}]", i));
-        return;
-      }
-    }
-    ssl_conf_commands_.assign(commands.begin(), commands.end());
-#else
-    creation_status = absl::InvalidArgumentError("ssl_conf_commands requires an OpenSSL build");
-#endif
-  }
+  const auto& params = config.tls_params();
+  creation_status = validateOpenSslList(params.tls13_cipher_suites(), "tls13_cipher_suites",
+                                        compliance_policy_.has_value(),
+                                        capabilities_.provides_ciphers_and_curves);
+  RETURN_ONLY_IF_NOT_OK_REF(creation_status);
+  creation_status =
+      validateOpenSslList(params.client_signature_algorithms(), "client_signature_algorithms",
+                          compliance_policy_.has_value(), capabilities_.provides_sigalgs);
 }
 
 absl::StatusOr<Ssl::CertificateValidationContextConfigPtr>

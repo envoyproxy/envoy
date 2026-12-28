@@ -162,9 +162,10 @@ TlsCertificateConfigImpl::TlsCertificateConfigImpl(
   RETURN_ONLY_IF_NOT_OK_REF(creation_status);
   if (config.has_tls_params()) {
     const auto& params = config.tls_params();
-    if (!params.ssl_conf_commands().empty()) {
-      creation_status =
-          absl::InvalidArgumentError("ssl_conf_commands must be configured in common_tls_context");
+    if (!params.tls13_cipher_suites().empty() || !params.client_signature_algorithms().empty()) {
+      creation_status = absl::InvalidArgumentError(
+          "tls13_cipher_suites and client_signature_algorithms are supported only in "
+          "common_tls_context.tls_params");
       return;
     }
     tls_params_ = TlsParams{

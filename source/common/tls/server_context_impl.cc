@@ -243,10 +243,9 @@ ServerContextImpl::ServerContextImpl(
     }
   }
 
-  // The session context ID does not capture the policy applied by SSL_CONF_cmd.
-  // Use the same opt-out as validators that cannot represent their full policy.
-  const bool supports_session_resumption =
-      config.sslConfCommands().empty() && cert_validator_->supportsSessionResumption();
+  // Disable session resumption if the certificate validator can't reflect everything that affects
+  // whether a peer certificate is accepted in the session context ID.
+  const bool supports_session_resumption = cert_validator_->supportsSessionResumption();
 
   // Compute the session context ID hash. We use all the certificate identities,
   // since we should have a common ID for session resumption no matter what cert
@@ -355,6 +354,7 @@ enum class SessionContextIdField : uint8_t {
   CertificateValidationDigest = 6,
   ServerName = 7,
   RequireClientCertificate = 8,
+  ClientSignatureAlgorithms = 9,
 };
 
 // Hashes a field of the session context ID. With prefix_type_and_length, the type and the length
@@ -479,6 +479,16 @@ ServerContextImpl::generateHashForSessionContextId(const Envoy::Ssl::ServerConte
         md, prefix_type_and_length, SessionContextIdField::RequireClientCertificate,
         &require_client_certificate, sizeof(require_client_certificate));
   }
+
+#ifdef ENVOY_SSL_OPENSSL
+  // A resumed connection skips client authentication. Bind tickets to the configured list.
+  const auto& client_sigalgs = config.clientSignatureAlgorithms();
+  if (!client_sigalgs.empty()) {
+    updateDigestForSessionContextIdField(md, prefix_type_and_length,
+                                         SessionContextIdField::ClientSignatureAlgorithms,
+                                         client_sigalgs.data(), client_sigalgs.size());
+  }
+#endif
 
   // Hash configured SNIs for this context, so that sessions cannot be resumed across different
   // filter chains, even when using the same server certificate.

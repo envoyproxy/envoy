@@ -284,21 +284,14 @@ cat >> "$1" <<'EOF'
 #endif
 EOF
 
-# Apply OpenSSL configuration commands without exposing OpenSSL types to callers.
+# OpenSSL-specific TLS context settings.
 cat >> "$1" <<'EOF'
-#ifndef ENVOY_OPENSSL_SSL_CONF_COMMAND_H
-#define ENVOY_OPENSSL_SSL_CONF_COMMAND_H
 #ifdef __cplusplus
 extern "C" {
 #endif
-typedef struct {
-  const char* name;
-  const char* value;
-} SSL_CONF_COMMAND;
-
-int SSL_CTX_apply_conf_commands(SSL_CTX*, const SSL_CONF_COMMAND*, size_t, size_t*);
+int SSL_CTX_set_strict_tls13_cipher_list(SSL_CTX*, const char*);
+OPENSSL_EXPORT int SSL_CTX_set1_client_sigalgs_list(SSL_CTX *ctx, const char *str);
 #ifdef __cplusplus
 }
 #endif
-#endif  // ENVOY_OPENSSL_SSL_CONF_COMMAND_H
 EOF

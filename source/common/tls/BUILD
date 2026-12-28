@@ -153,7 +153,6 @@ envoy_cc_library(
         "//source/common/ssl:certificate_validation_context_config_impl_lib",
         "//source/common/ssl:ssl_lib",
         "//source/common/ssl:tls_certificate_config_impl_lib",
-        "@abseil-cpp//absl/algorithm:container",
         "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/extensions/transport_sockets/tls/v3:pkg_cc_proto",
     ],

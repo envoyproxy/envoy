@@ -11,42 +11,47 @@ requirements (TLS1.2, SNI, etc.). Envoy supports the following TLS features:
 
 * **Configurable ciphers**: Each TLS listener and client can use
   :ref:`cipher_suites <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.cipher_suites>`
-  to configure cipher suites for TLS 1.2 and earlier.
-* **OpenSSL configuration commands**: On OpenSSL builds, each listener or upstream cluster can
-  set an ordered list of
-  :ref:`ssl_conf_commands <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.ssl_conf_commands>`
-  in ``common_tls_context.tls_params``. For example, the following configuration selects key
-  exchange groups and limits TLS 1.3 cipher suites to AES-GCM. It keeps a separate cipher list
-  for TLS 1.2.
+  for TLS 1.2 and earlier. On OpenSSL builds, use
+  :ref:`tls13_cipher_suites <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.tls13_cipher_suites>`
+  to configure TLS 1.3 independently. For example, this configuration limits TLS 1.3
+  to two AES-GCM suites and selects a separate suite for TLS 1.2.
 
   .. code-block:: yaml
 
-    tls_params:
-      tls_maximum_protocol_version: TLSv1_3
-      cipher_suites:
-        - ECDHE-RSA-AES256-GCM-SHA384
-      ssl_conf_commands:
-        - name: Groups
-          value: "X25519:P-256"
-        - name: Ciphersuites
-          value: "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256"
+    common_tls_context:
+      tls_params:
+        tls_maximum_protocol_version: TLSv1_3
+        cipher_suites:
+          - ECDHE-RSA-AES256-GCM-SHA384
+        tls13_cipher_suites:
+          - TLS_AES_256_GCM_SHA384
+          - TLS_AES_128_GCM_SHA256
 
-  Envoy accepts ``Ciphersuites``, ``Groups``, ``Curves``, ``SignatureAlgorithms``,
-  ``ClientSignatureAlgorithms``, ``MinProtocol`` and ``MaxProtocol``. It passes these commands
-  to `SSL_CONF_cmd <https://docs.openssl.org/3.5/man3/SSL_CONF_cmd/>`_ in configuration
-  file mode. Names are case insensitive and may repeat. The linked OpenSSL version
-  determines which values it accepts. Use Envoy's TLS certificate and validation fields
-  for private keys, certificates and trusted CAs.
+  An empty or omitted list keeps the TLS library defaults. Envoy rejects the entire
+  configuration if any entry is empty, unknown or belongs to an earlier TLS version.
+  BoringSSL builds reject a non-empty ``tls13_cipher_suites`` list.
 
-  Commands run after the common TLS parameters and before the custom handshaker callback
-  and compliance policy. Envoy rejects unsupported commands and errors applying or
-  finalizing the list. BoringSSL builds reject non-empty lists.
+* **Client authentication signatures**. On OpenSSL builds,
+  :ref:`client_signature_algorithms <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.client_signature_algorithms>`
+  lets a listener request an RSA signature from clients while using an ECDSA certificate
+  itself. An upstream cluster can use the same field to restrict how it signs with its
+  client certificate. For example, add the following to an existing mutual TLS configuration.
 
-  .. attention::
+  .. code-block:: yaml
 
-    Configuring any command disables both stateful and stateless downstream session
-    resumption. Each downstream connection performs a full handshake. Omit the list
-    to preserve the existing behavior.
+    common_tls_context:
+      tls_params:
+        client_signature_algorithms:
+          - rsa_pss_rsae_sha256
+          - rsa_pss_rsae_sha384
+          - rsa_pkcs1_sha256
+
+  An empty list inherits ``signature_algorithms`` or the library defaults. Changing the
+  client authentication list prevents downstream sessions from resuming across the change.
+
+  Both OpenSSL settings apply only to ``common_tls_context.tls_params``. Neither can be
+  combined with a context or per-certificate compliance policy, or with a custom handshaker
+  that supplies the corresponding setting.
 
 * **Client certificates**: Upstream/client connections can present a client certificate in addition
   to server certificate verification.
