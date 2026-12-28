@@ -239,6 +239,9 @@ public:
   const Http::Utility::QueryParamsMulti& authorizationQueryParams() const {
     return authorization_query_params_;
   }
+  const std::vector<std::string>& forwardAuthorizationQueryParameters() const {
+    return forward_authorization_query_parameters_;
+  }
   const Formatter::Formatter& redirectUri() const { return *redirect_uri_formatter_; }
   const std::vector<std::string>& allowedRedirectDomains() const {
     return allowed_redirect_domains_;
@@ -345,6 +348,7 @@ private:
   Formatter::FormatterPtr post_logout_redirect_uri_formatter_;
   const bool disable_post_logout_redirect_uri_ : 1;
   const Http::Utility::QueryParamsMulti authorization_query_params_;
+  const std::vector<std::string> forward_authorization_query_parameters_;
   const std::string client_id_;
   Formatter::FormatterPtr redirect_uri_formatter_;
   Formatter::FormatterPtr original_request_uri_formatter_;

@@ -1197,6 +1197,70 @@ TEST_P(OauthChunkedCookieIntegrationTest, LargeAccessTokenIsChunkedAndRejoined) 
   cleanup();
 }
 
+class OauthForwardAuthorizationQueryParametersIntegrationTest : public OauthIntegrationTest {
+public:
+  void setOauthConfig() override {
+    OauthIntegrationTest::setOauthConfig();
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          auto* filter = hcm.mutable_http_filters(0);
+          envoy::extensions::filters::http::oauth2::v3::OAuth2 oauth2;
+          ASSERT_TRUE(filter->typed_config().UnpackTo(&oauth2));
+          oauth2.mutable_config()->set_authorization_endpoint(
+              "https://oauth.com/oauth/authorize/?prompt=select_account");
+          oauth2.mutable_config()->add_forward_authorization_query_parameters("login_hint");
+          oauth2.mutable_config()->add_forward_authorization_query_parameters("prompt");
+          std::ignore = filter->mutable_typed_config()->PackFrom(oauth2);
+        });
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsAndGrpcTypes,
+                         OauthForwardAuthorizationQueryParametersIntegrationTest,
+                         GRPC_CLIENT_INTEGRATION_PARAMS_WITH_GCM_FLAG,
+                         OauthIntegrationTest::oauthIntegrationParamsToString);
+
+TEST_P(OauthForwardAuthorizationQueryParametersIntegrationTest,
+       ForwardsAllowlistedQueryParamsToAuthorizationEndpoint) {
+  on_server_init_function_ = [&]() {
+    createLdsStream();
+    sendLdsResponse({MessageUtil::getYamlStringFromMessage(listener_config_)}, "initial");
+  };
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  Http::TestRequestHeaderMapImpl headers{
+      {":method", "GET"},
+      {":path", "/login?login_hint=alice%2Btest%40example.com&prompt=login&unlisted=dropme"},
+      {":scheme", "http"},
+      {"x-forwarded-proto", "http"},
+      {":authority", "authority"}};
+
+  auto response = codec_client_->makeHeaderOnlyRequest(headers);
+  response->waitForHeaders();
+  EXPECT_EQ("302", response->headers().getStatusValue());
+
+  const std::string location(response->headers().getLocationValue());
+  const auto params = Http::Utility::QueryParamsMulti::parseQueryString(location);
+  EXPECT_EQ(params.getFirstValue("login_hint"), "alice%2Btest%40example.com");
+  EXPECT_EQ(params.getFirstValue("prompt"), "login");
+  EXPECT_FALSE(params.getFirstValue("unlisted").has_value());
+  EXPECT_EQ(params.getFirstValue("client_id"), "foo");
+  EXPECT_EQ(params.getFirstValue("response_type"), "code");
+
+  ASSERT_TRUE(params.getFirstValue("state").has_value());
+  const std::string decoded_state = Base64Url::decode(params.getFirstValue("state").value());
+  EXPECT_THAT(
+      decoded_state,
+      testing::HasSubstr(
+          "\"url\":\"http://authority/login?login_hint=alice%2Btest%40example.com&prompt=login"
+          "&unlisted=dropme\""));
+
+  RELEASE_ASSERT(response->waitForEndStream(), "unexpected timeout");
+  cleanup();
+}
+
 } // namespace
 } // namespace Oauth2
 } // namespace HttpFilters

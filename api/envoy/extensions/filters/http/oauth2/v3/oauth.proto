@@ -269,7 +269,7 @@ message TokenCookieChunking {
 
 // OAuth config
 //
-// [#next-free-field: 36]
+// [#next-free-field: 37]
 message OAuth2Config {
   enum AuthType {
     // The ``client_id`` and ``client_secret`` will be sent in the URL encoded request body.
@@ -531,6 +531,31 @@ message OAuth2Config {
   // :ref:`use_refresh_token <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.use_refresh_token>`
   // is enabled. Defaults to false.
   bool send_scopes_on_refresh = 35;
+
+  // Optional allowlist of query parameter names from the incoming request to forward to the
+  // :ref:`authorization_endpoint <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.authorization_endpoint>`
+  // when redirecting unauthenticated requests for authorization (for example ``login_hint``,
+  // ``domain_hint``, ``ui_locales``, or ``prompt``).
+  //
+  // When an allowlisted parameter is present on the incoming request with a non-empty value, its
+  // first decoded value is percent-encoded and added to the authorization redirect query string,
+  // overriding any static value with the same name configured on ``authorization_endpoint``. If
+  // the parameter is absent or has an empty value, it is not forwarded and any static value on
+  // ``authorization_endpoint`` is preserved. The original request URL encoded in the OAuth2
+  // ``state`` parameter is unchanged.
+  //
+  // Parameter names must be non-empty, unique, and must not contain whitespace, control characters,
+  // or query delimiter characters (``&``, ``#``, ``=``, ``?``). Security-critical and
+  // filter-managed OAuth2/OIDC parameters (``client_id``, ``code_challenge``,
+  // ``code_challenge_method``, ``nonce``, ``redirect_uri``, ``request``, ``request_uri``,
+  // ``resource``, ``response_mode``, ``response_type``, ``scope``, and ``state``) are rejected
+  // case-insensitively at configuration load time.
+  //
+  // If empty (the default), no query parameters from the incoming request are forwarded.
+  repeated string forward_authorization_query_parameters = 36 [(validate.rules).repeated = {
+    unique: true
+    items {string {min_len: 1 pattern: "^[^\\x00-\\x20\\x7f&#=?]+$"}}
+  }];
 }
 
 // Per-route OAuth2 config.
