@@ -8150,6 +8150,50 @@ fn test_http_filter_state_fields() {
   assert_eq!(filter.get_filter_state_field_int(b"other", b"delta"), None);
 }
 
+// What the inject FFI stubs below last received, as the data and the end of stream flag.
+static INJECTED_REQUEST_DATA: std::sync::Mutex<Option<(String, bool)>> =
+  std::sync::Mutex::new(None);
+static INJECTED_RESPONSE_DATA: std::sync::Mutex<Option<(String, bool)>> =
+  std::sync::Mutex::new(None);
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_inject_request_data(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
+  data: abi::envoy_dynamic_module_type_module_buffer,
+  end_stream: bool,
+) -> bool {
+  *INJECTED_REQUEST_DATA.lock().unwrap() = Some((module_buffer_to_string(data), end_stream));
+  true
+}
+
+// Drops every call, as Envoy does from inside the filter chain, so the test sees false come back.
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_inject_response_data(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
+  data: abi::envoy_dynamic_module_type_module_buffer,
+  end_stream: bool,
+) -> bool {
+  *INJECTED_RESPONSE_DATA.lock().unwrap() = Some((module_buffer_to_string(data), end_stream));
+  false
+}
+
+#[test]
+fn test_http_inject_data() {
+  let mut filter = http::EnvoyHttpFilterImpl {
+    raw_ptr: std::ptr::null_mut(),
+  };
+  assert!(filter.inject_request_data(b"request", true));
+  assert_eq!(
+    *INJECTED_REQUEST_DATA.lock().unwrap(),
+    Some(("request".to_string(), true))
+  );
+  assert!(!filter.inject_response_data(b"response", false));
+  assert_eq!(
+    *INJECTED_RESPONSE_DATA.lock().unwrap(),
+    Some(("response".to_string(), false))
+  );
+}
+
 // Single-slot store backing the has_filter_state FFI stub below.
 static HAS_FILTER_STATE_RESULT: std::sync::atomic::AtomicBool =
   std::sync::atomic::AtomicBool::new(false);

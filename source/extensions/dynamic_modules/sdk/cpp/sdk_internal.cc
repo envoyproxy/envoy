@@ -791,6 +791,18 @@ public:
     envoy_dynamic_module_callback_http_filter_continue_encoding(host_plugin_ptr_);
   }
 
+  bool injectRequestData(std::string_view data, bool end_stream) override {
+    return envoy_dynamic_module_callback_http_inject_request_data(
+        host_plugin_ptr_, envoy_dynamic_module_type_module_buffer{data.data(), data.size()},
+        end_stream);
+  }
+
+  bool injectResponseData(std::string_view data, bool end_stream) override {
+    return envoy_dynamic_module_callback_http_inject_response_data(
+        host_plugin_ptr_, envoy_dynamic_module_type_module_buffer{data.data(), data.size()},
+        end_stream);
+  }
+
   void clearRouteCache() override {
     envoy_dynamic_module_callback_http_clear_route_cache(host_plugin_ptr_);
   }

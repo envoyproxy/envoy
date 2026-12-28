@@ -1309,6 +1309,26 @@ func (h *dymHttpFilterHandle) ContinueResponse() {
 	)
 }
 
+func (h *dymHttpFilterHandle) InjectRequestData(data []byte, endOfStream bool) bool {
+	ok := C.envoy_dynamic_module_callback_http_inject_request_data(
+		h.hostPluginPtr,
+		bytesToModuleBuffer(data),
+		(C.bool)(endOfStream),
+	)
+	runtime.KeepAlive(data)
+	return bool(ok)
+}
+
+func (h *dymHttpFilterHandle) InjectResponseData(data []byte, endOfStream bool) bool {
+	ok := C.envoy_dynamic_module_callback_http_inject_response_data(
+		h.hostPluginPtr,
+		bytesToModuleBuffer(data),
+		(C.bool)(endOfStream),
+	)
+	runtime.KeepAlive(data)
+	return bool(ok)
+}
+
 func (h *dymHttpFilterHandle) ClearRouteCache() {
 	C.envoy_dynamic_module_callback_http_clear_route_cache(h.hostPluginPtr)
 }

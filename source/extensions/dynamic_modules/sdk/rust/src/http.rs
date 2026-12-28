@@ -336,8 +336,8 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// case the filter learns that the stream ended only when it is dropped.
   ///
   /// The stream is already complete, so Envoy drops a call to send a response, reset or recreate
-  /// the stream, send an immediate go away, continue the filter chain or append to a buffered body
-  /// made from here on.
+  /// the stream, send an immediate go away, continue the filter chain, append to a buffered body or
+  /// inject body data made from here on.
   fn on_stream_complete(&self, _envoy_filter: &mut EHF) {}
 
   /// This is called when the HTTP callout is done. Envoy reports a failure of a callout in flight
@@ -2192,6 +2192,37 @@ pub trait EnvoyHttpFilter {
   /// This is exactly the same as [`EnvoyHttpFilter::continue_decoding`], but it is
   /// used to continue the encoding of the HTTP response.
   fn continue_encoding(&mut self);
+
+  /// Send the given data to the filters after this one as request body, without Envoy's
+  /// buffering. `end_stream` is true for the data that ends the request.
+  ///
+  /// This ends a request whose [`HttpFilter::on_request_headers`] returned
+  /// `ContinueAndDontEndStream`, or passes on body data that [`HttpFilter::on_request_body`] held
+  /// by returning `StopIterationNoBuffer`. Trailers cannot follow injected data, so a filter that
+  /// injects the end of the request stops any body or trailers the request still carries.
+  ///
+  /// Call it from outside the filter chain, such as from [`HttpFilter::on_scheduled`] or
+  /// [`HttpFilter::on_http_callout_done`]. Envoy drops a call from inside a request or response
+  /// headers, body, trailers or watermark hook of this filter, a call before the request headers
+  /// reached this filter, a call after the end of the request passed this filter, a call that ends
+  /// the request before this filter held its end through `ContinueAndDontEndStream` or a held last
+  /// chunk, a call after this filter sent a local reply or its own response, and a call from
+  /// [`HttpFilter::on_local_reply`] or from or after [`HttpFilter::on_stream_complete`].
+  ///
+  /// A filter whose trailers hook held the trailers may inject data without the end ahead of them,
+  /// then continue the request. Envoy does not slow injected request data down when the upstream
+  /// backs up, so a filter bounds the request data it holds and injects. While the runtime guard
+  /// `filter_manager_per_filter_buffer` is off, a later filter that stopped the request headers and
+  /// resumes first sends the request on without the data, so a filter that injects runs after any
+  /// filter that stops the request headers.
+  ///
+  /// Returns false when Envoy dropped the call.
+  fn inject_request_data(&mut self, data: &[u8], end_stream: bool) -> bool;
+
+  /// This is exactly the same as [`EnvoyHttpFilter::inject_request_data`], but it is used to
+  /// send response body data to the filters after this one. A filter that sends its own response
+  /// uses [`EnvoyHttpFilter::send_response_data`] instead.
+  fn inject_response_data(&mut self, data: &[u8], end_stream: bool) -> bool;
 
   /// Create a new implementation of the [`EnvoyHttpFilterScheduler`] trait.
   ///
@@ -4386,6 +4417,26 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
   fn continue_encoding(&mut self) {
     unsafe {
       abi::envoy_dynamic_module_callback_http_filter_continue_encoding(self.raw_ptr);
+    }
+  }
+
+  fn inject_request_data(&mut self, data: &[u8], end_stream: bool) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_inject_request_data(
+        self.raw_ptr,
+        bytes_to_module_buffer(data),
+        end_stream,
+      )
+    }
+  }
+
+  fn inject_response_data(&mut self, data: &[u8], end_stream: bool) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_inject_response_data(
+        self.raw_ptr,
+        bytes_to_module_buffer(data),
+        end_stream,
+      )
     }
   }
 

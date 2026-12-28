@@ -3569,6 +3569,14 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_http_received_buffered_request_bod
 WEAK_STUB(bool, envoy_dynamic_module_callback_http_received_buffered_response_body, false,
           envoy_dynamic_module_type_http_filter_envoy_ptr)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_inject_request_data, false,
+          envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer,
+          bool)
+
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_inject_response_data, false,
+          envoy_dynamic_module_type_http_filter_envoy_ptr, envoy_dynamic_module_type_module_buffer,
+          bool)
+
 WEAK_STUB_VOID(envoy_dynamic_module_callback_http_set_dynamic_metadata_number,
                envoy_dynamic_module_type_http_filter_envoy_ptr,
                envoy_dynamic_module_type_module_buffer, envoy_dynamic_module_type_module_buffer,

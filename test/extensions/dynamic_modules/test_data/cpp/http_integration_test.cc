@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cctype>
 #include <format>
 #include <map>
 #include <memory>
@@ -1014,6 +1015,61 @@ public:
 };
 
 REGISTER_HTTP_FILTER_CONFIG_FACTORY(HttpCalloutsConfigFactory, "http_callouts");
+
+// -----------------------------------------------------------------------------
+// InjectHeldBody
+// -----------------------------------------------------------------------------
+
+// Holds every request body chunk with StopNoBuffer and, once the body ends, injects it upper-cased
+// from a scheduled function. An injection from inside the body hook has to be dropped, so only then
+// does the filter upper-case the body and inject it from the function, and an allowed in-hook
+// injection sends the body unchanged, which the test catches.
+class InjectHeldBodyFilter : public HttpFilter {
+public:
+  InjectHeldBodyFilter(HttpFilterHandle& handle) : handle_(handle) {}
+
+  HeadersStatus onRequestHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
+
+  BodyStatus onRequestBody(BodyBuffer& body, bool end_stream) override {
+    for (const auto& chunk : body.getChunks()) {
+      held_.append(chunk.toStringView());
+    }
+    if (!end_stream || handle_.injectRequestData(held_, true)) {
+      return BodyStatus::StopNoBuffer;
+    }
+    std::transform(held_.begin(), held_.end(), held_.begin(),
+                   [](unsigned char c) { return std::toupper(c); });
+    handle_.getScheduler()->schedule([this]() { handle_.injectRequestData(held_, true); });
+    return BodyStatus::StopNoBuffer;
+  }
+
+  TrailersStatus onRequestTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  HeadersStatus onResponseHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
+  BodyStatus onResponseBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onResponseTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  void onStreamComplete() override {}
+  void onDestroy() override {}
+
+private:
+  HttpFilterHandle& handle_;
+  std::string held_;
+};
+
+class InjectHeldBodyFilterFactory : public HttpFilterFactory {
+public:
+  std::unique_ptr<HttpFilter> create(HttpFilterHandle& handle) override {
+    return std::make_unique<InjectHeldBodyFilter>(handle);
+  }
+};
+
+class InjectHeldBodyConfigFactory : public HttpFilterConfigFactory {
+public:
+  std::unique_ptr<HttpFilterFactory> create(HttpFilterConfigHandle&, std::string_view) override {
+    return std::make_unique<InjectHeldBodyFilterFactory>();
+  }
+};
+
+REGISTER_HTTP_FILTER_CONFIG_FACTORY(InjectHeldBodyConfigFactory, "inject_held_body");
 
 // -----------------------------------------------------------------------------
 // HttpFilterScheduler

@@ -75,8 +75,8 @@ public:
 
   /**
    * Returns true when the module may not send a response, reset or recreate the stream, send an
-   * immediate go away, continue the filter chain or add buffered data now, and logs the dropped
-   * operation. The local reply hook
+   * immediate go away, continue the filter chain, add buffered data or inject data now, and logs
+   * the dropped operation. The local reply hook
    * runs with a local reply already in progress, where the filter manager asserts that none starts
    * and where these operations would re-enter it, and the stream has already completed afterwards.
    * The module's call is dropped, as one after destroy is.
@@ -270,6 +270,18 @@ public:
   void continueEncoding();
 
   /**
+   * Sends the data to the filters after this one as request body, through
+   * injectDecodedDataToFilterChain(). Returns false and sends nothing when the filter manager may
+   * not take it now, as envoy_dynamic_module_callback_http_inject_request_data documents.
+   */
+  bool injectRequestData(absl::string_view data, bool end_stream);
+
+  /**
+   * The response counterpart of injectRequestData(), through injectEncodedDataToFilterChain().
+   */
+  bool injectResponseData(absl::string_view data, bool end_stream);
+
+  /**
    * Sends an HTTP callout to the specified cluster with the given message.
    */
   envoy_dynamic_module_type_http_callout_init_result
@@ -336,6 +348,61 @@ private:
    * entry point regardless of which runs first.
    */
   void maybeRegisterDownstreamWatermarkCallbacks();
+
+  // RAII guard placed at each filter manager callback that calls the module: the decode and encode
+  // headers, data and trailers callbacks and the watermark callbacks. The filter manager is
+  // iterating while one runs, so the module may not inject data from inside it. The scheduled and
+  // callout hooks run outside the filter chain and do not take it.
+  class FilterChainCallbackScope {
+  public:
+    explicit FilterChainCallbackScope(DynamicModuleHttpFilter& filter) : filter_(filter) {
+      ++filter_.filter_chain_callback_depth_;
+    }
+    ~FilterChainCallbackScope() { --filter_.filter_chain_callback_depth_; }
+
+  private:
+    DynamicModuleHttpFilter& filter_;
+  };
+
+  // Depth of nested filter manager callbacks. See FilterChainCallbackScope.
+  uint32_t filter_chain_callback_depth_ = 0;
+
+  // Returns true, and logs why, when an injection may not run now: when streamControlBlocked()
+  // blocks it, after this filter sent its own response, before the headers of the direction reached
+  // this filter, while a filter manager callback of this filter runs, after the end of the
+  // direction passed it, or for an end while this filter does not hold the end of the direction.
+  bool injectBlocked(absl::string_view operation, Http::StreamFilterCallbacks& callbacks,
+                     bool headers_received, bool end_passed, bool ends_without_the_end);
+
+  // Set once decodeHeaders() or encodeHeaders() reaches this filter. Injected data first passes the
+  // headers on with injectDecodedHeadersToFilterChain() or injectEncodedHeadersToFilterChain(), so
+  // an injection before the headers reach this filter would send them past an earlier filter that
+  // still stops them.
+  bool request_headers_received_ = false;
+  bool response_headers_received_ = false;
+
+  // Set once the end of the direction left this filter, or the filter manager holds it at this
+  // filter to send on later: when a headers or body callback that saw the end returns any status
+  // but ContinueAndDontEndStream or StopIterationNoBuffer, when a trailers callback lets the
+  // trailers on, when a continue releases trailers this filter held, and when an injection ends the
+  // direction. An injection after that would send data past the end of the stream, which the
+  // filter manager drops on the request and passes to the codec on the response.
+  bool request_end_passed_ = false;
+  bool response_end_passed_ = false;
+
+  // Set when a headers hook returns ContinueAndDontEndStream on the end of the stream, or a body
+  // hook holds the chunk that ends it with StopIterationNoBuffer. The filter then holds the end of
+  // its direction, and only then may an injection end the stream. An injected end before the
+  // stream's own end reaches the filter would leave the client's later frames behind the end, which
+  // the filter manager asserts against.
+  bool request_end_held_ = false;
+  bool response_end_held_ = false;
+
+  // Set while a trailers callback holds the trailers with StopIteration. Data may still be injected
+  // ahead of them, as the filter manager ends the stream with the trailers, but not the end of the
+  // stream, which would come before trailers that are still to follow.
+  bool request_trailers_held_ = false;
+  bool response_trailers_held_ = false;
 
   // True when the decode or encode direction is in the continue state. Tracked per direction to
   // avoid prohibited repeat continueDecoding() or continueEncoding() calls, and so a continue in
