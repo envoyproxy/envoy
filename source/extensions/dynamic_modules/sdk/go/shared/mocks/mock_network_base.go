@@ -222,6 +222,20 @@ func (mr *MockNetworkFilterHandleMockRecorder) EnableHalfClose(enabled any) *gom
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnableHalfClose", reflect.TypeOf((*MockNetworkFilterHandle)(nil).EnableHalfClose), enabled)
 }
 
+// EnableWriteBufferDrainedEvents mocks base method.
+func (m *MockNetworkFilterHandle) EnableWriteBufferDrainedEvents() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "EnableWriteBufferDrainedEvents")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// EnableWriteBufferDrainedEvents indicates an expected call of EnableWriteBufferDrainedEvents.
+func (mr *MockNetworkFilterHandleMockRecorder) EnableWriteBufferDrainedEvents() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "EnableWriteBufferDrainedEvents", reflect.TypeOf((*MockNetworkFilterHandle)(nil).EnableWriteBufferDrainedEvents))
+}
+
 // GetBufferLimit mocks base method.
 func (m *MockNetworkFilterHandle) GetBufferLimit() uint32 {
 	m.ctrl.T.Helper()
@@ -277,6 +291,21 @@ func (m *MockNetworkFilterHandle) GetConnectionState() shared.NetworkConnectionS
 func (mr *MockNetworkFilterHandleMockRecorder) GetConnectionState() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetConnectionState", reflect.TypeOf((*MockNetworkFilterHandle)(nil).GetConnectionState))
+}
+
+// GetConnectionWriteBufferLength mocks base method.
+func (m *MockNetworkFilterHandle) GetConnectionWriteBufferLength() (uint64, bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetConnectionWriteBufferLength")
+	ret0, _ := ret[0].(uint64)
+	ret1, _ := ret[1].(bool)
+	return ret0, ret1
+}
+
+// GetConnectionWriteBufferLength indicates an expected call of GetConnectionWriteBufferLength.
+func (mr *MockNetworkFilterHandleMockRecorder) GetConnectionWriteBufferLength() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetConnectionWriteBufferLength", reflect.TypeOf((*MockNetworkFilterHandle)(nil).GetConnectionWriteBufferLength))
 }
 
 // GetDirectRemoteAddress mocks base method.

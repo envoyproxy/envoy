@@ -1,0 +1,25 @@
+static_resources:
+  clusters:
+  - name: service
+    type: STRICT_DNS
+    load_assignment:
+      cluster_name: service
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: thrift-service
+                port_value: 9090
+    health_checks:
+    - timeout: 1s
+      interval: 10s
+      unhealthy_threshold: 2
+      healthy_threshold: 2
+      custom_health_check:
+        name: envoy.health_checkers.thrift
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.health_checkers.thrift.v3.Thrift
+          method_name: ping
+          transport: HEADER
+          protocol: BINARY

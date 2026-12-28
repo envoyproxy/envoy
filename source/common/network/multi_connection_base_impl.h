@@ -100,6 +100,7 @@ public:
   std::optional<std::chrono::milliseconds> lastRoundTripTime() const override;
   void configureInitialCongestionWindow(uint64_t, std::chrono::microseconds) override {}
   std::optional<uint64_t> congestionWindowInBytes() const override;
+  std::optional<uint64_t> writeBufferLength() const override;
 
   // Simple getters which always delegate to the first connection in connections_.
   bool isHalfCloseEnabled() const override;
@@ -248,6 +249,7 @@ private:
 
   // True when connect() has finished, either success or failure.
   bool connect_finished_ = false;
+  bool secure_transport_started_ = false;
   // Set if the wrapper is notified of a drain sequence before the final connection has been
   // chosen. Retained so that deferred callbacks registered after the notification are replayed it,
   // and so that the event can be handed to the chosen connection once the connect completes.

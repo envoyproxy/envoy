@@ -62,13 +62,12 @@ Currently, :ref:`cookie-based session state
 <envoy_v3_api_msg_extensions.http.stateful_session.header.v3.HeaderBasedSessionState>` are supported.
 The following shows a cookie-based configuration.
 
-.. literalinclude:: _include/stateful-cookie-session.yaml
-    :language: yaml
-    :lines: 28-44
-    :emphasize-lines: 4-14
-    :linenos:
-    :lineno-start: 28
-    :caption: :download:`stateful-cookie-session.yaml <_include/stateful-cookie-session.yaml>`
+.. yamlinclude:: _include/stateful-cookie-session.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.stateful_session]
 
 In the above configuration, the cookie-based session state obtains the overridden host of the current session
 from the cookie named ``global-session-cookie`` and, if the corresponding host exists in the upstream cluster, the
@@ -79,13 +78,12 @@ of the selected upstream host will be stored in the cookie named ``global-sessio
 
 A similar example for a header-based configuration is:
 
-.. literalinclude:: _include/stateful-header-session.yaml
-    :language: yaml
-    :lines: 28-41
-    :emphasize-lines: 4-11
-    :linenos:
-    :lineno-start: 28
-    :caption: :download:`stateful-header-session.yaml <_include/stateful-header-session.yaml>`
+.. yamlinclude:: _include/stateful-header-session.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.stateful_session]
 
 .. note::
   The header-based implementation assumes that a client will use the last supplied value for the session

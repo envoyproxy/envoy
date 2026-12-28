@@ -347,6 +347,20 @@ func (mr *MockSpanMockRecorder) GetTraceID() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetTraceID", reflect.TypeOf((*MockSpan)(nil).GetTraceID))
 }
 
+// IsSampled mocks base method.
+func (m *MockSpan) IsSampled() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsSampled")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// IsSampled indicates an expected call of IsSampled.
+func (mr *MockSpanMockRecorder) IsSampled() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsSampled", reflect.TypeOf((*MockSpan)(nil).IsSampled))
+}
+
 // Log mocks base method.
 func (m *MockSpan) Log(event string) {
 	m.ctrl.T.Helper()
@@ -512,6 +526,20 @@ func (m *MockChildSpan) GetTraceID() (shared.UnsafeEnvoyBuffer, bool) {
 func (mr *MockChildSpanMockRecorder) GetTraceID() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetTraceID", reflect.TypeOf((*MockChildSpan)(nil).GetTraceID))
+}
+
+// IsSampled mocks base method.
+func (m *MockChildSpan) IsSampled() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "IsSampled")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// IsSampled indicates an expected call of IsSampled.
+func (mr *MockChildSpanMockRecorder) IsSampled() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsSampled", reflect.TypeOf((*MockChildSpan)(nil).IsSampled))
 }
 
 // Log mocks base method.
@@ -930,6 +958,36 @@ func (m *MockHttpFilterHandle) GetFilterState(key string) (shared.UnsafeEnvoyBuf
 func (mr *MockHttpFilterHandleMockRecorder) GetFilterState(key any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetFilterState", reflect.TypeOf((*MockHttpFilterHandle)(nil).GetFilterState), key)
+}
+
+// GetFilterStateFieldInt mocks base method.
+func (m *MockHttpFilterHandle) GetFilterStateFieldInt(key, field string) (int64, bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetFilterStateFieldInt", key, field)
+	ret0, _ := ret[0].(int64)
+	ret1, _ := ret[1].(bool)
+	return ret0, ret1
+}
+
+// GetFilterStateFieldInt indicates an expected call of GetFilterStateFieldInt.
+func (mr *MockHttpFilterHandleMockRecorder) GetFilterStateFieldInt(key, field any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetFilterStateFieldInt", reflect.TypeOf((*MockHttpFilterHandle)(nil).GetFilterStateFieldInt), key, field)
+}
+
+// GetFilterStateFieldString mocks base method.
+func (m *MockHttpFilterHandle) GetFilterStateFieldString(key, field string) (shared.UnsafeEnvoyBuffer, bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetFilterStateFieldString", key, field)
+	ret0, _ := ret[0].(shared.UnsafeEnvoyBuffer)
+	ret1, _ := ret[1].(bool)
+	return ret0, ret1
+}
+
+// GetFilterStateFieldString indicates an expected call of GetFilterStateFieldString.
+func (mr *MockHttpFilterHandleMockRecorder) GetFilterStateFieldString(key, field any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetFilterStateFieldString", reflect.TypeOf((*MockHttpFilterHandle)(nil).GetFilterStateFieldString), key, field)
 }
 
 // GetFilterStateObject mocks base method.

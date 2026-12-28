@@ -1,5 +1,10 @@
 #pragma once
 
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <utility>
+
 #include "envoy/http/filter.h"
 #include "envoy/matcher/matcher.h"
 #include "envoy/server/factory_context.h"
@@ -7,7 +12,12 @@
 #include "envoy/type/matcher/v3/http_inputs.pb.validate.h"
 
 #include "source/common/http/header_utility.h"
+#include "source/common/http/path_utility.h"
 #include "source/common/http/utility.h"
+#include "source/common/runtime/runtime_features.h"
+
+#include "absl/strings/ascii.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Http {
@@ -162,6 +172,10 @@ public:
 
     const auto ret = maybe_headers->Path();
     if (!ret) {
+      if (Runtime::runtimeFeatureEnabled(
+              "envoy.reloadable_features.matching_query_params_input_missing_path")) {
+        return Matcher::DataInputGetResult::NoData();
+      }
       return Matcher::DataInputGetResult::NoData(Matcher::DataAvailability::NotAvailable);
     }
 
@@ -200,6 +214,59 @@ public:
 };
 
 DECLARE_FACTORY(HttpRequestQueryParamsDataInputFactory);
+
+class HttpRequestPathDataInput : public Matcher::DataInput<HttpMatchingData> {
+public:
+  explicit HttpRequestPathDataInput(bool lowercase) : lowercase_(lowercase) {}
+
+  Matcher::DataInputGetResult get(const HttpMatchingData& data) const override {
+    const auto maybe_headers = data.requestHeaders();
+    if (!maybe_headers) {
+      return Matcher::DataInputGetResult::NoData(Matcher::DataAvailability::NotAvailable);
+    }
+
+    const auto path_entry = maybe_headers->Path();
+    if (path_entry == nullptr) {
+      return Matcher::DataInputGetResult::NoData();
+    }
+
+    const absl::string_view path =
+        PathUtil::removeQueryAndFragment(path_entry->value().getStringView());
+    const bool needs_lowercase = lowercase_ && std::any_of(path.begin(), path.end(), [](char c) {
+                                   return absl::ascii_isupper(static_cast<unsigned char>(c));
+                                 });
+    if (!needs_lowercase) {
+      // View into the request header map, which outlives the match evaluation.
+      return Matcher::DataInputGetResult::CreateStringView(path);
+    }
+    return Matcher::DataInputGetResult::CreateString(absl::AsciiStrToLower(path));
+  }
+
+private:
+  const bool lowercase_;
+};
+
+class HttpRequestPathDataInputFactory : public Matcher::DataInputFactory<HttpMatchingData> {
+public:
+  std::string name() const override { return "envoy.matching.inputs.request_path"; }
+
+  Matcher::DataInputFactoryCb<HttpMatchingData>
+  createDataInputFactoryCb(const Protobuf::Message& config,
+                           ProtobufMessage::ValidationVisitor& validation_visitor) override {
+    const auto& typed_config = MessageUtil::downcastAndValidate<
+        const envoy::type::matcher::v3::HttpRequestPathMatchInput&>(config, validation_visitor);
+
+    return [lowercase = typed_config.lowercase()] {
+      return std::make_unique<HttpRequestPathDataInput>(lowercase);
+    };
+  }
+
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<envoy::type::matcher::v3::HttpRequestPathMatchInput>();
+  }
+};
+
+DECLARE_FACTORY(HttpRequestPathDataInputFactory);
 
 } // namespace Matching
 } // namespace Http

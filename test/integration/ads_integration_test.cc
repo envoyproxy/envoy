@@ -62,6 +62,48 @@ TEST_P(AdsIntegrationTest, BasicClusterInitialWarming) {
   test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(0));
 }
 
+class AdsReuseUnchangedResourcesIntegrationTest : public AdsIntegrationTest {};
+
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsClientTypeDeltaUnified, AdsReuseUnchangedResourcesIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                     testing::ValuesIn(TestEnvironment::getsGrpcVersionsForTest()),
+                     testing::Values(Grpc::SotwOrDelta::Sotw, Grpc::SotwOrDelta::UnifiedSotw,
+                                     Grpc::SotwOrDelta::Delta, Grpc::SotwOrDelta::UnifiedDelta)),
+    AdsReuseUnchangedResourcesIntegrationTest::protocolTestParamsToString);
+
+// With reuse_unchanged_resources on the ADS config, a resend of an unchanged cluster reuses its
+// decode on the unified SotW mux only.
+TEST_P(AdsReuseUnchangedResourcesIntegrationTest, ReuseUnchangedResources) {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    bootstrap.mutable_dynamic_resources()->mutable_ads_config()->set_reuse_unchanged_resources(
+        true);
+  });
+  initialize();
+  const auto cds_type_url = Config::getTypeUrl<envoy::config::cluster::v3::Cluster>();
+  const auto eds_type_url =
+      Config::getTypeUrl<envoy::config::endpoint::v3::ClusterLoadAssignment>();
+
+  EXPECT_TRUE(compareDiscoveryRequest(cds_type_url, "", {}, {}, {}, true));
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
+      cds_type_url, {buildCluster("cluster_0")}, {buildCluster("cluster_0")}, {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(eds_type_url, "", {"cluster_0"}, {"cluster_0"}, {}));
+  sendDiscoveryResponse<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+      eds_type_url, {buildClusterLoadAssignment("cluster_0")},
+      {buildClusterLoadAssignment("cluster_0")}, {}, "1");
+  test_server_->waitForGauge("cluster_manager.warming_clusters", Eq(0));
+
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
+      cds_type_url, {buildCluster("cluster_0")}, {buildCluster("cluster_0")}, {}, "2");
+  test_server_->waitForCounter("cluster_manager.cds.update_success", Ge(2));
+
+  if (sotwOrDelta() == Grpc::SotwOrDelta::UnifiedSotw) {
+    EXPECT_EQ(1, test_server_->counter("control_plane.resource_reuse_hit")->value());
+  } else {
+    EXPECT_EQ(nullptr, test_server_->counter("control_plane.resource_reuse_hit"));
+  }
+}
+
 // Basic CDS/EDS update that warms and makes active a single cluster.
 TEST_P(AdsIntegrationTest, BasicClusterInitialWarmingWithResourceWrapper) {
   initialize();
@@ -278,14 +320,15 @@ TEST_P(AdsIntegrationTest, DeltaSdsRemovals) {
   sendDeltaDiscoveryResponse<envoy::config::cluster::v3::Cluster>(cds_type_url, {cluster}, {}, "1");
 
   // The cluster needs this secret, so it's going to request it.
-  EXPECT_TRUE(
-      compareDeltaDiscoveryRequest(sds_type_url, {"validation_context"}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {"validation_context"}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   // Cluster should start off warming as the secret is being requested.
   test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(1));
 
   // Ack the original CDS sub.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(cds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(cds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   // Before we send the secret, we'll send a delta removal to make sure we don't get a NACK.
   sendDeltaDiscoveryResponse<envoy::extensions::transport_sockets::tls::v3::Secret>(
@@ -296,10 +339,12 @@ TEST_P(AdsIntegrationTest, DeltaSdsRemovals) {
   test_server_->waitForGauge("cluster.cluster_0.warming_state", Eq(0));
 
   // Ack the original LDS subscription.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(lds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(lds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   // Ack the removal itself.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   envoy::extensions::transport_sockets::tls::v3::Secret validation_context;
   TestUtility::loadFromYaml(fmt::format(R"EOF(
@@ -317,7 +362,8 @@ TEST_P(AdsIntegrationTest, DeltaSdsRemovals) {
       sds_type_url, {validation_context}, {}, "2");
 
   // Ack the secret we just sent.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 
   // Remove the cluster that owns the secret.
   sendDeltaDiscoveryResponse<envoy::config::cluster::v3::Cluster>(cds_type_url, {}, {"cluster_0"},
@@ -327,9 +373,11 @@ TEST_P(AdsIntegrationTest, DeltaSdsRemovals) {
       sds_type_url, {}, {"validation_context"}, "3");
   test_server_->waitForCounter("cluster_manager.cluster_removed", Eq(1));
   // Ack the CDS removal.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(cds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(cds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
   // Should be an ACK, not a NACK since the SDS removal is ignored.
-  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {}, {}, {}, false));
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(sds_type_url, {}, {},
+                                           Grpc::Status::WellKnownGrpcStatus::Ok, {}, false));
 }
 
 // Make sure two clusters sharing same secret are both kept warming before secret
@@ -685,6 +733,91 @@ TEST_P(AdsIntegrationTest, RdsAfterLdsWithNoRdsChanges) {
       {buildRouteConfig("route_config_0", "cluster_0")}, {}, "2");
 
   // Validate that we can process a request again
+  makeSingleRequest();
+}
+
+// The legacy SotW GrpcMuxImpl still stops at the first rejected watch, so it is not covered here.
+class AdsRdsPartialRejectionIntegrationTest : public AdsIntegrationTest {};
+
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsClientTypeDeltaUnified, AdsRdsPartialRejectionIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                     testing::ValuesIn(TestEnvironment::getsGrpcVersionsForTest()),
+                     testing::Values(Grpc::SotwOrDelta::Delta, Grpc::SotwOrDelta::UnifiedSotw,
+                                     Grpc::SotwOrDelta::UnifiedDelta)),
+    AdsRdsPartialRejectionIntegrationTest::protocolTestParamsToString);
+
+TEST_P(AdsRdsPartialRejectionIntegrationTest, InvalidRouteConfigDoesNotBlockValidOne) {
+  initialize();
+
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "", {}, {}, {}, true));
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(Config::TestTypeUrl::get().Cluster,
+                                                             {buildCluster("cluster_0")},
+                                                             {buildCluster("cluster_0")}, {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().ClusterLoadAssignment, "",
+                                      {"cluster_0"}, {"cluster_0"}, {}));
+  sendDiscoveryResponse<envoy::config::endpoint::v3::ClusterLoadAssignment>(
+      Config::TestTypeUrl::get().ClusterLoadAssignment, {buildClusterLoadAssignment("cluster_0")},
+      {buildClusterLoadAssignment("cluster_0")}, {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "1", {}, {}, {}));
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Listener, "", {}, {}, {}));
+  sendDiscoveryResponse<envoy::config::listener::v3::Listener>(
+      Config::TestTypeUrl::get().Listener,
+      {buildListener("listener_0", "route_config_0"),
+       buildListener("listener_1", "route_config_1")},
+      {buildListener("listener_0", "route_config_0"),
+       buildListener("listener_1", "route_config_1")},
+      {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().ClusterLoadAssignment, "1",
+                                      {"cluster_0"}, {}, {}));
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "",
+                                      {"route_config_0", "route_config_1"},
+                                      {"route_config_0", "route_config_1"}, {}));
+  sendDiscoveryResponse<envoy::config::route::v3::RouteConfiguration>(
+      Config::TestTypeUrl::get().RouteConfiguration,
+      {buildRouteConfig("route_config_0", "cluster_0"),
+       buildRouteConfig("route_config_1", "cluster_0")},
+      {buildRouteConfig("route_config_0", "cluster_0"),
+       buildRouteConfig("route_config_1", "cluster_0")},
+      {}, "1");
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Listener, "1", {}, {}, {}));
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().RouteConfiguration, "1",
+                                      {"route_config_0", "route_config_1"}, {}, {}));
+  test_server_->waitForCounter("listener_manager.listener_create_success", testing::Ge(2));
+  // Both route configs route to cluster_0, so either listener can serve the request.
+  makeSingleRequest();
+
+  // Update route_config_0 and break route_config_1 in the same response.
+  auto valid_route_config = buildRouteConfig("route_config_0", "cluster_0");
+  valid_route_config.mutable_virtual_hosts(0)->set_name("integration_v2");
+  auto invalid_route_config = buildRouteConfig("route_config_1", "cluster_0");
+  auto* duplicate_vhost = invalid_route_config.add_virtual_hosts();
+  *duplicate_vhost = invalid_route_config.virtual_hosts(0);
+  duplicate_vhost->set_name("duplicate");
+  sendDiscoveryResponse<envoy::config::route::v3::RouteConfiguration>(
+      Config::TestTypeUrl::get().RouteConfiguration, {valid_route_config, invalid_route_config},
+      {valid_route_config, invalid_route_config}, {}, "2");
+  EXPECT_TRUE(compareDiscoveryRequest(
+      Config::TestTypeUrl::get().RouteConfiguration, "1", {"route_config_0", "route_config_1"}, {},
+      {}, false, Grpc::Status::WellKnownGrpcStatus::Internal,
+      "Only a single wildcard domain is permitted in route route_config_1"));
+
+  test_server_->waitForCounter("http.ads_test.rds.route_config_0.update_success", testing::Eq(2));
+  test_server_->waitForCounter("http.ads_test.rds.route_config_1.update_rejected", testing::Eq(1));
+  EXPECT_EQ(0, test_server_->counter("http.ads_test.rds.route_config_0.update_rejected")->value());
+  EXPECT_EQ(1, test_server_->counter("http.ads_test.rds.route_config_1.update_success")->value());
+
+  // route_config_0 took the new version, and route_config_1 kept the previous one.
+  absl::flat_hash_map<std::string, std::string> route_config_versions;
+  const auto routes_dump = getRoutesConfigDump();
+  for (const auto& dynamic_route_config : routes_dump.dynamic_route_configs()) {
+    envoy::config::route::v3::RouteConfiguration route_config;
+    ASSERT_TRUE(dynamic_route_config.route_config().UnpackTo(&route_config));
+    route_config_versions[route_config.name()] = dynamic_route_config.version_info();
+  }
+  EXPECT_EQ("2", route_config_versions["route_config_0"]);
+  EXPECT_EQ("1", route_config_versions["route_config_1"]);
+
   makeSingleRequest();
 }
 

@@ -187,7 +187,7 @@ void flushSink(::benchmark::State& state, const BenchmarkSetup& setup,
   OpenTelemetrySink sink(flusher, exporter, 0);
 
   for (auto _ : state) {
-    sink.flush(*setup.snapshot);
+    sink.flush(*setup.snapshot, {});
   }
 }
 

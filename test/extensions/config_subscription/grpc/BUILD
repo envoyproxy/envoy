@@ -165,6 +165,7 @@ envoy_extension_cc_test(
         "//source/common/config:resource_name_lib",
         "//source/common/stats:isolated_store_lib",
         "//source/extensions/config_subscription/grpc/xds_mux:sotw_subscription_state_lib",
+        "//test/common/stats:stat_test_utility_lib",
         "//test/mocks:common_lib",
         "//test/mocks/config:config_mocks",
         "//test/mocks/event:event_mocks",

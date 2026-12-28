@@ -127,41 +127,12 @@ preferred one is overloaded or unreachable. Each provider is one group, the pref
 its traffic across two model clusters, and ``num_retries`` is one less than the number of the groups
 so that the chain is walked exactly once.
 
-.. code-block:: yaml
-
-  name: local_route
-  virtual_hosts:
-  - name: llm_gateway
-    domains: ["*"]
-    routes:
-    - match:
-        prefix: "/v1/messages"
-      route:
-        inline_cluster_specifier_plugin:
-          extension:
-            name: envoy.router.cluster_specifier_plugin.priority_group
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.router.cluster_specifiers.priority_group.v3.PriorityGroupClusterSpecifier
-              priority_groups:
-              - name: provider_a
-                clusters:
-                - cluster_name: provider_a_model_1
-                  weight: 80
-                - cluster_name: provider_a_model_2
-                  weight: 20
-              - name: provider_b
-                clusters:
-                - cluster_name: provider_b
-                  weight: 100
-              - name: provider_c
-                clusters:
-                - cluster_name: provider_c
-                  weight: 100
-        retry_policy:
-          retry_on: 5xx,reset,connect-failure,retriable-status-codes
-          retriable_status_codes: [429]
-          num_retries: 2
-          refresh_cluster_on_retry: true
+.. yamlinclude:: _include/priority-group-fallback.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config
 
 The initial attempt stays with the preferred provider and is split 80/20 across its two model
 clusters. A ``429``, a ``5xx`` or a connection failure moves the first retry to ``provider_b`` and
@@ -173,21 +144,14 @@ Several attempts per group
 The same clusters may be listed more than once to spend more than one attempt on them. Here the
 primary provider is tried twice before the request falls back:
 
-.. code-block:: yaml
-
-  priority_groups:
-  - name: provider_a
-    clusters:
-    - cluster_name: provider_a
-      weight: 100
-  - name: provider_a
-    clusters:
-    - cluster_name: provider_a
-      weight: 100
-  - name: provider_b
-    clusters:
-    - cluster_name: provider_b
-      weight: 100
+.. yamlinclude:: _include/priority-group-chains.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=llm_gateway]
+       routes[0].route.inline_cluster_specifier_plugin
+       extension.typed_config.priority_groups
 
 Weighted capacity with an overflow
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -195,19 +159,14 @@ Weighted capacity with an overflow
 The groups do not have to hold a single cluster. Here the on-premise capacity is split 80/20 across
 two clusters and the whole group falls back to a cloud provider:
 
-.. code-block:: yaml
-
-  priority_groups:
-  - name: on_premise
-    clusters:
-    - cluster_name: on_premise_primary
-      weight: 80
-    - cluster_name: on_premise_secondary
-      weight: 20
-  - name: cloud
-    clusters:
-    - cluster_name: cloud_provider
-      weight: 100
+.. yamlinclude:: _include/priority-group-chains.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=llm_gateway]
+       routes[1].route.inline_cluster_specifier_plugin
+       extension.typed_config.priority_groups
 
 The initial attempt is routed to ``on_premise_primary`` or ``on_premise_secondary`` with an 80/20
 split, and the retry is routed to ``cloud_provider``.
@@ -221,19 +180,14 @@ example :ref:`ext_proc <config_http_filters_ext_proc>` or :ref:`Lua <config_http
 resolves the chain, writes it to the dynamic metadata and clears the route cache; the cluster
 specifier is configured to read it:
 
-.. code-block:: yaml
-
-  "@type": type.googleapis.com/envoy.extensions.router.cluster_specifiers.priority_group.v3.PriorityGroupClusterSpecifier
-  override_metadata_namespace: envoy.my_filter
-  priority_groups:
-  - name: provider_a
-    clusters:
-    - cluster_name: provider_a
-      weight: 100
-  - name: provider_b
-    clusters:
-    - cluster_name: provider_b
-      weight: 100
+.. yamlinclude:: _include/priority-group-chains.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=llm_gateway]
+       routes[2].route.inline_cluster_specifier_plugin
+       extension.typed_config
 
 The metadata that the filter writes for a request that should prefer ``provider_b`` with a 20/80
 split over two of its clusters and fall back to the configured ``provider_a`` group:

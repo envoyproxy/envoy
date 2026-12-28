@@ -8,6 +8,8 @@
 #include "envoy/config/route/v3/scoped_route.pb.h"
 #include "envoy/config/route/v3/scoped_route.pb.validate.h"
 #include "envoy/config/subscription.h"
+#include "envoy/config/worker_config_update_notifier.h"
+#include "envoy/event/dispatcher.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 #include "envoy/init/manager.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
@@ -526,6 +528,84 @@ key:
 
   EXPECT_EQ(srds_subscription_->onConfigUpdate(decoded_resources.refvec_, "1").message(),
             "route_configuration_name is empty.");
+}
+
+TEST_F(ScopedRdsTest, WorkerNotificationWaitsForEveryScopedSlot) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  srdsUpdateWithYaml({R"EOF(
+name: first
+route_configuration_name: foo_routes
+key: { fragments: [{ string_key: first }] }
+)EOF",
+                      R"EOF(
+name: second
+route_configuration_name: foo_routes
+key: { fragments: [{ string_key: second }] }
+)EOF"},
+                     "1");
+  pushRdsConfig({"foo_routes"}, "1");
+
+  std::vector<std::function<void()>> worker_posts;
+  // The first post updates the provider on the main thread for afterProviderUpdate(). The
+  // remaining posts stand in for the scoped slots on workers, in dispatcher FIFO order.
+  EXPECT_CALL(server_factory_context_.thread_local_, runOnAllThreads(_))
+      .WillOnce([](std::function<void()> cb) { cb(); })
+      .WillRepeatedly([&](std::function<void()> cb) { worker_posts.push_back(std::move(cb)); });
+  EXPECT_CALL(server_factory_context_.thread_local_, runOnAllThreads(_, _))
+      .WillOnce([&](std::function<void()> cb, std::function<void()> complete) {
+        worker_posts.push_back([cb = std::move(cb), complete = std::move(complete)] {
+          cb();
+          complete();
+        });
+      });
+  int notifications = 0;
+  auto handle =
+      server_factory_context_.workerConfigUpdateNotifier()
+          .addCallback<envoy::config::route::v3::RouteConfiguration>(
+              "foo_routes", [&](const auto&, const auto& update) {
+                ++notifications;
+                if (update.version_ == "2") {
+                  for (const std::string key : {"first", "second"}) {
+                    const auto scope_key = scope_key_builder_->computeScopeKey(
+                        TestRequestHeaderMapImpl{{"Addr", absl::StrCat("x-foo-key;", key)}});
+                    const auto config =
+                        getScopedRdsProvider()->config<ScopedConfigImpl>()->getRouteConfig(
+                            scope_key);
+                    ASSERT_NE(nullptr, config);
+                    EXPECT_EQ("foo_routes", config->name());
+                    NiceMock<Envoy::StreamInfo::MockStreamInfo> info;
+                    const RouteConstSharedPtr route =
+                        config->route(TestRequestHeaderMapImpl{{":authority", "example.com"},
+                                                               {":path", "/"},
+                                                               {"x-forwarded-proto", "http"}},
+                                      info, 0);
+                    ASSERT_NE(nullptr, route);
+                    EXPECT_EQ("updated", route->routeEntry()->clusterName());
+                  }
+                }
+              });
+  EXPECT_EQ(0, notifications);
+  handle->reportInstalled();
+  EXPECT_EQ(1, notifications);
+  pushRdsConfig({"foo_routes"}, "2", R"EOF(
+name: {}
+virtual_hosts:
+- name: test
+  domains: ["*"]
+  routes:
+  - match: {{ prefix: "/" }}
+    route: {{ cluster: updated }}
+)EOF");
+  ASSERT_EQ(3, worker_posts.size());
+  EXPECT_EQ(1, notifications);
+  worker_posts[0]();
+  EXPECT_EQ(1, notifications);
+  worker_posts[1]();
+  EXPECT_EQ(1, notifications);
+  worker_posts[2]();
+  EXPECT_EQ(2, notifications);
 }
 
 // Test an exception will be throw when unknown factory in the per-virtualhost typed config.
@@ -2568,6 +2648,245 @@ key:
   EXPECT_EQ(1UL, on_demand_scopes_.value());
 }
 
+// A scope updated (same name, different bytes) while a request is paused on it
+// must not strand the request: the pending callback moves to the replacing
+// helper and runs when its route table arrives.
+TEST_F(ScopedRdsTest, OnDemandCallbackSurvivesScopeUpdate) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({lazy_resource}, "1");
+  EXPECT_EQ(1UL, on_demand_scopes_.value());
+
+  // A request pauses on the scope; the RDS subscription for foo_routes starts.
+  bool resumed = false;
+  ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
+      TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      std::move(scope_key), event_dispatcher_,
+      [&resumed](bool scope_exist) { resumed = scope_exist; });
+  EXPECT_FALSE(resumed);
+
+  // The scope is updated before the route table arrives (here: a metadata-free
+  // byte change via a second key fragment). This replaces the scope's RDS
+  // provider helper.
+  const std::string updated_lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+    - string_key: x-foo-key-2
+)EOF";
+  srdsUpdateWithYaml({updated_lazy_resource}, "2");
+  EXPECT_EQ(1UL, all_scopes_.value());
+  EXPECT_EQ(1UL, on_demand_scopes_.value());
+  EXPECT_FALSE(resumed);
+
+  // The route table arrives: the paused request resumes.
+  EXPECT_CALL(event_dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
+  pushRdsConfig({"foo_routes"}, "111");
+  EXPECT_TRUE(resumed);
+}
+
+// A scope updated to eager (on_demand: false) while a request is paused on it
+// resumes the request as soon as the eager scope's route table arrives.
+TEST_F(ScopedRdsTest, OnDemandCallbackSurvivesUpdateToEagerScope) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({lazy_resource}, "1");
+
+  bool resumed = false;
+  ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
+      TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      std::move(scope_key), event_dispatcher_,
+      [&resumed](bool scope_exist) { resumed = scope_exist; });
+
+  const std::string eager_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({eager_resource}, "2");
+  EXPECT_EQ(0UL, on_demand_scopes_.value());
+  EXPECT_FALSE(resumed);
+
+  EXPECT_CALL(event_dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
+  pushRdsConfig({"foo_routes"}, "111");
+  EXPECT_TRUE(resumed);
+}
+
+// A scope removed while a request is paused on it resumes the request, which
+// then finds no scope.
+TEST_F(ScopedRdsTest, OnDemandCallbackRunsOnScopeRemoval) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({lazy_resource}, "1");
+
+  bool resumed = false;
+  ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
+      TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      std::move(scope_key), event_dispatcher_,
+      [&resumed](bool scope_exist) { resumed = scope_exist; });
+  EXPECT_FALSE(resumed);
+
+  // Removing the scope destroys its helper, which resumes the request instead
+  // of dropping it.
+  EXPECT_CALL(event_dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
+  EXPECT_OK(srds_subscription_->onConfigUpdate({}, "2"));
+  EXPECT_EQ(0UL, all_scopes_.value());
+  EXPECT_TRUE(resumed);
+}
+
+// During server shutdown, ListenerManagerImpl destroys workers (and their
+// dispatchers) before active listeners (and their ScopedRdsConfigSubscription).
+// Destroying the subscription with leftover on-demand callbacks must not post
+// to already-destroyed worker dispatchers.
+TEST_F(ScopedRdsTest, OnDemandCallbackNotRunOnSubscriptionDestruction) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string eager_resource = R"EOF(
+name: eager_scope
+route_configuration_name: eager_routes
+key:
+  fragments:
+    - string_key: x-eager-key
+)EOF";
+  const std::string lazy_resource = R"EOF(
+name: lazy_scope
+route_configuration_name: lazy_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-lazy-key
+)EOF";
+  srdsUpdateWithYaml({eager_resource, lazy_resource}, "1");
+
+  auto worker_dispatcher = std::make_unique<NiceMock<Event::MockDispatcher>>();
+  bool resumed = false;
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      scope_key_builder_->computeScopeKey(
+          TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-eager-key"}}),
+      *worker_dispatcher, [&resumed](bool scope_exist) { resumed = scope_exist; });
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      scope_key_builder_->computeScopeKey(
+          TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-lazy-key"}}),
+      *worker_dispatcher, [&resumed](bool scope_exist) { resumed = scope_exist; });
+  EXPECT_FALSE(resumed);
+
+  // Simulate ListenerManagerImpl teardown order: worker dispatchers are
+  // destroyed before the listener's ScopedRdsConfigSubscription. Even without
+  // global threading shutdown, destroying the subscription must drop leftover
+  // callbacks rather than posting to dead worker dispatchers.
+  worker_dispatcher.reset();
+  provider_.reset();
+  EXPECT_FALSE(resumed);
+}
+
+// Even if a scope helper is destroyed outside subscription teardown after
+// global threading shutdown, it must not post to dead worker dispatchers.
+TEST_F(ScopedRdsTest, OnDemandCallbackNotRunOnScopeRemovalAfterShutdown) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({lazy_resource}, "1");
+
+  auto worker_dispatcher = std::make_unique<NiceMock<Event::MockDispatcher>>();
+  bool resumed = false;
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      scope_key_builder_->computeScopeKey(
+          TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}),
+      *worker_dispatcher, [&resumed](bool scope_exist) { resumed = scope_exist; });
+  EXPECT_FALSE(resumed);
+
+  server_factory_context_.thread_local_.shutdownGlobalThreading();
+  worker_dispatcher.reset();
+  // A late on-demand update arriving after global threading shutdown must also
+  // be dropped without posting back to a worker dispatcher.
+  EXPECT_CALL(event_dispatcher_, post(_)).Times(0);
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      scope_key_builder_->computeScopeKey(
+          TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}),
+      event_dispatcher_, [&resumed](bool scope_exist) { resumed = scope_exist; });
+  EXPECT_OK(srds_subscription_->onConfigUpdate({}, "2"));
+  EXPECT_EQ(0UL, all_scopes_.value());
+  EXPECT_FALSE(resumed);
+}
+
+// Similarly, an RDS route configuration removal after global threading shutdown
+// must not post to dead worker dispatchers.
+TEST_F(ScopedRdsTest, OnDemandRouteConfigRemovalDoesNotRunCallbacksAfterShutdown) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({lazy_resource}, "1");
+
+  auto worker_dispatcher = std::make_unique<NiceMock<Event::MockDispatcher>>();
+  bool resumed = false;
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      scope_key_builder_->computeScopeKey(
+          TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}),
+      *worker_dispatcher, [&resumed](bool scope_exist) { resumed = scope_exist; });
+  EXPECT_FALSE(resumed);
+
+  server_factory_context_.thread_local_.shutdownGlobalThreading();
+  worker_dispatcher.reset();
+  Protobuf::RepeatedPtrField<std::string> removed;
+  *removed.Add() = "foo_routes";
+  ASSERT_TRUE(rds_subscription_by_name_.contains("foo_routes"));
+  EXPECT_OK(rds_subscription_by_name_["foo_routes"]->onConfigUpdate({}, removed, "2"));
+  server_factory_context_.dispatcher_.clearDeferredDeleteList();
+  EXPECT_FALSE(resumed);
+}
+
 TEST_F(ScopedRdsTest, DanglingSubscriptionOnDemandUpdate) {
   setup();
   std::function<void(bool)> route_config_updated_cb = [](bool) {};
@@ -2859,6 +3178,102 @@ key:
   EXPECT_EQ(worker_route_config("x-bar-key")->name(), "other_routes");
   ASSERT_THAT(worker_route_config("x-baz-key"), Not(IsNull()));
   EXPECT_EQ(worker_route_config("x-baz-key")->name(), "other_routes");
+}
+
+// Verify conflict detection for duplicate scope names within a batch, intra-batch key conflicts,
+// key conflicts with untouched existing scopes, key replacement when the previous owner is
+// removed, and retained-scope filtering during state-of-the-world updates.
+TEST_F(ScopedRdsTest, ConflictDetectionAndRetainedScopeCleanup) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+
+  const auto resource_1 = parseScopedRouteConfigurationFromYaml(R"EOF(
+name: foo_scope1
+route_configuration_name: foo_routes
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF");
+  const auto resource_2 = parseScopedRouteConfigurationFromYaml(R"EOF(
+name: foo_scope2
+route_configuration_name: foo_routes
+key:
+  fragments:
+    - string_key: x-bar-key
+)EOF");
+  const auto decoded_initial = TestUtility::decodeResources({resource_1, resource_2});
+  EXPECT_OK(srds_subscription_->onConfigUpdate(decoded_initial.refvec_, {}, "1"));
+  pushRdsConfig({"foo_routes"}, "111");
+  EXPECT_EQ(2UL, all_scopes_.value());
+
+  // 1. Duplicate scope name in the same batch.
+  const auto dup_name_a = parseScopedRouteConfigurationFromYaml(R"EOF(
+name: dup_scope
+route_configuration_name: foo_routes
+key:
+  fragments:
+    - string_key: x-key-a
+)EOF");
+  const auto dup_name_b = parseScopedRouteConfigurationFromYaml(R"EOF(
+name: dup_scope
+route_configuration_name: foo_routes
+key:
+  fragments:
+    - string_key: x-key-b
+)EOF");
+  const auto decoded_dup_name = TestUtility::decodeResources({dup_name_a, dup_name_b});
+  EXPECT_EQ(srds_subscription_->onConfigUpdate(decoded_dup_name.refvec_, {}, "2").message(),
+            "Error adding/updating scoped route(s): duplicate scoped route configuration "
+            "'dup_scope' found");
+
+  // 2. Intra-batch key conflict between two newly added scopes.
+  const auto batch_key_a = parseScopedRouteConfigurationFromYaml(R"EOF(
+name: batch_scope1
+route_configuration_name: foo_routes
+key:
+  fragments:
+    - string_key: x-shared-key
+)EOF");
+  const auto batch_key_b = parseScopedRouteConfigurationFromYaml(R"EOF(
+name: batch_scope2
+route_configuration_name: foo_routes
+key:
+  fragments:
+    - string_key: x-shared-key
+)EOF");
+  const auto decoded_batch_key = TestUtility::decodeResources({batch_key_a, batch_key_b});
+  EXPECT_EQ(srds_subscription_->onConfigUpdate(decoded_batch_key.refvec_, {}, "3").message(),
+            "Error adding/updating scoped route(s): scope key conflict found, first scope is "
+            "'batch_scope1', second scope is 'batch_scope2'");
+
+  // 3. Key conflict with an existing untouched scope (foo_scope1).
+  const auto existing_key_conflict = parseScopedRouteConfigurationFromYaml(R"EOF(
+name: conflict_with_existing
+route_configuration_name: foo_routes
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF");
+  const auto decoded_existing_conflict = TestUtility::decodeResources({existing_key_conflict});
+  EXPECT_EQ(
+      srds_subscription_->onConfigUpdate(decoded_existing_conflict.refvec_, {}, "4").message(),
+      "Error adding/updating scoped route(s): scope key conflict found, first scope is "
+      "'foo_scope1', second scope is 'conflict_with_existing'");
+
+  // 4. Replacing foo_scope1's key with a new scope while removing foo_scope1 in the same batch,
+  // and retaining foo_scope2 via SotW update.
+  const auto replacement_scope = parseScopedRouteConfigurationFromYaml(R"EOF(
+name: foo_scope1_v2
+route_configuration_name: foo_routes
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF");
+  const auto decoded_sotw = TestUtility::decodeResources({replacement_scope, resource_2});
+  EXPECT_OK(srds_subscription_->onConfigUpdate(decoded_sotw.refvec_, "5"));
+  EXPECT_EQ(2UL, all_scopes_.value());
+  EXPECT_THAT(getScopedRouteMap(), UnorderedElementsAre(Key("foo_scope1_v2"), Key("foo_scope2")));
 }
 
 } // namespace

@@ -212,6 +212,13 @@ public:
   virtual std::string getSpanId() const PURE;
 
   /**
+   * Retrieve the span's tracestate. This may not have meaning for all
+   * implementors.
+   * @return span's tracestate
+   */
+  virtual std::string getTracestate() const { return ""; }
+
+  /**
    * Reparent this span based on the given trace context.
    */
   virtual void updateParent([[maybe_unused]] const TraceContext& context,
@@ -232,6 +239,9 @@ public:
                             const StreamInfo::StreamInfo& stream_info,
                             const std::string& operation_name,
                             Tracing::Decision tracing_decision) PURE;
+
+  // Whether the driver uses Decision::parent_sampling_allowed.
+  virtual bool usesParentSamplingAllowed() const { return false; }
 };
 
 using DriverPtr = std::unique_ptr<Driver>;

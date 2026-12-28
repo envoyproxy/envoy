@@ -970,18 +970,27 @@ DynamicModuleLoadBalancer::DynamicModuleLoadBalancer(
   in_module_lb_ =
       handle_->cluster_->config()->on_cluster_lb_new_(handle_->cluster_->inModuleCluster(), this);
 
-  // Register for host membership updates only when the module provided a load balancer and
-  // implements the hook. A null load balancer means the module reported a configuration error, so
-  // no later hook may run against it. Subscribe on the worker local priority set so the callback
-  // list is only mutated on this worker thread.
-  if (in_module_lb_ != nullptr &&
-      handle_->cluster_->config()->on_cluster_lb_on_host_membership_update_ != nullptr) {
+  // Register for host membership updates only when the module provided a load balancer. A null load
+  // balancer means the module reported a configuration error, so no later hook may run against it.
+  // The callback drops the per-host data of removed hosts whether or not the module implements the
+  // hook, and calls the hook only when it does. Subscribe on the worker local priority set so the
+  // callback list is only mutated on this worker thread.
+  if (in_module_lb_ == nullptr) {
+    return;
+  }
+  if (handle_->cluster_->config()->on_cluster_lb_on_host_membership_update_ == nullptr) {
+    member_update_cb_ = priority_set_.addMemberUpdateCb(
+        [this](const Upstream::HostVector&, const Upstream::HostVector& hosts_removed) {
+          dropRemovedHostData(hosts_removed);
+        });
+  } else {
     priority_update_cb_ = priority_set_.addPriorityUpdateCb(
         [this](uint32_t priority, const Upstream::HostVector&, const Upstream::HostVector&) {
           updated_priorities_.push_back(priority);
         });
     member_update_cb_ = priority_set_.addMemberUpdateCb(
         [this](const Upstream::HostVector& hosts_added, const Upstream::HostVector& hosts_removed) {
+          dropRemovedHostData(hosts_removed);
           hosts_added_ = &hosts_added;
           hosts_removed_ = &hosts_removed;
           handle_->cluster_->config()->on_cluster_lb_on_host_membership_update_(
@@ -1117,10 +1126,11 @@ bool DynamicModuleLoadBalancer::setHostData(uint32_t priority, size_t index, uin
   if (index >= hosts.size()) {
     return false;
   }
+  const Upstream::Host* host = hosts[index].get();
   if (data == 0) {
-    per_host_data_.erase({priority, index});
+    per_host_data_.erase(host);
   } else {
-    per_host_data_[{priority, index}] = data;
+    per_host_data_[host] = data;
   }
   return true;
 }
@@ -1135,13 +1145,19 @@ bool DynamicModuleLoadBalancer::getHostData(uint32_t priority, size_t index,
   if (index >= hosts.size()) {
     return false;
   }
-  auto it = per_host_data_.find({priority, index});
+  auto it = per_host_data_.find(hosts[index].get());
   if (it != per_host_data_.end()) {
     *data = it->second;
   } else {
     *data = 0;
   }
   return true;
+}
+
+void DynamicModuleLoadBalancer::dropRemovedHostData(const Upstream::HostVector& hosts_removed) {
+  for (const auto& host : hosts_removed) {
+    per_host_data_.erase(host.get());
+  }
 }
 
 // =================================================================================================

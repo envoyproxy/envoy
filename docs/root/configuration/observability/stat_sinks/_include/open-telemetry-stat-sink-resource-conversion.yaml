@@ -1,0 +1,46 @@
+stats_sinks:
+- name: envoy.stat_sinks.open_telemetry
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.stat_sinks.open_telemetry.v3.SinkConfig
+    grpc_service:
+      envoy_grpc:
+        cluster_name: otel_collector
+    custom_metric_conversions:
+      matcher_tree:
+        input:
+          name: stat_full_name_match_input
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.stats.v3.StatFullNameMatchInput
+        prefix_match_map:
+          map:
+            "workload.":
+              action:
+                name: workload
+                typed_config:
+                  "@type": type.googleapis.com/envoy.extensions.stat_sinks.open_telemetry.v3.SinkConfig.ConversionAction
+                  resource_conversion:
+                    static_resource_attributes:
+                    - key: k8s.cluster.name
+                      value: {string_value: my-cluster}
+                    - key: cloud.region
+                      value: {string_value: us-central1}
+                    tags_to_resource_attributes:
+                    - {tag_name: pod, resource_attribute_key: k8s.pod.name}
+                    - {tag_name: namespace, resource_attribute_key: k8s.namespace.name}
+static_resources:
+  clusters:
+  - name: otel_collector
+    typed_extension_protocol_options:
+      envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
+        "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
+        explicit_http_config:
+          http2_protocol_options: {}
+    load_assignment:
+      cluster_name: otel_collector
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 4317

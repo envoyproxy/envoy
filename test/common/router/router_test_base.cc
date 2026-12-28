@@ -88,15 +88,15 @@ void RouterTestBase::expectMaxStreamDurationTimerCreate(std::chrono::millisecond
 }
 
 AssertionResult RouterTestBase::verifyHostUpstreamStats(uint64_t success, uint64_t error) {
-  if (success != cm_.thread_local_cluster_.conn_pool_.host_->stats_.rq_success_.value()) {
+  if (success != cm_.thread_local_cluster_.conn_pool_.host_->stats_.rqSuccess().value()) {
     return AssertionFailure() << fmt::format(
                "rq_success {} does not match expected {}",
-               cm_.thread_local_cluster_.conn_pool_.host_->stats_.rq_success_.value(), success);
+               cm_.thread_local_cluster_.conn_pool_.host_->stats_.rqSuccess().value(), success);
   }
-  if (error != cm_.thread_local_cluster_.conn_pool_.host_->stats_.rq_error_.value()) {
+  if (error != cm_.thread_local_cluster_.conn_pool_.host_->stats_.rqError().value()) {
     return AssertionFailure() << fmt::format(
                "rq_error {} does not match expected {}",
-               cm_.thread_local_cluster_.conn_pool_.host_->stats_.rq_error_.value(), error);
+               cm_.thread_local_cluster_.conn_pool_.host_->stats_.rqError().value(), error);
   }
   return AssertionSuccess();
 }

@@ -177,6 +177,43 @@ TEST(AiProtocolManagerConfigTest, RejectsOutOfRangeInlineStringThreshold) {
   }
 }
 
+// max_in_memory_bytes is optional: unset leaves it nullopt (so the stream's decoder buffer limit
+// applies), while explicit values including 0 are preserved and accepted by factory validation.
+TEST(AiProtocolManagerConfigTest, MaxInMemoryBytesDefaultsAndOverrides) {
+  NiceMock<Stats::MockIsolatedStatsStore> stats_store;
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  AiProtocolManagerFilterConfigFactory factory;
+  {
+    envoy::extensions::filters::http::ai_protocol_manager::v3::AiProtocolManager proto_config;
+    proto_config.mutable_request_handling();
+    const FilterConfig config(proto_config, *stats_store.rootScope(), AiFilterFactories{},
+                              std::make_shared<InMemoryExternalBufferFactory>());
+    EXPECT_EQ(config.maxInMemoryBytes(), std::nullopt);
+  }
+  {
+    envoy::extensions::filters::http::ai_protocol_manager::v3::AiProtocolManager proto_config;
+    proto_config.mutable_request_handling()
+        ->mutable_limits()
+        ->mutable_max_in_memory_bytes()
+        ->set_value(65536);
+    const FilterConfig config(proto_config, *stats_store.rootScope(), AiFilterFactories{},
+                              std::make_shared<InMemoryExternalBufferFactory>());
+    EXPECT_EQ(config.maxInMemoryBytes(), 65536);
+    EXPECT_TRUE(factory.createFilterFactoryFromProto(proto_config, "stats", context).ok());
+  }
+  {
+    envoy::extensions::filters::http::ai_protocol_manager::v3::AiProtocolManager proto_config;
+    proto_config.mutable_request_handling()
+        ->mutable_limits()
+        ->mutable_max_in_memory_bytes()
+        ->set_value(0);
+    const FilterConfig config(proto_config, *stats_store.rootScope(), AiFilterFactories{},
+                              std::make_shared<InMemoryExternalBufferFactory>());
+    EXPECT_EQ(config.maxInMemoryBytes(), 0);
+    EXPECT_TRUE(factory.createFilterFactoryFromProto(proto_config, "stats", context).ok());
+  }
+}
+
 // Creating the filter from an upstream factory context yields the same stream
 // filter as the downstream path (see #46385: the upstream role installs the
 // full filter, request offload included, with the caveats documented for that

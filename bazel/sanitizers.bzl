@@ -3,8 +3,8 @@
 def sanitizer_deps():
     """Returns sanitizer-specific dependencies based on build configuration.
 
-    For MSAN/TSAN builds, this provides the foreign_cc-built libc++ with
-    sanitizer instrumentation. These libraries will be linked in place of
+    For MSAN/TSAN builds, this provides libc++ built with sanitizer
+    instrumentation. These libraries will be linked in place of
     the system libc++.
     """
     return select({

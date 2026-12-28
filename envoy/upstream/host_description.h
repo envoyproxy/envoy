@@ -1,7 +1,10 @@
 #pragma once
 
+#include <algorithm>
+#include <chrono>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,6 +27,8 @@ class StreamInfo;
 } // namespace StreamInfo
 namespace Upstream {
 
+class HostUtility;
+
 using OrcaLoadReport = xds::data::orca::v3::OrcaLoadReport;
 
 using MetadataConstSharedPtr = std::shared_ptr<const envoy::config::core::v3::Metadata>;
@@ -35,34 +40,61 @@ using MetadataConstSharedPtr = std::shared_ptr<const envoy::config::core::v3::Me
  * envoy.api.v2.endpoint.UpstreamLocalityStats for the definitions of success/error. These are
  * latched by LoadStatsReporter interface implementations, independent of the normal stats sink
  * flushing.
-
+ *
+ * The stats are split into public and private groups. Updates to `rq_error_`,
+ * `rq_success_` and `rq_total_` must be made using helper methods in
+ * Envoy::Upstream::HostUtility, to keep track of clusters that have load to
+ * report.
  */
-#define ALL_HOST_STATS(COUNTER, GAUGE)                                                             \
+#define ALL_PUBLIC_HOST_STATS_1(COUNTER, GAUGE)                                                    \
   COUNTER(cx_connect_fail)                                                                         \
-  COUNTER(cx_total)                                                                                \
+  COUNTER(cx_total)
+
+#define ALL_PRIVATE_HOST_STATS_1(COUNTER)                                                          \
   COUNTER(rq_error)                                                                                \
-  COUNTER(rq_success)                                                                              \
+  COUNTER(rq_success)
+
+#define ALL_PUBLIC_HOST_STATS_2(COUNTER, GAUGE)                                                    \
   COUNTER(rq_timeout)                                                                              \
-  COUNTER(rq_total)                                                                                \
   GAUGE(cx_active)                                                                                 \
   GAUGE(rq_active)                                                                                 \
   GAUGE(rq_pending_active)
+
+#define ALL_PRIVATE_HOST_STATS_2(COUNTER) COUNTER(rq_total)
 
 /**
  * All per host stats defined. @see stats_macros.h
  */
 struct HostStats {
-  ALL_HOST_STATS(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
-
-  // Provide access to name,counter pairs.
+  ALL_PUBLIC_HOST_STATS_1(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
+  ALL_PUBLIC_HOST_STATS_2(GENERATE_PRIMITIVE_COUNTER_STRUCT, GENERATE_PRIMITIVE_GAUGE_STRUCT);
+  // Provide access to name,counter pairs, sorted by name.
   std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>> counters() {
-    return {ALL_HOST_STATS(PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)};
+    return std::vector<std::pair<absl::string_view, Stats::PrimitiveCounterReference>>{
+        ALL_PUBLIC_HOST_STATS_1(PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)
+            ALL_PRIVATE_HOST_STATS_1(PRIMITIVE_COUNTER_NAME_AND_REFERENCE) ALL_PUBLIC_HOST_STATS_2(
+                PRIMITIVE_COUNTER_NAME_AND_REFERENCE, IGNORE_PRIMITIVE_GAUGE)
+                ALL_PRIVATE_HOST_STATS_2(PRIMITIVE_COUNTER_NAME_AND_REFERENCE)};
   }
 
   // Provide access to name,gauge pairs.
   std::vector<std::pair<absl::string_view, Stats::PrimitiveGaugeReference>> gauges() {
-    return {ALL_HOST_STATS(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)};
+    return {
+        ALL_PUBLIC_HOST_STATS_1(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)
+            ALL_PUBLIC_HOST_STATS_2(IGNORE_PRIMITIVE_COUNTER, PRIMITIVE_GAUGE_NAME_AND_REFERENCE)};
   }
+
+  // Read-only accessors for private load-reporting request counters. Mutations must go through
+  // Envoy::Upstream::HostUtility so ClusterInfo::hostLoadUpdates() stays consistent.
+  const Stats::PrimitiveCounter& rqError() const { return rq_error_; }
+  const Stats::PrimitiveCounter& rqSuccess() const { return rq_success_; }
+  const Stats::PrimitiveCounter& rqTotal() const { return rq_total_; }
+
+  friend class HostUtility;
+
+private:
+  ALL_PRIVATE_HOST_STATS_1(GENERATE_PRIMITIVE_COUNTER_STRUCT);
+  ALL_PRIVATE_HOST_STATS_2(GENERATE_PRIMITIVE_COUNTER_STRUCT);
 };
 
 /**
@@ -94,6 +126,23 @@ public:
 };
 
 /**
+ * How one attempt of an upstream HTTP request to a host went, as Envoy observed it.
+ */
+struct UpstreamRequestResult {
+  // The status of the response headers the host sent, as the codec decoded them, so the 200 of a
+  // successful HTTP/2 or HTTP/3 upgrade arrives as 101. It is empty when the attempt ended before
+  // final response headers arrived, such as on a timeout, a reset, a cancelled hedge or a
+  // downstream disconnect.
+  std::optional<uint64_t> response_code;
+  // The time from when the codec took the whole request, or its headers if the response headers
+  // arrived first, until the host's response headers arrived. When no final response headers
+  // arrived, the time from when the codec took the whole request until the attempt ended, which
+  // says how long Envoy waited, not how fast the host answered. For a CONNECT or upgrade request
+  // whose body Envoy holds until the host answers, the request headers count as the whole request.
+  std::chrono::nanoseconds latency{0};
+};
+
+/**
  * Base interface for attaching LbPolicy-specific data to individual hosts.
  * This allows LbPolicy implementations to store per-host data that is used
  * to make load balancing decisions.
@@ -121,6 +170,35 @@ public:
                                         OptRef<const StreamInfo::StreamInfo> /*stream_info*/) {
     return absl::OkStatus();
   }
+
+  /**
+   * @return true if this host data wants onUpstreamRequestResult() callbacks. Envoy reads it
+   *         when it selects the host for an attempt and again for each report, so it should not
+   *         change once the host data is attached.
+   */
+  virtual bool receivesUpstreamRequestResult() const { return false; }
+
+  /**
+   * Invoked at most once for each attempt of an HTTP request that Envoy sent to this host through
+   * an upstream HTTP filter chain, as the router and a TCP proxy tunnel with upstream HTTP filters
+   * do. It is called when the host's final response headers arrive, before upstream HTTP filters
+   * and the router see them, or when the attempt ends without final response headers after the
+   * whole request was sent. Retried attempts and cancelled hedges are reported too. An attempt that
+   * ends without final response headers before the whole request was sent, such as on an upstream
+   * HTTP filter local reply, a client disconnect or a host reset during the upload, is not
+   * reported. One that ends after it, an upstream HTTP filter local reply included, is reported
+   * without a status. For a CONNECT or upgrade request whose body Envoy holds until the host
+   * answers, the request headers count as the whole request. An attempt whose response Envoy
+   * synthesizes before the request headers are sent, as the TCP and UDP upstreams do, is not
+   * reported. A response that an upstream extension makes after that, as a dynamic module HTTP-TCP
+   * bridge can, is reported as the host's.
+   * NOTE: this method runs inline on the thread that runs the request, so it should be cheap and
+   * must not block. It may be called concurrently from multiple threads, including the main thread
+   * when an async client request runs there. Please ensure that the implementation is thread-safe.
+   *
+   * @param result supplies how the attempt ended.
+   */
+  virtual void onUpstreamRequestResult(const UpstreamRequestResult& /*result*/) {}
 };
 
 using HostLbPolicyDataPtr = std::unique_ptr<HostLbPolicyData>;
@@ -356,7 +434,7 @@ public:
 using HostDescriptionConstSharedPtr = std::shared_ptr<const HostDescription>;
 using HostDescriptionOptConstRef = OptRef<const Upstream::HostDescription>;
 
-#define ALL_TRANSPORT_SOCKET_MATCH_STATS(COUNTER) COUNTER(total_match_count)
+#define ALL_TRANSPORT_SOCKET_MATCH_STATS(COUNTER) COUNTER(match_total)
 
 /**
  * The stats for transport socket match.

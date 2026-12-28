@@ -67,19 +67,15 @@ Configuration Examples
 
 A sample filter configuration for a gRPC authorization server:
 
-.. literalinclude:: _include/ext-authz-grpc-filter.yaml
-    :language: yaml
-    :lines: 26-35
-    :lineno-start: 26
-    :linenos:
-    :caption: :download:`ext-authz-grpc-filter.yaml <_include/ext-authz-grpc-filter.yaml>`
+.. yamlinclude:: _include/ext-authz-grpc-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ext_authz]
 
-.. literalinclude:: _include/ext-authz-grpc-filter.yaml
-    :language: yaml
-    :lines: 41-56
-    :lineno-start: 41
-    :linenos:
-    :caption: :download:`ext-authz-grpc-filter.yaml <_include/ext-authz-grpc-filter.yaml>`
+.. yamlinclude:: _include/ext-authz-grpc-filter.yaml
+    :path: static_resources.clusters[name=ext-authz]
 
 .. note::
 
@@ -89,12 +85,12 @@ A sample filter configuration for a gRPC authorization server:
 
   A sample configuration is as follows:
 
-  .. literalinclude:: _include/ext-authz-grpc-body-filter.yaml
-      :language: yaml
-      :lines: 26-36
-      :lineno-start: 26
-      :linenos:
-      :caption: :download:`ext-authz-grpc-body-filter.yaml <_include/ext-authz-grpc-body-filter.yaml>`
+  .. yamlinclude:: _include/ext-authz-grpc-body-filter.yaml
+      :path:
+         static_resources.listeners[name=listener_0]
+         filter_chains[0]
+         filters[name=envoy.filters.network.http_connection_manager]
+         typed_config.http_filters[name=envoy.filters.http.ext_authz]
 
   By default, the :ref:`check request <envoy_v3_api_msg_service.auth.v3.CheckRequest>` carries the HTTP
   request body as a UTF-8 string in :ref:`body
@@ -119,29 +115,25 @@ A sample filter configuration for a gRPC authorization server:
 
 A sample filter configuration for a raw HTTP authorization server:
 
-.. literalinclude:: _include/ext-authz-http-filter.yaml
-    :language: yaml
-    :lines: 26-36
-    :lineno-start: 26
-    :linenos:
-    :caption: :download:`ext-authz-http-filter.yaml <_include/ext-authz-http-filter.yaml>`
+.. yamlinclude:: _include/ext-authz-http-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.ext_authz]
 
-.. literalinclude:: _include/ext-authz-http-filter.yaml
-    :language: yaml
-    :lines: 41-53
-    :lineno-start: 41
-    :linenos:
-    :caption: :download:`ext-authz-http-filter.yaml <_include/ext-authz-http-filter.yaml>`
+.. yamlinclude:: _include/ext-authz-http-filter.yaml
+    :path: static_resources.clusters[name=ext-authz]
 
 Per-Route Configuration
 -----------------------
 
-.. literalinclude:: _include/ext-authz-routes-filter.yaml
-    :language: yaml
-    :lines: 15-38
-    :lineno-start: 15
-    :linenos:
-    :caption: :download:`ext-authz-routes-filter.yaml <_include/ext-authz-routes-filter.yaml>`
+.. yamlinclude:: _include/ext-authz-routes-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config
 
 A sample virtual host and route filter configuration.
 In this example, we add additional context on the virtual host and disable the filter for ``/static``-prefixed routes.
@@ -168,12 +160,15 @@ The key differences are:
 The following example demonstrates using ExtensionWithMatcher to conditionally invoke ext_authz based on
 dynamic metadata set by a Lua filter:
 
-.. literalinclude:: _include/ext-authz-extension-with-matcher.yaml
-    :language: yaml
-    :lines: 26-83
-    :lineno-start: 26
-    :linenos:
-    :caption: :download:`ext-authz-extension-with-matcher.yaml <_include/ext-authz-extension-with-matcher.yaml>`
+.. yamlinclude:: _include/ext-authz-extension-with-matcher.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters
+    :emphasize:
+       [name=envoy.filters.http.lua]
+       [name=ext-authz-with-matcher]
 
 In this configuration:
 

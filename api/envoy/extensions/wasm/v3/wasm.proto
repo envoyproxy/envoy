@@ -157,7 +157,7 @@ message EnvironmentVariables {
 }
 
 // Base Configuration for Wasm Plugins e.g. filters and services.
-// [#next-free-field: 11]
+// [#next-free-field: 12]
 message PluginConfig {
   // A unique name for a filters/services in a VM for use in identifying the filter/service if
   // multiple filters/services are handled by the same ``vm_id`` and ``root_id`` and for
@@ -213,6 +213,26 @@ message PluginConfig {
   // FilterHeadersStatus::StopIteration.
   google.protobuf.BoolValue allow_on_headers_stop_iteration = 9;
 
+  // Whether to emit a tracing span for each HTTP call and gRPC call (``proxy_http_call`` and
+  // ``proxy_grpc_call``) made by an HTTP filter while processing a request. gRPC streams
+  // (``proxy_grpc_stream``) are not traced. The span is a child of the active span of the request, and the
+  // trace context is propagated to the upstream of the call. Calls made outside of a request, for
+  // example from the root context, are never traced.
+  //
+  // Defaults to ``true``. If set to ``false``, the span is not exported, but the trace context is
+  // still propagated to the upstream.
+  //
+  // .. note::
+  //   The span is suppressed by marking it as not sampled. With tracers that store the sampling
+  //   decision for the whole trace rather than per span, such as the Datadog tracer, this also
+  //   changes the sampling decision of the rest of the trace. Do not set this field to ``false``
+  //   with such tracers if the request trace must still be exported.
+  //
+  // For traced gRPC calls, the trace context headers supplied by the plugin in the
+  // initial metadata are dropped when Envoy injects a header of the same name. Any other headers or
+  // initial metadata supplied by the plugin are preserved.
+  google.protobuf.BoolValue emit_client_span = 10;
+
   // Generic secrets the plugin can read at runtime. The map key is the name the plugin uses to
   // look a secret up, and each value refers to a :ref:`generic secret
   // <envoy_v3_api_field_extensions.transport_sockets.tls.v3.Secret.generic_secret>`. When
@@ -255,7 +275,7 @@ message PluginConfig {
   //
   // Secrets can be rotated at any time, so the plugin should read a secret every time it needs it
   // instead of caching it.
-  map<string, transport_sockets.tls.v3.SdsSecretConfig> generic_secrets = 10
+  map<string, transport_sockets.tls.v3.SdsSecretConfig> generic_secrets = 11
       [(validate.rules).map = {keys {string {min_len: 1 pattern: "^[^\\x00]+$"}}}];
 }
 

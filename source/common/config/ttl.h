@@ -50,6 +50,9 @@ public:
 
   void clear(const std::string& name);
 
+  // Whether a TTL is tracked for the resource.
+  bool contains(const std::string& name) const { return ttl_lookup_.contains(name); }
+
 private:
   void refreshTimer();
 

@@ -30,6 +30,11 @@ public:
    */
   virtual std::string produceTags(absl::string_view metric_name, TagVector& tags) const PURE;
 
+  /**
+   * @return the fixed tags (from the CLI and from stats_tags with a fixed_value). These are not
+   * produced by produceTags(); the store exposes them as fixed tags that exporters add to every
+   * metric.
+   */
   virtual const TagVector& fixedTags() const PURE;
 };
 

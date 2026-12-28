@@ -81,7 +81,8 @@ DEFINE_PROTO_FUZZER(const SpiffeValidatorFuzzTestCase& input) {
       /*verify_depth=*/std::nullopt, input.suppress_client_ca_list());
 
   absl::Status creation_status = absl::OkStatus();
-  SPIFFEValidator validator(&config, stats, context, *store.rootScope(), creation_status);
+  SPIFFEValidator validator(&config, input.config(), stats, context, *store.rootScope(),
+                            creation_status);
   if (!creation_status.ok()) {
     ENVOY_LOG_MISC(debug, "Failed to create validator: {}", creation_status);
     return;

@@ -618,8 +618,17 @@ void CombinedUpstream::onResetEncoder(Network::ConnectionEvent event, bool infor
 // Router::RouterFilterInterface
 void CombinedUpstream::onUpstreamHeaders([[maybe_unused]] uint64_t response_code,
                                          Http::ResponseHeaderMapPtr&& headers,
-                                         [[maybe_unused]] UpstreamRequest& upstream_request,
-                                         bool end_stream) {
+                                         UpstreamRequest& upstream_request, bool end_stream) {
+  // TODO(paul-r-gall): CombinedUpstream::downstreamResponseStarted() currently always returns
+  // false, so downstream high watermarks arriving after response headers only increment
+  // deferred_read_disabling_count_ and are never flushed. Track response start so post-header
+  // backpressure also propagates when upstream HTTP filters are configured.
+  if (upstream_request.propagateWatermarksThroughFilterManager() && !end_stream) {
+    upstream_request.maybeHandleDeferredReadDisable();
+    if (upstream_request.cleanedUp()) {
+      return;
+    }
+  }
   responseDecoder().decodeHeaders(std::move(headers), end_stream);
 }
 
@@ -655,8 +664,16 @@ void CombinedUpstream::doneReading() {
   }
 }
 
-void CombinedUpstream::onUpstreamReset(Http::StreamResetReason, absl::string_view,
-                                       UpstreamRequest&) {
+void CombinedUpstream::onUpstreamReset(Http::StreamResetReason reason, absl::string_view,
+                                       UpstreamRequest& upstream_request) {
+  // A connection timeout that took no host is a wait in the pool's queue that timed out. It does
+  // not show that a host failed, so it is a local close, as in the classic mode, which sets no
+  // connection failure flag and charges no host.
+  if (reason == Http::StreamResetReason::ConnectionTimeout &&
+      !upstream_request.upstreamHost().has_value()) {
+    upstream_callbacks_.onEvent(Network::ConnectionEvent::LocalClose);
+    return;
+  }
   upstream_callbacks_.onEvent(Network::ConnectionEvent::RemoteClose);
 }
 

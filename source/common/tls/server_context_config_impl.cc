@@ -104,15 +104,19 @@ const std::string ServerContextConfigImpl::DEFAULT_CIPHER_SUITES_FIPS =
 
 const std::string ServerContextConfigImpl::DEFAULT_CURVES = "X25519MLKEM768:"
                                                             "X25519:"
-                                                            "P-256";
+                                                            "P-256:"
+                                                            "P-384";
 
 const std::string ServerContextConfigImpl::DEFAULT_CURVES_NO_PQC = "X25519:"
-                                                                   "P-256";
+                                                                   "P-256:"
+                                                                   "P-384";
 
 const std::string ServerContextConfigImpl::DEFAULT_CURVES_FIPS = "X25519MLKEM768:"
-                                                                 "P-256";
+                                                                 "P-256:"
+                                                                 "P-384";
 
-const std::string ServerContextConfigImpl::DEFAULT_CURVES_FIPS_NO_PQC = "P-256";
+const std::string ServerContextConfigImpl::DEFAULT_CURVES_FIPS_NO_PQC = "P-256:"
+                                                                        "P-384";
 
 absl::StatusOr<std::unique_ptr<ServerContextConfigImpl>> ServerContextConfigImpl::create(
     const envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext& config,
@@ -132,9 +136,10 @@ ServerContextConfigImpl::ServerContextConfigImpl(
     : ContextConfigImpl(
           config.common_tls_context(), false /* auto_sni_san_match */, DEFAULT_MIN_VERSION,
           DEFAULT_MAX_VERSION, FIPS_mode() ? DEFAULT_CIPHER_SUITES_FIPS : DEFAULT_CIPHER_SUITES,
-          Runtime::runtimeFeatureEnabled("envoy.reloadable_features.pqc_default_ecdh_curves")
-              ? (FIPS_mode() ? DEFAULT_CURVES_FIPS : DEFAULT_CURVES)
-              : (FIPS_mode() ? DEFAULT_CURVES_FIPS_NO_PQC : DEFAULT_CURVES_NO_PQC),
+          maybeRemoveP384(
+              Runtime::runtimeFeatureEnabled("envoy.reloadable_features.pqc_default_ecdh_curves")
+                  ? (FIPS_mode() ? DEFAULT_CURVES_FIPS : DEFAULT_CURVES)
+                  : (FIPS_mode() ? DEFAULT_CURVES_FIPS_NO_PQC : DEFAULT_CURVES_NO_PQC)),
           factory_context, creation_status),
       server_names_(server_names), require_client_certificate_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(
                                        config, require_client_certificate, false)),

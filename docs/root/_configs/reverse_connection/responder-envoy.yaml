@@ -124,5 +124,6 @@ static_resources:
         "@type": >-
           type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
         explicit_http_config:
-          # Right the moment, reverse connections are supported over HTTP/2 only.
+          # HTTP/2 multiplexes requests over each tunnel. Set http_protocol_options instead for HTTP/1.1.
+          # HTTP/1.1 carries one request at a time per tunnel, so size the tunnels as the reverse tunnel docs describe.
           http2_protocol_options: {}

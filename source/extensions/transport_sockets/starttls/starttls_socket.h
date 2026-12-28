@@ -11,6 +11,8 @@
 #include "source/common/common/logger.h"
 #include "source/common/network/transport_socket_options_impl.h"
 
+#include "absl/cleanup/cleanup.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace TransportSockets {
@@ -32,6 +34,8 @@ public:
 
   absl::string_view failureReason() const override { return active_socket_->failureReason(); }
 
+  // Not counted like doRead() and doWrite(), so a Connected event callback may switch. That is
+  // safe because the clear-text socket raises the event as the last step of its onConnected().
   void onConnected() override { active_socket_->onConnected(); }
   bool canFlushClose() override { return active_socket_->canFlushClose(); }
   Ssl::ConnectionInfoConstSharedPtr ssl() const override { return active_socket_->ssl(); }
@@ -41,10 +45,14 @@ public:
   }
 
   Network::IoResult doRead(Buffer::Instance& buffer) override {
+    ++active_socket_io_depth_;
+    absl::Cleanup lower_depth = [this] { --active_socket_io_depth_; };
     return active_socket_->doRead(buffer);
   }
 
   Network::IoResult doWrite(Buffer::Instance& buffer, bool end_stream) override {
+    ++active_socket_io_depth_;
+    absl::Cleanup lower_depth = [this] { --active_socket_io_depth_; };
     return active_socket_->doWrite(buffer, end_stream);
   }
 
@@ -101,6 +109,12 @@ private:
   Network::TransportSocketPtr tls_socket_;
 
   CallbackProxy callbacks_{nullptr};
+
+  // The number of doRead() and doWrite() calls of active_socket_ that are still running. A write
+  // can run connection callbacks, such as the write buffer low watermark callbacks that it fires
+  // when it drains the buffer, and such a callback may ask for the switch. Reads are counted too
+  // as a defense, though no in-tree path asks for the switch from inside a read.
+  uint32_t active_socket_io_depth_{0};
 
   bool using_tls_{false};
 };

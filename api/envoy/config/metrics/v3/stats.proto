@@ -211,9 +211,9 @@ message StatsMatcher {
 }
 
 // Designates a tag name and value pair. The value may be either a fixed value
-// or a regex providing the value via capture groups. The specified tag will be
-// unconditionally set if a fixed value, otherwise it will only be set if one
-// or more capture groups in the regex match.
+// or a regex providing the value via capture groups. A fixed value is added to
+// every exported metric, unless the metric has its own tag with the same name.
+// A regex tag will only be set if one or more capture groups in the regex match.
 message TagSpecifier {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.metrics.v2.TagSpecifier";
@@ -293,7 +293,9 @@ message TagSpecifier {
     // ``http.user_agent.downstream_cx_total`` as the tag extracted name.
     string regex = 2 [(validate.rules).string = {max_bytes: 1024}];
 
-    // Specifies a fixed tag value for the ``tag_name``.
+    // Specifies a fixed tag value for the ``tag_name``. Fixed tags are not stored in the individual
+    // stats; the stats sinks and the admin ``/stats/prometheus`` endpoint add them to every metric
+    // they export, unless the metric has its own tag with the same name.
     string fixed_value = 3;
   }
 }

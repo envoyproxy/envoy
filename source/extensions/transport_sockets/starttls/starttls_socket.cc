@@ -8,6 +8,15 @@ namespace StartTls {
 // Switch clear-text to secure transport.
 bool StartTlsSocket::startSecureTransport() {
   if (!using_tls_) {
+    if (active_socket_io_depth_ > 0) {
+      // The switch destroys the clear-text socket, which must not happen while one of its own
+      // calls is still running. The caller can ask again once that call has returned.
+      ENVOY_CONN_LOG(debug,
+                     "starttls: not switching to secure transport while the clear-text socket is "
+                     "reading or writing",
+                     callbacks_.connection());
+      return false;
+    }
     tls_socket_->setTransportSocketCallbacks(callbacks_);
     tls_socket_->onConnected();
     // TODO(cpakulski): deleting active_socket_ assumes

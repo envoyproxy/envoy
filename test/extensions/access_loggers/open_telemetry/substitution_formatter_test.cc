@@ -931,6 +931,81 @@ TEST(SubstitutionFormatterTest, CELFormatterTest) {
 }
 #endif
 
+TEST(SubstitutionFormatterTest, SanitizesAndTruncatesFormattedValuesUtf8Safely) {
+  StreamInfo::MockStreamInfo stream_info;
+  // Multi-byte UTF-8 ('€' = 3 bytes) straddling the 8-byte cap, plus an invalid UTF-8 byte.
+  const std::string header_val = std::string("123456\xE2\x82\xAC"
+                                             "tail");
+  const std::string bad_utf8_val = std::string("ab\xFF"
+                                               "cdefghijkl",
+                                               13);
+  Http::TestRequestHeaderMapImpl request_header{
+      {"x-utf8", header_val},
+      {"x-bad", bad_utf8_val},
+  };
+
+  KeyValueList key_mapping;
+  TestUtility::loadFromYaml(R"EOF(
+    values:
+      - key: "utf8_field"
+        value:
+          string_value: "%REQ(x-utf8)%"
+      - key: "nested"
+        value:
+          kvlist_value:
+            values:
+              - key: "bad_field"
+                value:
+                  string_value: "%REQ(x-bad)%"
+              - key: "arr"
+                value:
+                  array_value:
+                    values:
+                      - string_value: "prefix-%REQ(x-utf8)%"
+                      - string_value: "arr-%REQ(x-bad)%"
+  )EOF",
+                            key_mapping);
+
+  // Default (0) does not truncate, but still sanitizes invalid UTF-8 in formatted values.
+  {
+    OpenTelemetryFormatter unlimited(key_mapping, {});
+    const KeyValueList out = unlimited.format({&request_header}, stream_info);
+    EXPECT_EQ(header_val, out.values(0).value().string_value());
+
+    const auto& nested = out.values(1).value().kvlist_value();
+    EXPECT_EQ("ab!cdefghijkl", nested.values(0).value().string_value());
+    EXPECT_TRUE(MessageUtil::isValidUtf8(nested.values(0).value().string_value()));
+
+    const auto& arr = nested.values(1).value().array_value();
+    EXPECT_EQ("prefix-" + header_val, arr.values(0).string_value());
+    EXPECT_EQ("arr-ab!cdefghijkl", arr.values(1).string_value());
+
+    // Round-trip proto3 wire parse must succeed strictly.
+    std::string wire;
+    ASSERT_TRUE(out.SerializeToString(&wire));
+    KeyValueList parsed;
+    EXPECT_TRUE(parsed.ParseFromString(wire));
+  }
+
+  // Non-zero max_formatted_value_length truncates at UTF-8 codepoint boundaries and sanitizes.
+  {
+    OpenTelemetryFormatter capped(key_mapping, {}, /*max_formatted_value_length=*/8);
+    const KeyValueList out = capped.format({&request_header}, stream_info);
+    // "123456€tail" capped at 8 bytes drops the split 3-byte '€' -> "123456" (6 bytes).
+    EXPECT_EQ("123456", out.values(0).value().string_value());
+    EXPECT_TRUE(MessageUtil::isValidUtf8(out.values(0).value().string_value()));
+
+    const auto& nested = out.values(1).value().kvlist_value();
+    EXPECT_EQ("ab!cdefg", nested.values(0).value().string_value());
+    EXPECT_EQ(8u, nested.values(0).value().string_value().size());
+    EXPECT_TRUE(MessageUtil::isValidUtf8(nested.values(0).value().string_value()));
+
+    const auto& arr = nested.values(1).value().array_value();
+    EXPECT_EQ("prefix-1", arr.values(0).string_value());
+    EXPECT_EQ("arr-ab!c", arr.values(1).string_value());
+  }
+}
+
 } // namespace
 } // namespace OpenTelemetry
 } // namespace AccessLoggers

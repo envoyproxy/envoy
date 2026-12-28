@@ -27,9 +27,9 @@ Example configuration
 
 Full filter configuration:
 
-.. literalinclude:: _include/checksum_filter.yaml
-    :language: yaml
-    :lines: 26-38
-    :emphasize-lines: 2-12
-    :linenos:
-    :caption: :download:`checksum_filter.yaml <_include/checksum_filter.yaml>`
+.. yamlinclude:: _include/checksum_filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.checksum]

@@ -129,7 +129,7 @@ def _cc_library_func(ctx, name, hdrs, srcs, copts, includes, dep_ccinfos):
         public_hdrs = hdrs,
         user_compile_flags = copts,
         compilation_contexts = compilation_contexts,
-        **blaze_only_args
+        **blaze_only_args,
     )
 
     # buildifier: disable=unused-variable
@@ -147,7 +147,7 @@ def _cc_library_func(ctx, name, hdrs, srcs, copts, includes, dep_ccinfos):
             feature_configuration = feature_configuration,
             action_name = "c++-link-nodeps-dynamic-library",
         ),
-        **blaze_only_args
+        **blaze_only_args,
     )
 
     return CcInfo(

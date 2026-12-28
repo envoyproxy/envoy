@@ -12,6 +12,7 @@ builtin:
 - envoy.matching.inputs.response_headers
 - envoy.matching.inputs.response_trailers
 - envoy.matching.inputs.query_params
+- envoy.matching.inputs.request_path
 - envoy.matching.inputs.local_reply
 - envoy.matching.inputs.cel_data_input
 - envoy.matching.inputs.destination_ip
@@ -32,6 +33,8 @@ builtin:
 - envoy.regex_engines.google_re2
 - envoy.filters.http.upstream_codec
 - envoy.upstream.local_address_selector.default_local_address_selector
+- envoy.reverse_tunnel.initiator_handshake.http1
+- envoy.reverse_tunnel.responder_handshake.http1
 
 # All Envoy extensions must be tagged with their security hardening stance with
 # respect to downstream and upstream data plane threats. These are verbose
@@ -111,11 +114,14 @@ categories:
 - envoy.quic.server.crypto_stream
 - envoy.quic.server_preferred_address
 - envoy.rate_limit_descriptors
+- envoy.rate_limit_response_consumers
 - envoy.regex_engines
 - envoy.request_id
 - envoy.resource_monitors
 - envoy.retry_host_predicates
 - envoy.retry_priorities
+- envoy.reverse_tunnel.initiator_handshake
+- envoy.reverse_tunnel.responder_handshake
 - envoy.route.early_data_policy
 - envoy.stats_sinks
 - envoy.thrift_proxy.filters

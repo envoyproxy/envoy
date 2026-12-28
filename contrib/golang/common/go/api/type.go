@@ -408,6 +408,8 @@ const (
 	RemoteConnectionFailure PoolFailureReason = 2
 	// A timeout occurred while creating a new connection.
 	Timeout PoolFailureReason = 3
+	// The request waited in the pool's pending queue longer than the cluster's pending request timeout.
+	PendingTimeout PoolFailureReason = 4
 )
 
 func (r PoolFailureReason) String() string {
@@ -420,6 +422,8 @@ func (r PoolFailureReason) String() string {
 		return "RemoteConnectionFailure"
 	case Timeout:
 		return "Timeout"
+	case PendingTimeout:
+		return "PendingTimeout"
 	}
 	return "unknown"
 }

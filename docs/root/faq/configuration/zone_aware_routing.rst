@@ -16,20 +16,15 @@ These are the requirements:
 * :ref:`local_cluster_name <envoy_v3_api_field_config.bootstrap.v3.ClusterManager.local_cluster_name>` must be set to the
   source cluster.
 
-  Only essential parts are listed in the configuration below for the cluster manager.
+  The essential parts of the configuration below for the cluster manager are emphasized.
 
-.. code-block:: yaml
-
-  cluster_manager:
-    local_cluster_name: cluster_a
-  static_resources:
-    clusters:
-    - name: cluster_a
-      type: EDS
-      eds_cluster_config: ...
-    - name: cluster_b
-      type: EDS
-      eds_cluster_config: ...
+.. yamlinclude:: _include/zone-aware-routing.yaml
+    :emphasize:
+       cluster_manager.local_cluster_name
+       static_resources.clusters[name=cluster_a].type
+       static_resources.clusters[name=cluster_a].eds_cluster_config
+       static_resources.clusters[name=cluster_b].type
+       static_resources.clusters[name=cluster_b].eds_cluster_config
 
 Envoy configuration on the destination service
 ----------------------------------------------

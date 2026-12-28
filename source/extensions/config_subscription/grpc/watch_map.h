@@ -4,6 +4,7 @@
 #include <string>
 #include <utility>
 
+#include "envoy/common/exception.h"
 #include "envoy/config/custom_config_validators.h"
 #include "envoy/config/eds_resources_cache.h"
 #include "envoy/config/subscription.h"
@@ -46,6 +47,14 @@ struct Watch {
   // forward index; the WatchMap keeps the reverse index in accept_wildcard_watches_ and
   // accept_prefix_watches_ (mirroring resource_names_ <-> watch_interest_).
   absl::flat_hash_set<std::string> accept_patterns_;
+};
+
+// Thrown by WatchMap::onConfigUpdate() when one or more watches failed to apply their part of an
+// update. The failing watches have already been notified via onConfigUpdateFailed(), and the
+// remaining watches have applied their updates, so the caller should only NACK the response.
+class WatchUpdateException : public EnvoyException {
+public:
+  using EnvoyException::EnvoyException;
 };
 
 // NOTE: Users are responsible for eventually calling removeWatch() on the Watch* returned
@@ -146,6 +155,13 @@ public:
   // Expects that the watch to be removed has already had all of its resource names removed via
   // updateWatchInterest().
   void removeWatch(Watch* watch);
+
+  // Whether any watch is left, not counting watches removed during the current update.
+  bool hasWatches() const {
+    return watches_.size() > (deferred_removed_during_update_ != nullptr
+                                  ? deferred_removed_during_update_->size()
+                                  : 0);
+  }
 
   // UntypedConfigUpdateCallbacks.
   void onConfigUpdate(const Protobuf::RepeatedPtrField<Protobuf::Any>& resources,

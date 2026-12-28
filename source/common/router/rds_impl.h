@@ -109,6 +109,9 @@ public:
   SystemTime lastUpdated() const override { return base_.lastUpdated(); }
 
   absl::Status onConfigUpdate() override;
+  void onConfigUpdateComplete(const std::function<void()>& complete) override {
+    base_.onConfigUpdateComplete(complete);
+  }
   ConfigConstSharedPtr configCast() const override;
   void requestVirtualHostsUpdate(
       const std::string& for_domain, Event::Dispatcher& thread_local_dispatcher,

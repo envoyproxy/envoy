@@ -136,11 +136,16 @@ void FuzzRunner::decodeHeaders(Http::TestRequestHeaderMapImpl headers) {
 void FuzzRunner::decodeBody(absl::string_view body, uint64_t seed, bool fragmented) {
   for (absl::string_view slice : splitChunks(body, seed, fragmented)) {
     Buffer::OwnedImpl chunk(slice);
-    filter_->decodeData(chunk, /*end_stream=*/false);
+    if (filter_->decodeData(chunk, /*end_stream=*/false) == Http::FilterDataStatus::Continue) {
+      result_.body.append(chunk.toString());
+    }
     runPostedCallbacks();
   }
   Buffer::OwnedImpl tail(fragmented ? absl::string_view{} : body);
-  filter_->decodeData(tail, /*end_stream=*/true);
+  if (filter_->decodeData(tail, /*end_stream=*/true) == Http::FilterDataStatus::Continue) {
+    result_.body.append(tail.toString());
+    result_.end_stream = true;
+  }
   runPostedCallbacks();
 }
 
@@ -152,11 +157,16 @@ void FuzzRunner::encodeHeaders(Http::TestResponseHeaderMapImpl headers) {
 void FuzzRunner::encodeBody(absl::string_view body, uint64_t seed, bool fragmented) {
   for (absl::string_view slice : splitChunks(body, seed, fragmented)) {
     Buffer::OwnedImpl chunk(slice);
-    filter_->encodeData(chunk, /*end_stream=*/false);
+    if (filter_->encodeData(chunk, /*end_stream=*/false) == Http::FilterDataStatus::Continue) {
+      result_.body.append(chunk.toString());
+    }
     runPostedCallbacks();
   }
   Buffer::OwnedImpl tail(fragmented ? absl::string_view{} : body);
-  filter_->encodeData(tail, /*end_stream=*/true);
+  if (filter_->encodeData(tail, /*end_stream=*/true) == Http::FilterDataStatus::Continue) {
+    result_.body.append(tail.toString());
+    result_.end_stream = true;
+  }
   runPostedCallbacks();
 }
 

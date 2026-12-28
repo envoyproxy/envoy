@@ -6,10 +6,14 @@
 #include <string>
 
 #include "envoy/buffer/buffer.h"
+#include "envoy/config/typed_config.h"
 #include "envoy/network/connection.h"
+#include "envoy/server/factory_context.h"
 #include "envoy/upstream/upstream.h"
 
-#include "absl/status/status.h"
+#include "source/common/protobuf/protobuf.h"
+
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 
@@ -164,6 +168,10 @@ public:
   // applies.
   virtual void onHandshakeDone(HandshakeOutcome outcome,
                                std::optional<std::chrono::milliseconds> retry_after) = 0;
+
+  // The per-connection reverse tunnel ID (UUID). Empty once the attempt reaches a terminal outcome
+  // and hands the ID to the parent IOHandle.
+  virtual absl::string_view reverseConnectionId() const = 0;
 };
 
 /**
@@ -181,13 +189,13 @@ public:
 
   /**
    * Sends the handshake request on the connection. Called once, from the worker that owns the
-   * connection.
+   * connection. Synchronous failures are reported via ``callbacks_.onHandshakeDone()``; reporting
+   * success inside ``start()`` is unsupported because the socket is still connecting (TCP/TLS may
+   * not have completed yet).
    * @param initiation_time_ms epoch millis advertised as the tunnel's initiation time; absent
    *        means the current time.
-   * @return ok when the request was dispatched and the attempt is still in flight. start() never
-   *         reports success; a failure reported from within it must come with a non-ok status.
    */
-  virtual absl::Status start(std::optional<int64_t> initiation_time_ms) = 0;
+  virtual void start(std::optional<int64_t> initiation_time_ms) = 0;
 
   /**
    * Feeds bytes received on the connection into the handshake. The owner delivers every read
@@ -222,9 +230,37 @@ class InitiatorHandshakeConfigurator {
 public:
   virtual ~InitiatorHandshakeConfigurator() = default;
 
-  // Never returns null.
+  // Never returns null. Runs concurrently on every worker.
   virtual std::unique_ptr<InitiatorHandshake>
   createHandshake(InitiatorHandshakeCallbacks& callbacks) const = 0;
+
+  // Deadline for receiving the handshake response; the dialing wrapper arms it around the
+  // handshake. Defaults to the 15s the HTTP/1 handshake historically used.
+  virtual std::chrono::milliseconds handshakeTimeout() const {
+    return std::chrono::milliseconds{15000};
+  }
+};
+
+using InitiatorHandshakeConfiguratorConstSharedPtr =
+    std::shared_ptr<const InitiatorHandshakeConfigurator>;
+
+/**
+ * Creates initiator handshake configurators from the typed config carried on the
+ * ``custom_handshake`` extension of the downstream socket interface config. Implementations
+ * register under the ``envoy.reverse_tunnel.initiator_handshake`` category.
+ */
+class InitiatorHandshakeConfiguratorFactory : public Config::TypedFactory {
+public:
+  ~InitiatorHandshakeConfiguratorFactory() override = default;
+
+  std::string category() const override { return "envoy.reverse_tunnel.initiator_handshake"; }
+
+  // Creates a configurator from the extension's typed config. Called once, on the main thread, in
+  // the bootstrap extension's constructor: before the cluster manager exists and before workers
+  // register with thread-local storage. An OK result must not be null.
+  virtual absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr>
+  createConfigurator(const Protobuf::Message& config,
+                     Server::Configuration::ServerFactoryContext& context) PURE;
 };
 
 } // namespace ReverseConnection

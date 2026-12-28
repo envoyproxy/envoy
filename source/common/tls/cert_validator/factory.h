@@ -19,6 +19,11 @@ std::string getCertValidatorName(const Envoy::Ssl::CertificateValidationContextC
 
 class CertValidatorFactory : public Config::UntypedFactory {
 public:
+  /**
+   * @param scope the scope of the stats of the validator's CA certificates,
+   * ssl.certificate.<name>.*. It has the prefix of the TLS context's scope, but it is released
+   * with the TLS context, which owns the validator.
+   */
   virtual absl::StatusOr<CertValidatorPtr>
   createCertValidator(const Envoy::Ssl::CertificateValidationContextConfig* config, SslStats& stats,
                       Server::Configuration::CommonFactoryContext& context,

@@ -51,6 +51,50 @@ TEST(RouteSelectorConfigTest, CreatesFilterFromEmptyConfig) {
   EXPECT_NE((*factory_cb)(stream_context), nullptr);
 }
 
+TEST(RouteSelectorConfigTest, RejectsEqualQuotaAndSelectedRouteNamespaces) {
+  RouteSelectorFilterConfigFactory factory;
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  NiceMock<Stats::MockIsolatedStatsStore> stats_store;
+
+  // Explicit identical namespaces.
+  envoy::extensions::http::ai_filters::route_selector::v3::RouteSelector explicit_same;
+  explicit_same.set_quota_metadata_namespace("shared.ns");
+  explicit_same.set_selected_route_metadata_namespace("shared.ns");
+  const auto status1 =
+      factory.createAiFilterFactory(explicit_same, context, *stats_store.rootScope());
+  EXPECT_FALSE(status1.ok());
+  EXPECT_EQ(status1.status().code(), absl::StatusCode::kInvalidArgument);
+
+  // Explicit namespace colliding with the other field's default.
+  envoy::extensions::http::ai_filters::route_selector::v3::RouteSelector collides_with_default;
+  collides_with_default.set_quota_metadata_namespace("envoy.ai.selected_route");
+  const auto status2 =
+      factory.createAiFilterFactory(collides_with_default, context, *stats_store.rootScope());
+  EXPECT_FALSE(status2.ok());
+  EXPECT_EQ(status2.status().code(), absl::StatusCode::kInvalidArgument);
+
+  // Direct RouteSelectorFilterConfig::create() enforces the same check and registers no stats on
+  // failure.
+  const auto direct1 = RouteSelectorFilterConfig::create(explicit_same, *stats_store.rootScope());
+  EXPECT_FALSE(direct1.ok());
+  EXPECT_EQ(direct1.status().code(), absl::StatusCode::kInvalidArgument);
+
+  const auto direct2 =
+      RouteSelectorFilterConfig::create(collides_with_default, *stats_store.rootScope());
+  EXPECT_FALSE(direct2.ok());
+  EXPECT_EQ(direct2.status().code(), absl::StatusCode::kInvalidArgument);
+
+  envoy::extensions::http::ai_filters::route_selector::v3::RouteSelector
+      selected_collides_with_default;
+  selected_collides_with_default.set_selected_route_metadata_namespace("envoy.ai.route_quota");
+  const auto direct3 =
+      RouteSelectorFilterConfig::create(selected_collides_with_default, *stats_store.rootScope());
+  EXPECT_FALSE(direct3.ok());
+  EXPECT_EQ(direct3.status().code(), absl::StatusCode::kInvalidArgument);
+
+  EXPECT_TRUE(stats_store.counters().empty());
+}
+
 } // namespace
 } // namespace RouteSelector
 } // namespace AiFilters

@@ -119,7 +119,7 @@ public:
     config_helper_.addRuntimeOverride(
         "envoy.reloadable_features.use_stats_prefix_scope_for_http_filter",
         prefixedScope() ? "true" : "false");
-    Stats::TestUtil::setExplicitStatsTags(prefixedScope());
+    Stats::TestUtil::setExplicitStatsTags(config_helper_, prefixedScope());
     HttpIntegrationTest::initialize();
     Stats::TestUtil::verifyExplicitStatsTags(*test_server_, prefixedScope());
   }
@@ -892,7 +892,7 @@ public:
     config_helper_.addRuntimeOverride(
         "envoy.reloadable_features.use_stats_prefix_scope_for_http_filter",
         prefixedScope() ? "true" : "false");
-    Stats::TestUtil::setExplicitStatsTags(prefixedScope());
+    Stats::TestUtil::setExplicitStatsTags(config_helper_, prefixedScope());
     HttpIntegrationTest::initialize();
     Stats::TestUtil::verifyExplicitStatsTags(*test_server_, prefixedScope());
   }

@@ -1,6 +1,7 @@
 #include "source/common/init/manager_impl.h"
 
 #include <functional>
+#include <utility>
 
 #include "source/common/common/assert.h"
 #include "source/common/init/watcher_impl.h"
@@ -55,7 +56,13 @@ void ManagerImpl::initialize(const Watcher& watcher) {
 
     // Attempt to initialize each target. If a target is unavailable, treat it as though it
     // completed immediately.
-    for (const auto& target_handle : target_handles_) {
+    // NOTE: We must move target_handles_ to a local to avoid the scenario in which the last target
+    // becomes ready in this loop and, as a result of calling ready(), this manager is destroyed.
+    // This is possible in practice, for example when a listener is deleted as a result of a
+    // failure in the context of the ready() call. The handles are not used after this loop, so
+    // this also releases them.
+    auto local_target_handles = std::move(target_handles_);
+    for (const auto& target_handle : local_target_handles) {
       if (!target_handle->initialize(watcher_)) {
         onTargetReady(target_handle->name());
       }
@@ -97,7 +104,13 @@ void ManagerImpl::onTargetReady(absl::string_view target_name) {
 
 void ManagerImpl::ready() {
   state_ = State::Initialized;
-  watcher_handle_->ready();
+  // Every target name was erased when its target became ready, so release the storage of the
+  // empty map.
+  target_names_count_ = {};
+  // NOTE: We must move watcher_handle_ to a local to avoid the scenario in which as a result of
+  // calling ready() this manager is destroyed. Nothing may use this manager after the call.
+  auto local_watcher_handle = std::move(watcher_handle_);
+  local_watcher_handle->ready();
 }
 
 } // namespace Init

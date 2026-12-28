@@ -6,7 +6,13 @@ Model router
 The model router AI filter maps the model a client asks for to an ordered list
 of upstream models, and stores them in the ``envoy.ai.routes`` filter state
 object for the :ref:`route selector <config_http_ai_filters_route_selector>` AI
-filter to apply on each upstream attempt. It reads the requested model from the
+filter to apply on each upstream attempt. It also publishes a sanitized list of
+candidates (omitting credentials and HTTP bindings) as
+:ref:`envoy.data.ai.v3.ModelRouting <envoy_v3_api_msg_data.ai.v3.ModelRouting>`
+typed dynamic metadata under :ref:`metadata_namespace
+<envoy_v3_api_field_extensions.http.ai_filters.model_router.v3.ModelRouter.metadata_namespace>`
+(default ``envoy.ai.routing``) for downstream filters such as
+:ref:`ext_proc <config_http_filters_ext_proc>`. It reads the requested model from the
 ``envoy.ai.model.request`` filter state object, which the :ref:`request info
 <config_http_ai_filters_request_info>` AI filter sets, so configure it after that
 filter: without request info ahead of it, every request is rejected with a
@@ -41,13 +47,18 @@ filter chain, and the route selector, which applies each candidate, in the
 router's upstream filter chain. In this configuration, a request for the model
 ``fast`` is sent to ``gpt-4o``, and on a retryable failure to ``gpt-4o-mini``:
 
-.. literalinclude:: _include/model-routing.yaml
-    :language: yaml
-    :lines: 20-69
-    :lineno-start: 20
-    :emphasize-lines: 6-10, 28-50
-    :linenos:
-    :caption: :download:`model-routing.yaml <_include/model-routing.yaml>`
+.. yamlinclude:: _include/model-routing.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config
+    :emphasize:
+       route_config.virtual_hosts[name=ai_gateway]
+          routes[0]
+          route.retry_policy
+       http_filters[name=envoy.filters.http.ai_protocol_manager]
+          typed_config.filters[name=envoy.http.ai_filters.model_router]
 
 The route selector sends the credential as the whole ``authorization`` header
 value, such as ``Bearer sk-...``, or as ``x-goog-api-key`` for a

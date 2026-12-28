@@ -101,7 +101,12 @@ TEST_F(TagUtilityTest, TagAwareInheritedPlusOwnTags) {
   EXPECT_EQ("cluster.rq", symbol_table_.toString(joiner.tagExtractedName()));
   EXPECT_EQ("cluster.foo.rq.method.get", symbol_table_.toString(joiner.nameWithTags()));
   ASSERT_TRUE(joiner.effectiveTags().has_value());
-  EXPECT_EQ(2, joiner.effectiveTags()->size());
+  ASSERT_EQ(2, joiner.effectiveTags()->size());
+  // Scope tags come first.
+  EXPECT_EQ("cluster_name", symbol_table_.toString((*joiner.effectiveTags())[0].first));
+  EXPECT_EQ("foo", symbol_table_.toString((*joiner.effectiveTags())[0].second));
+  EXPECT_EQ("method", symbol_table_.toString((*joiner.effectiveTags())[1].first));
+  EXPECT_EQ("get", symbol_table_.toString((*joiner.effectiveTags())[1].second));
 }
 
 // An empty operand makes the join a no-op, and the joiner references the other name directly

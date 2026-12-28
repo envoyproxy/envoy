@@ -71,24 +71,12 @@ and verifies that the route with the matching dynamic metadata condition is sele
 
 The corresponding route configuration would need to include a dynamic metadata matcher:
 
-.. code-block:: yaml
-
-  virtual_hosts:
-  - name: default
-    domains:
-    - 'api.lyft.com'
-    routes:
-    - route:
-        cluster: cluster2
-      match:
-        path: /example
-        dynamic_metadata:
-          - filter: example.meta
-            path:
-             - key: foo
-            value:
-              string_match:
-                exact: bar
+.. yamlinclude:: _include/router-check-dynamic-metadata.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=default]
 
 Available test parameters
 -------------------------

@@ -52,7 +52,8 @@ envoy_dynamic_module_type_lb_config_module_ptr envoy_dynamic_module_on_lb_config
   (void)name;
   (void)config;
   // Schedule without implementing the hook. Must not register an init target.
-  envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(lb_config_envoy_ptr);
+  envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+      lb_config_envoy_ptr, envoy_dynamic_module_type_lb_config_init_mode_Inline);
   return &config_marker;
 }
 
@@ -96,13 +97,13 @@ const char* lb_callout_timer_test_last_header_key(void) { return last_header_key
 
 const char* lb_callout_timer_test_last_header_value(void) { return last_header_value; }
 
-void envoy_dynamic_module_on_lb_config_timer(
+void envoy_dynamic_module_on_lb_config_timer_fired(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     envoy_dynamic_module_type_lb_config_module_ptr lb_config_module_ptr) {
   (void)lb_config_module_ptr;
   timer_count++;
   if (disable_on_timer) {
-    envoy_dynamic_module_callback_lb_config_disable_timer(lb_config_envoy_ptr);
+    envoy_dynamic_module_callback_lb_config_timer_disable(lb_config_envoy_ptr);
   }
 }
 

@@ -109,7 +109,9 @@ public:
                       EdsResourcesCacheOptRef eds_resources_cache)
         : watch_map_(type_url, config_validators, eds_resources_cache, dispatcher,
                      /*is_delta=*/true),
-          sub_state_(type_url, watch_map_, dispatcher, xds_config_tracker) {
+          // This mux passes a subscription to every resource as no names.
+          sub_state_(type_url, watch_map_, dispatcher, xds_config_tracker,
+                     /*explicit_wildcard_interest=*/false) {
       // If eds resources cache is provided, then the type must be ClusterLoadAssignment.
       ASSERT(
           !eds_resources_cache.has_value() ||

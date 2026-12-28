@@ -5,6 +5,7 @@
 #include "envoy/event/dispatcher.h"
 
 #include "source/extensions/dynamic_modules/abi/abi.h"
+#include "source/extensions/dynamic_modules/scheduler.h"
 #include "source/extensions/health_checkers/common/health_checker_base_impl.h"
 #include "source/extensions/health_checkers/dynamic_modules/health_checker_config.h"
 
@@ -17,7 +18,7 @@ namespace DynamicModules {
 
 /**
  * Interface implemented by a session to receive a health check result on the main thread. This
- * decouples the thread-safe control block and scheduler from the session's concrete type.
+ * decouples the forwarder from the session's concrete type.
  */
 class HealthCheckResultReceiver {
 public:
@@ -30,43 +31,38 @@ public:
 };
 
 /**
- * Thread-safe link between a scheduler and its session. ``checker`` bounds the lifetime of the main
- * thread dispatcher: while it locks, the checker (and therefore its dispatcher) is alive.
- * ``receiver`` is the session; it is set and cleared only on the main thread and read only inside a
- * callback posted to the main thread, so no locking is required. The control block outlives the
- * session because the module's scheduler keeps a shared reference to it.
+ * Passes a report that reached the main thread to its session. The session owns its forwarder and
+ * releases it in its teardown, while a scheduler and a queued report refer to it only weakly. So a
+ * report never extends the lifetime of the session or of the checker, which must not outlive the
+ * cluster, and a report that runs after the teardown is dropped.
  */
-struct DynamicModuleHealthCheckSessionControlBlock {
-  DynamicModuleHealthCheckSessionControlBlock(
-      std::weak_ptr<Upstream::HealthCheckerImplBase> checker, HealthCheckResultReceiver& receiver)
-      : checker_(std::move(checker)), receiver_(&receiver) {}
+class HealthCheckResultForwarder {
+public:
+  explicit HealthCheckResultForwarder(HealthCheckResultReceiver& receiver) : receiver_(receiver) {}
 
-  const std::weak_ptr<Upstream::HealthCheckerImplBase> checker_;
-  HealthCheckResultReceiver* receiver_{nullptr};
+  /**
+   * Called on the main thread by the scheduler target, whose event ID is the reported status.
+   */
+  void onScheduled(uint64_t health) {
+    receiver_.reportResult(static_cast<envoy_dynamic_module_type_host_health>(health));
+  }
+
+private:
+  HealthCheckResultReceiver& receiver_;
 };
 
-using DynamicModuleHealthCheckSessionControlBlockSharedPtr =
-    std::shared_ptr<DynamicModuleHealthCheckSessionControlBlock>;
+using DynamicModuleHealthCheckerSchedulerTarget =
+    Extensions::DynamicModules::DynamicModuleSchedulerTarget<HealthCheckResultForwarder>;
+using DynamicModuleHealthCheckerSchedulerTargetSharedPtr =
+    Extensions::DynamicModules::DynamicModuleSchedulerTargetSharedPtr<HealthCheckResultForwarder>;
 
 /**
  * Thread-safe handle the module uses to report a health check result from any thread. Created via
  * envoy_dynamic_module_callback_health_checker_scheduler_new and destroyed via
  * envoy_dynamic_module_callback_health_checker_scheduler_delete.
  */
-class DynamicModuleHealthCheckerScheduler {
-public:
-  explicit DynamicModuleHealthCheckerScheduler(
-      DynamicModuleHealthCheckSessionControlBlockSharedPtr control_block)
-      : control_block_(std::move(control_block)) {}
-
-  // Posts the result to the main thread. May be called from any thread. The owning checker is
-  // locked first so its dispatcher stays valid across ``post``; a report after the checker (or
-  // session) has been torn down is a safe no-op.
-  void report(envoy_dynamic_module_type_host_health health);
-
-private:
-  const DynamicModuleHealthCheckSessionControlBlockSharedPtr control_block_;
-};
+using DynamicModuleHealthCheckerScheduler =
+    Extensions::DynamicModules::DynamicModuleScheduler<HealthCheckResultForwarder>;
 
 /**
  * Custom health checker that delegates the actual check to a dynamic module. Envoy drives the
@@ -83,9 +79,6 @@ public:
                              Random::RandomGenerator& random,
                              Upstream::HealthCheckEventLoggerPtr&& event_logger,
                              Upstream::HealthFlagCallbacks& health_flag_callbacks);
-
-  // Accessor used by the scheduler, after locking the checker, to reach the main thread dispatcher.
-  Event::Dispatcher& dispatcher() { return dispatcher_; }
 
   /**
    * Per-host health check session. Created on the main thread, one per host.
@@ -110,8 +103,8 @@ public:
     void setHealthMetadata(absl::string_view key, absl::string_view value) {
       staged_metadata_.insert_or_assign(std::string(key), std::string(value));
     }
-    const DynamicModuleHealthCheckSessionControlBlockSharedPtr& controlBlock() const {
-      return control_block_;
+    const DynamicModuleHealthCheckerSchedulerTargetSharedPtr& schedulerTarget() const {
+      return scheduler_target_;
     }
 
   private:
@@ -120,7 +113,11 @@ public:
     // sessions, so relying on the checker's reference here would be a use-after-free.
     const DynamicModuleHealthCheckerConfigSharedPtr config_;
     envoy_dynamic_module_type_health_checker_session_module_ptr session_module_ptr_{nullptr};
-    DynamicModuleHealthCheckSessionControlBlockSharedPtr control_block_;
+    // Shared with the schedulers of this session. Initialized before the module can create a
+    // scheduler and cleared in the teardown.
+    const DynamicModuleHealthCheckerSchedulerTargetSharedPtr scheduler_target_;
+    // The only lasting strong reference to the forwarder.
+    std::shared_ptr<HealthCheckResultForwarder> result_forwarder_;
     // True between onInterval() and a result/timeout. Guards against a late report being applied
     // after the check already resolved (e.g. a result arriving after a timeout).
     bool awaiting_result_{false};

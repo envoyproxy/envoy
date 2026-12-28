@@ -82,6 +82,53 @@ are also left undecoded. Specifically the following characters are left in the e
 
   The OAuth2 filter is currently under active development.
 
+Federated client authentication
+-------------------------------
+
+Set :ref:`auth_type <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.auth_type>`
+to ``CLIENT_ASSERTION`` to authenticate the OAuth client using an externally issued JWT, such as a
+Kubernetes projected service account token. Unlike ``PRIVATE_KEY_JWT``, this mode does not require
+Envoy to hold a signing key. Envoy sends the JWT from
+:ref:`token_secret <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Credentials.token_secret>`
+as ``client_assertion`` with
+``client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`` for both authorization
+code exchanges and refresh token requests. No ``client_secret`` or HTTP Basic credentials are sent.
+
+Configure ``token_secret`` to reference a dynamic SDS secret containing the JWT. For example, an
+SDS response can supply a file-backed secret:
+
+.. validated-code-block:: yaml
+  :type-name: envoy.extensions.transport_sockets.tls.v3.Secret
+
+  name: workload-token
+  generic_secret:
+    secret:
+      filename: /var/run/secrets/tokens/service-account-token
+
+The secret must be delivered through SDS, rather than as a static bootstrap secret, to pick up file
+updates. Envoy uses the latest secret value for each token request. The token issuer or SDS provider
+is responsible for rotating the JWT before it expires. The authorization server must trust the
+external issuer and accept the token's subject and audience. The JWT is forwarded unchanged; Envoy
+does not validate it or obtain a replacement token. The separate ``hmac_secret`` is still required
+to protect the browser session cookies.
+
+Logout
+------
+
+Requests matching the configured
+:ref:`signout_path <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.signout_path>`
+clear the local authentication cookies. When
+:ref:`end_session_endpoint <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.end_session_endpoint>`
+is configured, the filter redirects to the OpenID Provider's logout endpoint with ``client_id``.
+The redirect includes ``id_token_hint`` only when the ID Token cookie has a non-empty value.
+When that cookie is missing or empty, the parameter is omitted, allowing the provider to apply
+its logout policy.
+
+The ``post_logout_redirect_uri`` defaults to the request's scheme and host with the path ``/``.
+It can be customized or disabled using
+:ref:`post_logout_redirect_uri <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.post_logout_redirect_uri>`.
+The provider determines whether to accept the logout request and perform post-logout redirection.
+
 Example configuration
 ---------------------
 
@@ -250,132 +297,12 @@ own OAuth2 client settings. The callback path and signout path stay under the sa
 protected route, the cookie paths are scoped to that prefix, and the cookie names are customized so
 that the two configurations remain independent on the same host:
 
-.. code-block:: yaml
-
-  http_filters:
-  - name: envoy.filters.http.oauth2
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2
-  - name: envoy.filters.http.router
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
-  route_config:
-    virtual_hosts:
-    - name: service
-      domains: ["*"]
-      routes:
-      - match:
-          prefix: "/foo"
-        route:
-          cluster: local_service
-        typed_per_filter_config:
-          envoy.filters.http.oauth2:
-            "@type": type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2PerRoute
-            config:
-              token_endpoint:
-                cluster: google_oauth2
-                uri: https://oauth2.googleapis.com/token
-                timeout: 3s
-              authorization_endpoint: https://accounts.google.com/o/oauth2/v2/auth
-              redirect_uri: "%REQ(x-forwarded-proto)%://%REQ(:authority)%/foo/callback"
-              redirect_path_matcher:
-                path:
-                  exact: /foo/callback
-              signout_path:
-                path:
-                  exact: /foo/signout
-              cookie_configs:
-                bearer_token_cookie_config:
-                  path: "/foo"
-                oauth_hmac_cookie_config:
-                  path: "/foo"
-                oauth_expires_cookie_config:
-                  path: "/foo"
-                id_token_cookie_config:
-                  path: "/foo"
-                refresh_token_cookie_config:
-                  path: "/foo"
-                oauth_nonce_cookie_config:
-                  path: "/foo"
-                code_verifier_cookie_config:
-                  path: "/foo"
-              credentials:
-                client_id: foo
-                cookie_names:
-                  bearer_token: FooBearerToken
-                  oauth_hmac: FooOauthHMAC
-                  oauth_expires: FooOauthExpires
-                  id_token: FooIdToken
-                  refresh_token: FooRefreshToken
-                  oauth_nonce: FooOauthNonce
-                  code_verifier: FooCodeVerifier
-                token_secret:
-                  name: foo_client_secret
-                  sds_config:
-                    path: "/etc/foo-client-secret.yaml"
-                hmac_secret:
-                  name: hmac
-                  sds_config:
-                    path: "/etc/hmac-secret.yaml"
-              auth_scopes:
-              - openid
-              - email
-      - match:
-          prefix: "/bar"
-        route:
-          cluster: local_service
-        typed_per_filter_config:
-          envoy.filters.http.oauth2:
-            "@type": type.googleapis.com/envoy.extensions.filters.http.oauth2.v3.OAuth2PerRoute
-            config:
-              token_endpoint:
-                cluster: google_oauth2
-                uri: https://oauth2.googleapis.com/token
-                timeout: 3s
-              authorization_endpoint: https://accounts.google.com/o/oauth2/v2/auth
-              redirect_uri: "%REQ(x-forwarded-proto)%://%REQ(:authority)%/bar/callback"
-              redirect_path_matcher:
-                path:
-                  exact: /bar/callback
-              signout_path:
-                path:
-                  exact: /bar/signout
-              cookie_configs:
-                bearer_token_cookie_config:
-                  path: "/bar"
-                oauth_hmac_cookie_config:
-                  path: "/bar"
-                oauth_expires_cookie_config:
-                  path: "/bar"
-                id_token_cookie_config:
-                  path: "/bar"
-                refresh_token_cookie_config:
-                  path: "/bar"
-                oauth_nonce_cookie_config:
-                  path: "/bar"
-                code_verifier_cookie_config:
-                  path: "/bar"
-              credentials:
-                client_id: bar
-                cookie_names:
-                  bearer_token: BarBearerToken
-                  oauth_hmac: BarOauthHMAC
-                  oauth_expires: BarOauthExpires
-                  id_token: BarIdToken
-                  refresh_token: BarRefreshToken
-                  oauth_nonce: BarOauthNonce
-                  code_verifier: BarCodeVerifier
-                token_secret:
-                  name: bar_client_secret
-                  sds_config:
-                    path: "/etc/bar-client-secret.yaml"
-                hmac_secret:
-                  name: hmac
-                  sds_config:
-                    path: "/etc/hmac-secret.yaml"
-              auth_scopes:
-              - openid
-              - email
+.. yamlinclude:: _include/oauth2-filter-per-route.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config
 
 
 Notes
@@ -407,6 +334,14 @@ This behavior can be useful for AJAX requests which cannot handle redirects corr
 the possibility to update access token by using a refresh token. If this flag is disabled then after access token expiration the user is redirected to the authorization endpoint to log in again.
 A new access token is obtained using the refresh token without redirecting the user to log in again. This requires the refresh token to be provided by the authorization_endpoint when the user logs in.
 If the attempt to get an access token by using a refresh token fails then the user is redirected to the authorization endpoint.
+
+By default the refresh token request does not include a ``scope`` parameter. Some identity providers require one: Microsoft
+Entra ID, for example, rejects a refresh request without ``scope`` when the OAuth2 client is also the resource the access token
+is issued for. Setting
+:ref:`send_scopes_on_refresh <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.send_scopes_on_refresh>`
+makes the filter send the configured
+:ref:`auth_scopes <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.auth_scopes>` on the refresh request, as
+permitted by `RFC 6749 section 6 <https://datatracker.ietf.org/doc/html/rfc6749#section-6>`_.
 
 Generally, allowlisting is inadvisable from a security standpoint.
 

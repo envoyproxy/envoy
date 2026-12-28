@@ -13,6 +13,7 @@
 #include "source/extensions/access_loggers/open_telemetry/access_log_impl.h"
 #include "source/extensions/access_loggers/open_telemetry/access_log_proto_descriptors.h"
 #include "source/extensions/access_loggers/open_telemetry/http_access_log_impl.h"
+#include "source/extensions/access_loggers/open_telemetry/otlp_log_utils.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -69,6 +70,12 @@ getHttpAccessLoggerCacheSingleton(Server::Configuration::ServerFactoryContext& c
     throw EnvoyException(
         "OpenTelemetry access logger can only have one transport configured. "
         "Specify exactly one of: grpc_service, http_service, or common_config.grpc_service.");
+  }
+
+  // MessageUtil::downcastAndValidate rejects negative/out-of-range durations, but accepts 0s and
+  // sub-millisecond durations that truncate to 0ms and would spin the periodic flush timer.
+  if (getBufferFlushInterval(proto_config).count() == 0) {
+    throw EnvoyException("OpenTelemetry access logger buffer_flush_interval must be at least 1ms.");
   }
 
   auto commands =

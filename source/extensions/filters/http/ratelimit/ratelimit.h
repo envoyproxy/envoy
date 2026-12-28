@@ -13,6 +13,7 @@
 #include "envoy/local_info/local_info.h"
 #include "envoy/ratelimit/ratelimit.h"
 #include "envoy/runtime/runtime.h"
+#include "envoy/service/ratelimit/v3/rls.pb.h"
 #include "envoy/stats/scope.h"
 #include "envoy/upstream/cluster_manager.h"
 
@@ -51,57 +52,20 @@ public:
   FilterConfig(const envoy::extensions::filters::http::ratelimit::v3::RateLimit& config,
                const LocalInfo::LocalInfo& local_info, Stats::Scope& scope,
                Runtime::Loader& runtime, Server::Configuration::ServerFactoryContext& context,
-               absl::Status& creation_status)
-      : domain_(config.domain()), stage_(static_cast<uint64_t>(config.stage())),
-        request_type_(config.request_type().empty() ? stringToType("both")
-                                                    : stringToType(config.request_type())),
-        local_info_(local_info), scope_(scope), runtime_(runtime),
-        failure_mode_deny_(config.failure_mode_deny()),
-        enable_x_ratelimit_headers_(
-            config.enable_x_ratelimit_headers() ==
-            envoy::extensions::filters::http::ratelimit::v3::RateLimit::DRAFT_VERSION_03),
-        rate_limited_status_(toErrorCode(config.rate_limited_status().code())),
-        enable_retry_after_header_(config.enable_retry_after_header() &&
-                                   rate_limited_status_ == Http::Code::TooManyRequests),
-        disable_x_envoy_ratelimited_header_(config.disable_x_envoy_ratelimited_header()),
-        rate_limited_grpc_status_(
-            config.rate_limited_as_resource_exhausted()
-                ? std::make_optional(Grpc::Status::WellKnownGrpcStatus::ResourceExhausted)
-                : std::nullopt),
-        http_context_(context.httpContext()),
-        stat_names_(scope.symbolTable(), config.stat_prefix()),
-        status_on_error_(toRatelimitServerErrorCode(config.status_on_error().code())),
-        filter_enabled_(
-            config.has_filter_enabled()
-                ? std::optional<Envoy::Runtime::FractionalPercent>(
-                      Envoy::Runtime::FractionalPercent(config.filter_enabled(), runtime_))
-                : std::nullopt),
-        filter_enforced_(
-            config.has_filter_enforced()
-                ? std::optional<Envoy::Runtime::FractionalPercent>(
-                      Envoy::Runtime::FractionalPercent(config.filter_enforced(), runtime_))
-                : std::nullopt),
-        failure_mode_deny_percent_(config.has_failure_mode_deny_percent()
-                                       ? std::optional<Envoy::Runtime::FractionalPercent>(
-                                             Envoy::Runtime::FractionalPercent(
-                                                 config.failure_mode_deny_percent(), runtime_))
-                                       : std::nullopt),
-        metadata_namespace_(config.metadata_namespace().empty() ? "envoy.filters.http.ratelimit"
-                                                                : config.metadata_namespace()),
-        rate_limits_override_option_(config.rate_limits_override_option()) {
-    absl::StatusOr<Router::HeaderParserPtr> response_headers_parser_or_ =
-        Envoy::Router::HeaderParser::configure(config.response_headers_to_add());
-    SET_AND_RETURN_IF_NOT_OK(response_headers_parser_or_.status(), creation_status);
-    response_headers_parser_ = std::move(response_headers_parser_or_.value());
-    rate_limit_config_ = std::make_unique<Filters::Common::RateLimit::RateLimitConfig>(
-        config.rate_limits(), context, creation_status, /*no_limit=*/false);
-  }
+               absl::Status& creation_status);
 
   const std::string& domain() const { return domain_; }
   const std::string& metadataNamespace() const { return metadata_namespace_; }
   envoy::extensions::common::ratelimit::v3::RateLimitsOverrideOption
   rateLimitsOverrideOption() const {
     return rate_limits_override_option_;
+  }
+  envoy::service::ratelimit::v3::QuotaMode requestQuotaMode() const { return request_quota_mode_; }
+  envoy::service::ratelimit::v3::QuotaMode streamDoneQuotaMode() const {
+    return stream_done_quota_mode_;
+  }
+  const Envoy::RateLimit::ResponseConsumer* responseConsumer() const {
+    return response_consumer_.get();
   }
   const LocalInfo::LocalInfo& localInfo() const { return local_info_; }
   uint64_t stage() const { return stage_; }
@@ -192,6 +156,11 @@ private:
   const std::string metadata_namespace_;
   const envoy::extensions::common::ratelimit::v3::RateLimitsOverrideOption
       rate_limits_override_option_{};
+  const envoy::service::ratelimit::v3::QuotaMode request_quota_mode_{
+      envoy::service::ratelimit::v3::QuotaMode::DEFAULT};
+  const envoy::service::ratelimit::v3::QuotaMode stream_done_quota_mode_{
+      envoy::service::ratelimit::v3::QuotaMode::DEFAULT};
+  Envoy::RateLimit::ResponseConsumerPtr response_consumer_;
 };
 
 using FilterConfigSharedPtr = std::shared_ptr<FilterConfig>;
@@ -320,6 +289,7 @@ private:
   absl::InlinedVector<std::reference_wrapper<const FilterConfigPerRoute>, 4> route_configs_;
   envoy::extensions::common::ratelimit::v3::RateLimitsOverrideOption override_option_{};
   bool initiating_call_{};
+  bool route_cache_cleared_{false};
   Http::ResponseHeaderMapPtr response_headers_to_add_;
   Http::RequestHeaderMap* request_headers_{};
   // Response headers captured at encodeHeaders() time so the stream-done
@@ -337,12 +307,13 @@ private:
 class OnStreamDoneCallBack : public Filters::Common::RateLimit::RequestCallbacks,
                              public std::enable_shared_from_this<OnStreamDoneCallBack> {
 public:
-  OnStreamDoneCallBack(std::shared_ptr<Filters::Common::RateLimit::Client> client)
-      : client_(std::move(client)) {}
+  OnStreamDoneCallBack(std::shared_ptr<Filters::Common::RateLimit::Client> client,
+                       Upstream::ClusterInfoConstSharedPtr cluster, FilterConfigSharedPtr config)
+      : client_(std::move(client)), cluster_(std::move(cluster)), config_(std::move(config)) {}
   ~OnStreamDoneCallBack() override = default;
 
   // RateLimit::RequestCallbacks
-  void complete(Filters::Common::RateLimit::LimitStatus,
+  void complete(Filters::Common::RateLimit::LimitStatus status,
                 Filters::Common::RateLimit::DescriptorStatusListPtr&&, Http::ResponseHeaderMapPtr&&,
                 Http::RequestHeaderMapPtr&&, const std::string&,
                 Filters::Common::RateLimit::DynamicMetadataPtr&&) override;
@@ -354,6 +325,8 @@ public:
 
 private:
   std::shared_ptr<Filters::Common::RateLimit::Client> client_;
+  Upstream::ClusterInfoConstSharedPtr cluster_;
+  FilterConfigSharedPtr config_;
   // This is used to keep the callback alive until complete() is called.
   std::shared_ptr<OnStreamDoneCallBack> self_;
 };

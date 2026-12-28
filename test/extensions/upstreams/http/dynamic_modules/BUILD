@@ -22,6 +22,8 @@ envoy_extension_cc_dyn_module_test(
         "//test/extensions/dynamic_modules/test_data/c:upstream_bridge_headers_end_stream_no_body",
         "//test/extensions/dynamic_modules/test_data/c:upstream_bridge_new_fail",
         "//test/extensions/dynamic_modules/test_data/c:upstream_bridge_no_op",
+        "//test/extensions/dynamic_modules/test_data/c:upstream_bridge_retriable_response",
+        "//test/extensions/dynamic_modules/test_data/c:upstream_bridge_send_after_end",
         "//test/extensions/dynamic_modules/test_data/c:upstream_bridge_stop_and_buffer",
         "//test/extensions/dynamic_modules/test_data/c:upstream_bridge_terminal_response",
     ],

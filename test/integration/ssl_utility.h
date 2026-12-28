@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include "envoy/api/api.h"
 #include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
 #include "envoy/network/address.h"
@@ -13,6 +15,12 @@ namespace Envoy {
 namespace Ssl {
 
 struct ClientSslTransportOptions {
+  ClientSslTransportOptions& setCertificateCompression(
+      const envoy::extensions::transport_sockets::tls::v3::CertificateCompression& compression) {
+    certificate_compression_ = compression;
+    return *this;
+  }
+
   ClientSslTransportOptions& setAlpn(bool alpn) {
     alpn_ = alpn;
     return *this;
@@ -84,6 +92,8 @@ struct ClientSslTransportOptions {
   std::vector<std::string> sigalgs_;
   std::vector<std::string> curves_;
   std::string sni_;
+  std::optional<envoy::extensions::transport_sockets::tls::v3::CertificateCompression>
+      certificate_compression_;
   envoy::extensions::transport_sockets::tls::v3::TlsParameters::TlsProtocol tls_version_{
       envoy::extensions::transport_sockets::tls::v3::TlsParameters::TLS_AUTO};
   bool use_expired_spiffe_cert_{false};

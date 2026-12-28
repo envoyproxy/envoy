@@ -28,19 +28,8 @@ Example configuration
 
 The following example shows a composite cluster with three sub-clusters:
 
-.. code-block:: yaml
-
-  name: composite_cluster
-  connect_timeout: 0.25s
-  lb_policy: CLUSTER_PROVIDED
-  cluster_type:
-    name: envoy.clusters.composite
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.clusters.composite.v3.ClusterConfig
-      clusters:
-      - name: primary_cluster
-      - name: secondary_cluster
-      - name: fallback_cluster
+.. yamlinclude:: _include/composite-cluster.yaml
+    :path: static_resources.clusters[name=composite_cluster]
 
 In this configuration:
 
@@ -83,11 +72,13 @@ Retry policy coordination
 For the composite cluster to function correctly, configure an appropriate
 :ref:`retry policy <envoy_v3_api_msg_config.route.v3.RetryPolicy>` at the route level:
 
-.. code-block:: yaml
-
-  retry_policy:
-    retry_on: "5xx,gateway-error,connect-failure,refused-stream"
-    num_retries: 2  # Enables attempts 1, 2, and 3 (3 total attempts)
+.. yamlinclude:: _include/composite-cluster.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0].route.retry_policy
 
 Important considerations
 ------------------------

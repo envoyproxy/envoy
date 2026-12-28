@@ -1,4 +1,8 @@
+#include <cstdint>
+#include <limits>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "source/extensions/filters/http/ai_protocol_manager/json_readers.h"
 #include "source/extensions/filters/http/ai_protocol_manager/json_with_ext_buf.h"
@@ -92,6 +96,22 @@ TEST(ReadCountTest, NullPolicyDecidesWhetherNullIsMalformed) {
 
   EXPECT_FALSE(readCount(parse(R"({"k":null})"), "k", malformed).has_value());
   EXPECT_TRUE(malformed);
+}
+
+TEST(ReadCountValueTest, EnforcesCustomMaxBoundOnIntegerAndFloat) {
+  constexpr uint64_t Int32Max = std::numeric_limits<int32_t>::max();
+  for (const auto& [json, expected] : std::vector<std::pair<std::string, uint64_t>>{
+           {"0", 0u}, {"2147483647", Int32Max}, {"2147483647.0", Int32Max}}) {
+    bool malformed = false;
+    EXPECT_EQ(readCountValue(parse(json), malformed, Int32Max), expected) << json;
+    EXPECT_FALSE(malformed) << json;
+  }
+  for (const std::string json : {"-1", "-1.0", "1.5", "2147483648", "2147483648.0",
+                                 "9223372036854775808", "null", "\"1\""}) {
+    bool malformed = false;
+    EXPECT_FALSE(readCountValue(parse(json), malformed, Int32Max).has_value()) << json;
+    EXPECT_TRUE(malformed) << json;
+  }
 }
 
 } // namespace

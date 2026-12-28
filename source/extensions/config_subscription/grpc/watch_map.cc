@@ -1,5 +1,8 @@
 #include "source/extensions/config_subscription/grpc/watch_map.h"
 
+#include <algorithm>
+#include <functional>
+
 #include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 
@@ -10,6 +13,8 @@
 #include "source/common/config/utility.h"
 #include "source/common/config/xds_resource.h"
 #include "source/common/runtime/runtime_features.h"
+
+#include "absl/strings/str_join.h"
 
 namespace Envoy {
 namespace Config {
@@ -22,6 +27,75 @@ std::string namespaceFromName(const std::string& resource_name) {
   // We are not interested in the "/" character in the namespace
   return pos == std::string::npos ? "" : resource_name.substr(0, pos);
 }
+
+// Delivers per-watch updates. A watch that fails to apply its update has its error recorded so
+// that the remaining watches still receive their updates. throwIfAnyFailed() then notifies the
+// failed watches via onConfigUpdateFailed() and rejects the response with all recorded errors.
+// When envoy.reloadable_features.xds_continue_on_watch_update_error is disabled, the first
+// failure is thrown immediately instead.
+class WatchUpdateDelivery {
+public:
+  WatchUpdateDelivery()
+      : continue_on_error_(Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.xds_continue_on_watch_update_error")) {}
+
+  void deliver(Watch& watch, const std::vector<DecodedResourceRef>& resources,
+               const std::function<absl::Status()>& update) {
+    if (!continue_on_error_) {
+      THROW_IF_NOT_OK(update());
+      return;
+    }
+    bool failed = false;
+    std::string error;
+    TRY_ASSERT_MAIN_THREAD {
+      const absl::Status status = update();
+      if (!status.ok()) {
+        failed = true;
+        error = std::string(status.message());
+      }
+    }
+    END_TRY
+    CATCH(const EnvoyException& e, {
+      failed = true;
+      error = e.what();
+    });
+    if (!failed) {
+      return;
+    }
+    for (const auto& resource : resources) {
+      rejected_resources_.insert(resource.get().name());
+    }
+    failures_.emplace_back(&watch, std::move(error));
+  }
+
+  // Whether the resource was delivered to a watch that failed to apply it.
+  bool rejected(const std::string& resource_name) const {
+    return rejected_resources_.contains(resource_name);
+  }
+
+  void throwIfAnyFailed(const absl::flat_hash_set<Watch*>& deferred_removed) {
+    if (failures_.empty()) {
+      return;
+    }
+    std::vector<std::string> errors;
+    errors.reserve(failures_.size());
+    for (const auto& [watch, error] : failures_) {
+      if (deferred_removed.count(watch) == 0) {
+        const EnvoyException e(error);
+        watch->callbacks_.onConfigUpdateFailed(ConfigUpdateFailureReason::UpdateRejected, &e);
+      }
+      errors.push_back(error);
+    }
+    // Sort the errors so that the NACK message doesn't depend on the watch iteration order.
+    std::sort(errors.begin(), errors.end());
+    throwExceptionOrPanic(WatchUpdateException, absl::StrJoin(errors, ", "));
+  }
+
+private:
+  const bool continue_on_error_;
+  absl::flat_hash_set<std::string> rejected_resources_;
+  std::vector<std::pair<Watch*, std::string>> failures_;
+};
 } // namespace
 
 Watch* WatchMap::addWatch(SubscriptionCallbacks& callbacks,
@@ -281,6 +355,7 @@ void WatchMap::onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
   config_validators_->executeValidators(type_url_, resources);
 
   const bool map_is_single_wildcard = (watches_.size() == 1 && wildcard_watches_.size() == 1);
+  WatchUpdateDelivery delivery;
   // We just bundled up the updates into nice per-watch packages. Now, deliver them.
   for (auto& watch : watches_) {
     if (deferred_removed_during_update_->count(watch.get()) > 0) {
@@ -298,12 +373,15 @@ void WatchMap::onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
       if (map_is_single_wildcard || !watch->state_of_the_world_empty_) {
         watch->state_of_the_world_empty_ = true;
         watch->notified_ = true;
-        THROW_IF_NOT_OK(watch->callbacks_.onConfigUpdate({}, version_info));
+        delivery.deliver(*watch, {},
+                         [&]() { return watch->callbacks_.onConfigUpdate({}, version_info); });
       }
     } else {
       watch->state_of_the_world_empty_ = false;
       watch->notified_ = true;
-      THROW_IF_NOT_OK(watch->callbacks_.onConfigUpdate(this_watch_updates->second, version_info));
+      delivery.deliver(*watch, this_watch_updates->second, [&]() {
+        return watch->callbacks_.onConfigUpdate(this_watch_updates->second, version_info);
+      });
     }
   }
 
@@ -312,7 +390,8 @@ void WatchMap::onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
   // already hold the resource keep it too. The cache follows what those watches hold.
   if (replay_enabled_) {
     for (uint32_t resource_idx = 0; resource_idx < resources.size(); ++resource_idx) {
-      if (interesting_resources[resource_idx]) {
+      if (interesting_resources[resource_idx] &&
+          !delivery.rejected(resources[resource_idx]->name())) {
         cacheResource(*resources[resource_idx], version_info);
       }
     }
@@ -320,10 +399,10 @@ void WatchMap::onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
 
   if (eds_resources_cache_.has_value()) {
     // Add/update the watched resources to/in the cache.
-    // Only resources that have a watcher should be updated.
+    // Only resources that have a watcher, and weren't rejected by it, should be updated.
     for (uint32_t resource_idx = 0; resource_idx < resources.size(); ++resource_idx) {
-      if (interesting_resources[resource_idx]) {
-        const auto& resource = resources[resource_idx];
+      const auto& resource = resources[resource_idx];
+      if (interesting_resources[resource_idx] && !delivery.rejected(resource->name())) {
         const envoy::config::endpoint::v3::ClusterLoadAssignment& cluster_load_assignment =
             Envoy::Protobuf::DynamicCastMessage<envoy::config::endpoint::v3::ClusterLoadAssignment>(
                 resource.get()->resource());
@@ -334,6 +413,8 @@ void WatchMap::onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
     // subscriptions are supported, and these resources are removed in the call
     // to updateWatchInterest().
   }
+
+  delivery.throwIfAnyFailed(*deferred_removed_during_update_);
 }
 
 void WatchMap::onConfigUpdate(const Protobuf::RepeatedPtrField<Protobuf::Any>& resources,
@@ -399,6 +480,7 @@ void WatchMap::onConfigUpdate(
   // Execute external config validators.
   config_validators_->executeValidators(type_url_, decoded_resources, removed_resources);
 
+  WatchUpdateDelivery delivery;
   // We just bundled up the updates into nice per-watch packages. Now, deliver them.
   for (const auto& [cur_watch, resource_to_add] : per_watch_added) {
     if (deferred_removed_during_update_->count(cur_watch) > 0) {
@@ -408,12 +490,15 @@ void WatchMap::onConfigUpdate(
     const auto removed = per_watch_removed.find(cur_watch);
     if (removed == per_watch_removed.end()) {
       // additions only, no removals
-      THROW_IF_NOT_OK(
-          cur_watch->callbacks_.onConfigUpdate(resource_to_add, {}, system_version_info));
+      delivery.deliver(*cur_watch, resource_to_add, [&]() {
+        return cur_watch->callbacks_.onConfigUpdate(resource_to_add, {}, system_version_info);
+      });
     } else {
       // both additions and removals
-      THROW_IF_NOT_OK(cur_watch->callbacks_.onConfigUpdate(resource_to_add, removed->second,
-                                                           system_version_info));
+      delivery.deliver(*cur_watch, resource_to_add, [&]() {
+        return cur_watch->callbacks_.onConfigUpdate(resource_to_add, removed->second,
+                                                    system_version_info);
+      });
       // Drop the removals now, so the final removals-only pass won't use them.
       per_watch_removed.erase(removed);
     }
@@ -424,20 +509,25 @@ void WatchMap::onConfigUpdate(
       continue;
     }
     cur_watch->notified_ = true;
-    THROW_IF_NOT_OK(
-        cur_watch->callbacks_.onConfigUpdate({}, resource_to_remove, system_version_info));
+    delivery.deliver(*cur_watch, {}, [&]() {
+      return cur_watch->callbacks_.onConfigUpdate({}, resource_to_remove, system_version_info);
+    });
   }
   // notify empty update
   if (added_resources.empty() && removed_resources.empty()) {
     for (auto& cur_watch : wildcard_watches_) {
       cur_watch->notified_ = true;
-      THROW_IF_NOT_OK(cur_watch->callbacks_.onConfigUpdate({}, {}, system_version_info));
+      delivery.deliver(*cur_watch, {}, [&]() {
+        return cur_watch->callbacks_.onConfigUpdate({}, {}, system_version_info);
+      });
     }
   }
 
   if (replay_enabled_) {
     for (const auto& resource : decoded_resources) {
-      cacheResource(*resource, resource->version());
+      if (!delivery.rejected(resource->name())) {
+        cacheResource(*resource, resource->version());
+      }
     }
     for (const auto& name : removed_resources) {
       cached_resources_.erase(name);
@@ -445,8 +535,11 @@ void WatchMap::onConfigUpdate(
   }
 
   if (eds_resources_cache_.has_value()) {
-    // Add/update the watched resources to/in the cache.
+    // Add/update the watched resources to/in the cache, skipping the ones a watch rejected.
     for (const auto& resource : decoded_resources) {
+      if (delivery.rejected(resource->name())) {
+        continue;
+      }
       const envoy::config::endpoint::v3::ClusterLoadAssignment& cluster_load_assignment =
           Envoy::Protobuf::DynamicCastMessage<envoy::config::endpoint::v3::ClusterLoadAssignment>(
               resource->resource());
@@ -456,6 +549,8 @@ void WatchMap::onConfigUpdate(
     // subscriptions are supported, and these resources are removed in the call
     // to updateWatchInterest().
   }
+
+  delivery.throwIfAnyFailed(*deferred_removed_during_update_);
 }
 
 void WatchMap::onConfigUpdateFailed(ConfigUpdateFailureReason reason, const EnvoyException* e) {

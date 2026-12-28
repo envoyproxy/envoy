@@ -233,6 +233,38 @@ TEST_F(WorkerImplTest, ListenerAddressesPostToWorkerThread) {
   worker_.stop();
 }
 
+// The worker counts the connections on filter chains on its thread and passes the count to the
+// callback there.
+TEST_F(WorkerImplTest, CountFilterChainConnectionsPostsToWorkerThread) {
+  InSequence s;
+  std::thread::id current_thread_id = std::this_thread::get_id();
+  ConditionalInitializer ci;
+
+  NiceMock<Network::MockListenerConfig> listener;
+  EXPECT_CALL(*handler_, addListener(_, _, _, _));
+  worker_.addListener(std::nullopt, listener, [&ci]() { ci.setReady(); }, runtime_, random_);
+  worker_.start(guard_dog_, emptyCallback, std::nullopt);
+  ci.waitReady();
+
+  NiceMock<Network::MockFilterChain> filter_chain;
+  auto filter_chains = std::make_shared<const absl::flat_hash_set<const Network::FilterChain*>>(
+      absl::flat_hash_set<const Network::FilterChain*>{&filter_chain});
+  EXPECT_CALL(*handler_, numConnectionsOnFilterChains(1, ElementsAre(&filter_chain)))
+      .WillOnce([current_thread_id]() {
+        EXPECT_NE(current_thread_id, std::this_thread::get_id());
+        return 3;
+      });
+  worker_.countFilterChainConnections(1, filter_chains,
+                                      [current_thread_id, &ci](uint64_t connections) {
+                                        EXPECT_NE(current_thread_id, std::this_thread::get_id());
+                                        EXPECT_EQ(3, connections);
+                                        ci.setReady();
+                                      });
+  ci.waitReady();
+
+  worker_.stop();
+}
+
 // A worker runs the removal of filter chains before the in place add of a later version of the
 // listener posted after it, so the removal only closes the connections accepted before that
 // version, even on a filter chain that the version uses again.

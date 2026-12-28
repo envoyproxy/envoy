@@ -42,6 +42,8 @@ private:
       Server::Configuration::ExtraFactoryContext&) override;
 };
 
+using UpstreamGrpcStatsFilterConfigFactory = GrpcStatsFilterConfigFactory;
+
 } // namespace GrpcStats
 } // namespace HttpFilters
 } // namespace Extensions

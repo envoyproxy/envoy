@@ -63,8 +63,8 @@ Factory::create(OptRef<const Upstream::LoadBalancerConfig> lb_config,
 }
 
 absl::StatusOr<Upstream::LoadBalancerConfigPtr>
-Factory::loadConfig(Server::Configuration::ServerFactoryContext& context,
-                    const Protobuf::Message& config) {
+Factory::createConfigInternal(Server::Configuration::ServerFactoryContext& context,
+                              Init::Manager& init_manager, const Protobuf::Message& config) {
   const auto& typed_config = dynamic_cast<const DynamicModulesLbProto&>(config);
   const auto& module_config = typed_config.dynamic_module_config();
 
@@ -116,8 +116,8 @@ Factory::loadConfig(Server::Configuration::ServerFactoryContext& context,
     context.api().customStatNamespaces().registerStatNamespace(metrics_namespace);
   }
 
-  auto typed_lb_config_or_error =
-      TypedDynamicModuleLbConfig::create(std::move(lb_config_or_error.value()), context);
+  auto typed_lb_config_or_error = TypedDynamicModuleLbConfig::create(
+      std::move(lb_config_or_error.value()), context, init_manager);
   if (!typed_lb_config_or_error.ok()) {
     return fail(typed_lb_config_or_error.status().message());
   }

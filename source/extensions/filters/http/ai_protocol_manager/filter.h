@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -11,14 +12,17 @@
 #include "envoy/stats/scope.h"
 
 #include "source/common/common/logger.h"
+#include "source/common/coroutine/launch.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter.h"
-#include "source/extensions/filters/http/ai_protocol_manager/buffer_manager.h"
+#include "source/extensions/filters/http/ai_protocol_manager/chain_writer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/external_buffer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_manager.h"
+#include "source/extensions/filters/http/ai_protocol_manager/ingestion_buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/json_with_ext_buf.h"
 #include "source/extensions/filters/http/ai_protocol_manager/json_with_ext_buf_parser.h"
 #include "source/extensions/filters/http/ai_protocol_manager/llm_binding.h"
 #include "source/extensions/filters/http/ai_protocol_manager/llm_protocol_conversion.h"
+#include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
 #include "source/extensions/filters/http/ai_protocol_manager/response_handler.h"
 #include "source/extensions/filters/http/ai_protocol_manager/stats.h"
 #include "source/extensions/filters/http/common/pass_through_filter.h"
@@ -54,6 +58,7 @@ public:
   bool parseUnconfiguredRoutes() const { return parse_unconfigured_routes_; }
   bool alwaysSerializeRequest() const { return always_serialize_request_; }
   uint32_t inlineStringThresholdBytes() const { return inline_string_threshold_bytes_; }
+  std::optional<uint32_t> maxInMemoryBytes() const { return max_in_memory_bytes_; }
   bool tokenUsageEnabled() const { return token_usage_enabled_; }
   bool includeUnconfiguredRoutes() const { return include_unconfigured_routes_; }
   LLMProtocol defaultLLMProtocol() const { return default_llm_protocol_; }
@@ -73,6 +78,7 @@ private:
   const bool parse_unconfigured_routes_ = false;
   const bool always_serialize_request_ = true;
   const uint32_t inline_string_threshold_bytes_ = 0;
+  const std::optional<uint32_t> max_in_memory_bytes_;
   const bool token_usage_enabled_ = false;
   const bool include_unconfigured_routes_ = false;
   const LLMProtocol default_llm_protocol_ = LLMProtocol::Unspecified;
@@ -94,8 +100,8 @@ public:
   // Fails on a binding that does not parse, or one on a side that names no API.
   static absl::StatusOr<std::unique_ptr<RouteConfig>> create(const PerRouteProto& proto);
 
-  // Whether the route hands its request payload to the filter to hold and
-  // validate.
+  // Whether the route opts its unframed HTTP JSON request payloads into filter
+  // inspection (strictly when an API is named, best-effort otherwise).
   bool hasRequest() const { return has_request_; }
   LLMProtocol requestProtocol() const { return request_protocol_; }
   LLMProtocol responseProtocol() const { return response_protocol_; }
@@ -147,33 +153,31 @@ private:
 // None of that happens for a stream the filter has no reason to inspect:
 // decodeHeaders() returns Continue and the offload path is never entered.
 //
-// The offload/replay pipeline and its bidirectional flow control live in the
-// path-agnostic BufferManager (buffer_manager.h); the filter is a thin delegator
-// that constructs one BufferManager per direction with the matching
-// FilterChainBridge (filter_chain_bridge.h). Today only the decode (request) path
-// is wired; the encode path will construct a second BufferManager with the
-// encoder bridge.
+// Payload ingestion, reading, and filter-chain emission are split across
+// IngestionBufferManager (ingestion_buffer_manager.h), PayloadReader
+// (payload_reader.h), and ChainWriter (chain_writer.h), coordinated through the
+// path-specific FilterChainBridge (filter_chain_bridge.h).
 //
 // Parsing runs alongside the offload: every body frame is fed to a
-// JsonWithExtBufParser before it reaches the BufferManager, so the two see the
-// identical byte stream from the first body byte -- which is what makes the
-// parser's recorded offsets valid buffer offsets (json_with_ext_buf_parser.h).
+// JsonWithExtBufParser before it reaches the IngestionBufferManager, so the two
+// see the identical byte stream from the first body byte -- which is what makes
+// the parser's recorded offsets valid buffer offsets (json_with_ext_buf_parser.h).
 // Feeding first also fails a malformed payload the moment the bad byte arrives,
 // not after the whole upload.
 //
-// A route carrying a per-route request declaration is a declared AI endpoint,
-// and its payload is the filter's to manage: parsed strictly, with a malformed
-// one rejected so Envoy and the backend cannot read the same body differently.
-// A filter ahead can declare the endpoint instead, by naming the client's API
-// in `envoy.ai.llm_protocol.request` filter state; such a request is held only
-// if it can be held to end of stream (see below), since the writer may not
-// have looked at its framing. A route without either is parsed only if the
-// filter opted into parse_unconfigured_routes -- offered for routes that
-// declare no API, where a parse failure is never a reason to fail a
-// request -- and is otherwise untouched. That opt-in covers routes that never
-// asked for it, so it takes only a request it can hold to end of stream
-// without stalling it, which rules out gRPC and Connect streaming, upgrades,
-// and CONNECT. A route-declared endpoint carries no such gate.
+// Request processing only holds unframed HTTP JSON payloads (`application/json`
+// or a `+json` suffix, excluding gRPC, gRPC-Web, Connect streaming, upgrades,
+// and CONNECT); all other requests pass through untouched on every route. Eligible
+// JSON requests run in one of three modes (RequestMode):
+// - Strict: a route naming a wire API (`request.llm_protocol`) or a filter
+//   ahead naming `envoy.ai.llm_protocol.request` in filter state. Malformed
+//   JSON is rejected with a 400 so Envoy and the backend cannot read the same
+//   body differently.
+// - BestEffort: an unnamed per-route `request {}` (`LLM_PROTOCOL_UNSPECIFIED`)
+//   with no API in filter state, or an unconfigured route when
+//   `parse_unconfigured_routes` is enabled. Malformed JSON is forwarded
+//   unchanged.
+// - Skip: everything else passes through untouched.
 //
 // At end of payload the configured AI filters run over the parsed document
 // (filter_manager.h); payload schema validation is one of them. Normalization
@@ -184,9 +188,10 @@ private:
 // configured routes (or on all routes with include_unconfigured_routes) are
 // teed into a ResponseHandler; at end of stream the normalized usage is
 // published as dynamic metadata on the downstream StreamInfo, from downstream
-// and upstream installations alike. The filter never stops iteration or
-// mutates the response; extraction works on bounded side state, synchronously
-// on the encode callbacks, and no handler failure can affect the stream.
+// and upstream installations alike. Without an active encode_chain_writer_, the
+// filter never stops iteration or mutates the response; extraction works on
+// bounded side state, synchronously on the encode callbacks, and no handler
+// failure can affect the stream.
 class AiProtocolManagerFilter : public Http::PassThroughFilter,
                                 public Logger::Loggable<Logger::Id::filter> {
 public:
@@ -208,6 +213,15 @@ public:
   Http::FilterTrailersStatus encodeTrailers(Http::ResponseTrailerMap& trailers) override;
 
 private:
+  // How decodeHeaders() classified this stream's request payload.
+  enum class RequestMode {
+    Skip,       // Pass through untouched.
+    BestEffort, // Hold JSON only; malformed JSON fails open; responses run AI filters only if
+                // an AI filter detects an API.
+    Strict,     // Hold and validate strictly; malformed JSON -> 400; responses run AI filters
+                // when any filter in the chain handles responses.
+  };
+
   // Feeds one body frame to the parser in place. Returns false only if the
   // payload was rejected, in which case the caller must not offload or replay
   // it; a best-effort parse that fails abandons parsing and returns true.
@@ -216,13 +230,8 @@ private:
   // Terminates the stream with a 400 for a payload that failed to parse.
   void rejectInvalidPayload(const absl::Status& status);
 
-  // Whether the request payload was handed to the filter -- by the route's
-  // declaration or by filter state naming the client's API -- which is also
-  // what makes a parse failure fatal.
-  bool isAiEndpoint() const { return route_has_request_; }
-
-  // The inline-string threshold for this stream: the route's payload schema
-  // when it pins one, otherwise the filter's configured default.
+  // The inline-string threshold for this stream: the declared API's payload
+  // schema when it pins one, otherwise the filter's configured default.
   uint32_t inlineStringThresholdBytes() const;
 
   // Publish the accumulated token usage as dynamic metadata and account stats.
@@ -231,33 +240,53 @@ private:
   bool finalizeResponseHandling();
 
   // Finalizes the decode path when the full request body (and optional trailers) has been received.
-  // Sets endStream on decode_manager_ and executes the AI filter chain or replays the body.
+  // Sets endStream on `decode_ingestion_buffer_manager_` and executes the AI filter chain or
+  // forwards the body.
   void finalizeDecode(bool has_trailers);
 
   // Invoked when the SSE response filter pipeline completes or fails.
   void onEncodeComplete(absl::Status status);
 
+  bool decodeRejected() const {
+    return payload_rejected_ ||
+           (decode_bridge_ != nullptr &&
+            (decode_bridge_->detached() || decode_bridge_->hasUnrecoverableError()));
+  }
+
+  bool encodeRejected() const {
+    return encode_rejected_ ||
+           (encode_bridge_ != nullptr &&
+            (encode_bridge_->detached() || encode_bridge_->hasUnrecoverableError()));
+  }
+
   FilterConfigSharedPtr config_;
 
-  // Declared before decode_manager_, encode_manager_, and filter_manager_ so they outlive the
-  // managers and coroutines that reference them.
+  // Declared before `decode_ingestion_buffer_manager_`, `decode_chain_writer_`,
+  // `encode_chain_writer_`, and `filter_manager_` so the bridges outlive the ingest managers,
+  // writers, and coroutines that reference them.
   FilterChainBridgePtr decode_bridge_;
 
-  // Non-null exactly when decodeHeaders() decided to inspect this stream, so it
-  // doubles as the engaged flag. Outlives request_parser_, which is released as
-  // soon as parsing is done with.
-  BufferManagerPtr decode_manager_;
+  // Created when decodeHeaders() decides to inspect this stream and moved into
+  // IngestionBufferManager::exportPayloadReader() during finalizeDecode(). Outlives
+  // request_parser_, which is released as soon as parsing is done with.
+  IngestionBufferManagerPtr decode_ingestion_buffer_manager_;
+  PayloadReaderSharedPtr decode_payload_reader_;
+  // Injects request body chunks back into the HTTP decode filter chain via `decode_bridge_`.
+  ChainWriterPtr decode_chain_writer_;
+  std::optional<Coroutine::DetachedHandle> passthrough_handle_;
 
   FilterChainBridgePtr encode_bridge_;
-  BufferManagerPtr encode_manager_;
+  // Injects response body chunks back into the HTTP encode filter chain via `encode_bridge_`.
+  ChainWriterPtr encode_chain_writer_;
 
   // Copied out of the route configuration rather than held by pointer: the route
   // can be re-resolved mid-stream, which would leave a cached pointer dangling,
   // and these are scalars or shared.
-  bool route_has_request_{false};
+  RequestMode request_mode_{RequestMode::Skip};
   LLMProtocol request_protocol_{LLMProtocol::Unspecified};
   LLMProtocol route_response_protocol_{LLMProtocol::Unspecified};
   LlmBindingConstSharedPtr route_request_binding_;
+  LlmBindingConstSharedPtr request_binding_;
   LlmBindingConstSharedPtr route_response_binding_;
 
   JsonWithExtBuf request_json_;

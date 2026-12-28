@@ -17,6 +17,8 @@ envoy_cc_library(
         "//envoy/server:factory_context_interface",
         "//envoy/singleton:instance_interface",
         "//envoy/stats:stats_interface",
+        "//source/common/common:lock_guard_lib",
+        "//source/common/common:thread_lib",
         "//source/common/protobuf:utility_lib",
         "@envoy_api//envoy/type/v3:pkg_cc_proto",
     ],

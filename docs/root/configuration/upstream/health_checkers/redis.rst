@@ -14,13 +14,8 @@ for traffic to drain.
 An example setting for :ref:`custom_health_check <envoy_v3_api_msg_config.core.v3.HealthCheck.CustomHealthCheck>` as a
 Redis health checker is shown below:
 
-.. code-block:: yaml
-
-  custom_health_check:
-    name: envoy.health_checkers.redis
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.health_checkers.redis.v3.Redis
-        key: foo
+.. yamlinclude:: _include/redis-health-checker.yaml
+    :path: static_resources.clusters[name=redis].health_checks[0].custom_health_check
 
 * :ref:`v3 API reference <envoy_v3_api_msg_config.core.v3.HealthCheck.CustomHealthCheck>`
 

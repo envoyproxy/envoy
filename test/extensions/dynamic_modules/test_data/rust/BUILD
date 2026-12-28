@@ -18,9 +18,12 @@ package(default_visibility = [
     "//test/extensions/health_checkers/dynamic_modules:__pkg__",
     "//test/extensions/http/early_header_mutation/dynamic_modules:__pkg__",
     "//test/extensions/http/header_formatters/dynamic_modules:__pkg__",
+    "//test/extensions/local_address_selectors/dynamic_modules:__pkg__",
     "//test/extensions/resource_monitors/dynamic_modules:__pkg__",
+    "//test/extensions/network/socket_interface/dynamic_modules:__pkg__",
     "//test/extensions/router/cluster_specifiers/dynamic_modules:__pkg__",
     "//test/extensions/router/route_specifiers/dynamic_modules:__pkg__",
+    "//test/extensions/tracers/dynamic_modules:__pkg__",
     "//test/extensions/transport_sockets/dynamic_modules:__pkg__",
     "//test/extensions/transport_sockets/tls/cert_selectors/dynamic_modules:__pkg__",
     "//test/extensions/upstreams/http/dynamic_modules:__pkg__",
@@ -34,6 +37,8 @@ test_program(name = "network_no_op")
 
 test_program(name = "listener_no_op")
 
+test_program(name = "local_address_selector_integration_test")
+
 test_program(name = "no_program_init")
 
 test_program(name = "program_init_fail")
@@ -43,6 +48,8 @@ test_program(name = "abi_version_mismatch")
 test_program(name = "http")
 
 test_program(name = "http_integration_test")
+
+test_program(name = "http_disabled_hooks")
 
 test_program(name = "http_stream_callouts_test")
 
@@ -98,6 +105,8 @@ test_program(name = "formatter_integration_test")
 
 test_program(name = "health_checker_integration_test")
 
+test_program(name = "tracer_integration_test")
+
 test_program(name = "upstream_http_tcp_bridge")
 
 test_program(name = "cluster_specifier_integration_test")
@@ -129,3 +138,9 @@ test_program(name = "tls_certificate_selector_integration_test")
 test_program(name = "resource_monitor_test")
 
 test_program(name = "memory_tracking_integration_test")
+
+# Its socket constants and sockaddr_in layout are Linux's.
+test_program(
+    name = "socket_interface_test",
+    target_compatible_with = ["@platforms//os:linux"],
+)

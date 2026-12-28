@@ -218,6 +218,12 @@ EngineBuilder& EngineBuilder::setRequestTimeoutMilliseconds(int request_timeout_
   return *this;
 }
 
+EngineBuilder&
+EngineBuilder::setRequestBodyBufferLimitBytes(uint32_t request_body_buffer_limit_bytes) {
+  request_body_buffer_limit_bytes_ = request_body_buffer_limit_bytes;
+  return *this;
+}
+
 EngineBuilder& EngineBuilder::enableGzipDecompression(bool gzip_decompression_on) {
   gzip_decompression_filter_ = gzip_decompression_on;
   return *this;
@@ -522,7 +528,7 @@ std::unique_ptr<envoy::config::bootstrap::v3::Bootstrap> EngineBuilder::generate
   route->mutable_match()->set_prefix("/");
   route->add_request_headers_to_remove("x-forwarded-proto");
   route->add_request_headers_to_remove("x-envoy-mobile-cluster");
-  route->mutable_per_request_buffer_limit_bytes()->set_value(4096);
+  route->mutable_request_body_buffer_limit()->set_value(request_body_buffer_limit_bytes_);
   auto* route_to = route->mutable_route();
   route_to->set_cluster_header("x-envoy-mobile-cluster");
   if (request_timeout_ms_ > 0) {

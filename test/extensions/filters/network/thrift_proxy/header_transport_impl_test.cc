@@ -444,6 +444,63 @@ TEST(HeaderTransportTest, InvalidInfoBlock) {
                               "header transport header key: value 1048576 exceeds max i16 (32767)");
   }
 
+  // Exact INT16_MIN (-32768) remains a valid int16_t and reaches negative length check
+  {
+    HeaderTransportImpl transport;
+    Buffer::OwnedImpl buffer;
+    MessageMetadata metadata;
+
+    buffer.writeBEInt<int32_t>(100);
+    buffer.writeBEInt<int16_t>(0x0FFF);
+    buffer.writeBEInt<int16_t>(0);
+    buffer.writeBEInt<int32_t>(1); // sequence number
+    buffer.writeBEInt<int16_t>(3); // size 12
+    addSeq(buffer, {0, 0, 1, 1});  // 0 = binary proto, 0 = num transforms, 1 key-value, 1 = num kvs
+    addSeq(buffer, {0x80, 0x80, 0xFE, 0xFF, 0x0F}); // var int -32768 (0xFFFF8000)
+    addRepeated(buffer, 3, 0);
+
+    EXPECT_THROW_WITH_MESSAGE(
+        transport.decodeFrameStart(buffer, metadata), EnvoyException,
+        "unable to read header transport header key: invalid negative length -32768");
+  }
+
+  // Values below min i16 (-32769 and -65532) must throw rather than truncating to int16_t
+  {
+    HeaderTransportImpl transport;
+    Buffer::OwnedImpl buffer;
+    MessageMetadata metadata;
+
+    buffer.writeBEInt<int32_t>(100);
+    buffer.writeBEInt<int16_t>(0x0FFF);
+    buffer.writeBEInt<int16_t>(0);
+    buffer.writeBEInt<int32_t>(1); // sequence number
+    buffer.writeBEInt<int16_t>(3); // size 12
+    addSeq(buffer, {0, 0, 1, 1});  // 0 = binary proto, 0 = num transforms, 1 key-value, 1 = num kvs
+    addSeq(buffer, {0xFF, 0xFF, 0xFD, 0xFF, 0x0F}); // var int -32769 (0xFFFF7FFF)
+    addRepeated(buffer, 3, 0);
+
+    EXPECT_THROW_WITH_MESSAGE(transport.decodeFrameStart(buffer, metadata), EnvoyException,
+                              "header transport header key: value -32769 below min i16 (-32768)");
+  }
+
+  {
+    HeaderTransportImpl transport;
+    Buffer::OwnedImpl buffer;
+    MessageMetadata metadata;
+
+    buffer.writeBEInt<int32_t>(100);
+    buffer.writeBEInt<int16_t>(0x0FFF);
+    buffer.writeBEInt<int16_t>(0);
+    buffer.writeBEInt<int32_t>(1); // sequence number
+    buffer.writeBEInt<int16_t>(4); // size 16
+    addSeq(buffer, {0, 0, 1, 1});  // 0 = binary proto, 0 = num transforms, 1 key-value, 1 = num kvs
+    addSeq(buffer, {0x84, 0x80, 0xFC, 0xFF, 0x0F}); // var int -65532 (0xFFFF0004)
+    addRepeated(buffer, 7, 'a');
+
+    EXPECT_THROW_WITH_MESSAGE(transport.decodeFrameStart(buffer, metadata), EnvoyException,
+                              "header transport header key: value -65532 below min i16 (-32768)");
+  }
+
   // Header key extends past stated header size
   {
     HeaderTransportImpl transport;

@@ -25,8 +25,13 @@ SNI dynamic forward proxy.
   The following config doesn't terminate TLS in listener, so there is no need to configure TLS context
   in cluster. The TLS handshake is passed through by Envoy.
 
-.. literalinclude:: _include/sni-dynamic-forward-proxy-filter.yaml
-    :language: yaml
+.. yamlinclude:: _include/sni-dynamic-forward-proxy-filter.yaml
+    :path: static_resources
+    :emphasize:
+       listeners[name=listener_0]
+          filter_chains[0]
+          filters[name=envoy.filters.network.sni_dynamic_forward_proxy]
+       clusters[name=dynamic_forward_proxy_cluster].cluster_type
 
 Dynamic host and port selection
 -------------------------------

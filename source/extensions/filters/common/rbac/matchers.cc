@@ -1,5 +1,7 @@
 #include "source/extensions/filters/common/rbac/matchers.h"
 
+#include <algorithm>
+
 #include "envoy/common/exception.h"
 #include "envoy/config/rbac/v3/rbac.pb.h"
 #include "envoy/upstream/upstream.h"
@@ -163,17 +165,116 @@ OrMatcher::OrMatcher(const Protobuf::RepeatedPtrField<envoy::config::rbac::v3::P
   }
 }
 
+namespace {
+
+// OrMatcher checks the AuthenticatedPrincipalIndex first, which only evaluates exact and prefix
+// matches. Other match types stay in its list and are evaluated after the index. Without the
+// index, a list's entries run in order, so a custom principal listed before a matching exact or
+// prefix entry runs. If that entry were indexed, the custom principal would be silently skipped,
+// along with any side effects it has, such as counting or logging each time it runs.
+// For example, in the list [custom, exact "foo"] with caller "foo", the custom principal runs
+// first. With "foo" in the index, the custom logic would never run. So a list that contains a
+// custom principal anywhere, including inside and_ids, or_ids or not_id, is not indexed and keeps
+// its original order.
+bool containsCustomPrincipal(const envoy::config::rbac::v3::Principal& principal) {
+  switch (principal.identifier_case()) {
+  case envoy::config::rbac::v3::Principal::IdentifierCase::kCustom:
+    return true;
+  case envoy::config::rbac::v3::Principal::IdentifierCase::kAndIds:
+    return std::any_of(principal.and_ids().ids().begin(), principal.and_ids().ids().end(),
+                       containsCustomPrincipal);
+  case envoy::config::rbac::v3::Principal::IdentifierCase::kOrIds:
+    return std::any_of(principal.or_ids().ids().begin(), principal.or_ids().ids().end(),
+                       containsCustomPrincipal);
+  case envoy::config::rbac::v3::Principal::IdentifierCase::kNotId:
+    return containsCustomPrincipal(principal.not_id());
+  default:
+    return false;
+  }
+}
+
+} // namespace
+
+bool AuthenticatedPrincipalIndex::add(const envoy::config::rbac::v3::Principal& principal) {
+  // The index only reads names from the peer certificate, which only authenticated principals
+  // match against. An authenticated principal without a principal name matches any TLS peer, so
+  // there is no name to look up.
+  if (principal.identifier_case() !=
+          envoy::config::rbac::v3::Principal::IdentifierCase::kAuthenticated ||
+      !principal.authenticated().has_principal_name()) {
+    return false;
+  }
+
+  const auto& name = principal.authenticated().principal_name();
+  // The hash set and the radix tree compare names byte for byte, so they can't ignore case.
+  if (name.ignore_case()) {
+    return false;
+  }
+
+  switch (name.match_pattern_case()) {
+  case envoy::type::matcher::v3::StringMatcher::MatchPatternCase::kExact:
+    exact_.insert(name.exact());
+    return true;
+  case envoy::type::matcher::v3::StringMatcher::MatchPatternCase::kPrefix:
+    prefixes_.add(name.prefix(), true);
+    has_prefixes_ = true;
+    return true;
+  default:
+    // Suffix, contains, regex and custom matches can't be found by looking up the name.
+    return false;
+  }
+}
+
+bool AuthenticatedPrincipalIndex::matches(const Network::Connection& connection) const {
+  const auto& ssl = connection.ssl();
+  if (!ssl) {
+    return false;
+  }
+
+  // Same field order as AuthenticatedMatcher, so a URI SAN match never reads the other fields.
+  for (const std::string& uri : ssl->uriSanPeerCertificate()) {
+    if (matches(uri)) {
+      return true;
+    }
+  }
+  for (const std::string& dns : ssl->dnsSansPeerCertificate()) {
+    if (matches(dns)) {
+      return true;
+    }
+  }
+  return matches(ssl->subjectPeerCertificate());
+}
+
+bool AuthenticatedPrincipalIndex::matches(absl::string_view value) const {
+  return exact_.contains(value) || (has_prefixes_ && prefixes_.findLongestPrefix(value));
+}
+
 OrMatcher::OrMatcher(const Protobuf::RepeatedPtrField<envoy::config::rbac::v3::Principal>& ids,
                      Server::Configuration::CommonFactoryContext& context) {
+  const bool use_index = std::none_of(ids.begin(), ids.end(), containsCustomPrincipal);
+  auto index = std::make_unique<AuthenticatedPrincipalIndex>();
+
   matchers_.reserve(ids.size());
   for (const auto& id : ids) {
+    if (use_index && index->add(id)) {
+      continue;
+    }
     matchers_.emplace_back(Matcher::create(id, context));
+  }
+
+  if (!index->empty()) {
+    authenticated_principal_index_ = std::move(index);
   }
 }
 
 bool OrMatcher::matches(const Network::Connection& connection,
                         const Envoy::Http::RequestHeaderMap& headers,
                         const StreamInfo::StreamInfo& info) const {
+  if (authenticated_principal_index_ != nullptr &&
+      authenticated_principal_index_->matches(connection)) {
+    return true;
+  }
+
   for (const auto& matcher : matchers_) {
     if (matcher->matches(connection, headers, info)) {
       return true;

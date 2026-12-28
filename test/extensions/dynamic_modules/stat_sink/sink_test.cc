@@ -2,6 +2,7 @@
 #include <thread>
 #include <vector>
 
+#include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
 #include "source/extensions/stat_sinks/dynamic_modules/flush_context.h"
 #include "source/extensions/stat_sinks/dynamic_modules/sink.h"
@@ -120,7 +121,7 @@ TEST_F(DynamicModuleStatsSinkTest, FlushCallsModule) {
   // MockMetricSnapshot's default constructor wires every accessor except
   // textReadouts(), so set it up explicitly.
   ON_CALL(snapshot, textReadouts()).WillByDefault(ReturnRef(snapshot.text_readouts_));
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
 
   EXPECT_EQ(1, recorder.flush_calls);
   g_recorder = nullptr;
@@ -140,7 +141,7 @@ TEST_F(DynamicModuleStatsSinkTest, FlushWithEmptySnapshot) {
   // textReadouts() is not wired in MockMetricSnapshot's default constructor.
   ON_CALL(snapshot, textReadouts()).WillByDefault(ReturnRef(snapshot.text_readouts_));
 
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
   EXPECT_EQ(1, recorder.flush_calls);
   g_recorder = nullptr;
 }
@@ -183,7 +184,45 @@ TEST_F(DynamicModuleStatsSinkTest, FlushPassesSnapshotContext) {
   snapshot.text_readouts_.push_back(t0);
   ON_CALL(snapshot, textReadouts()).WillByDefault(ReturnRef(snapshot.text_readouts_));
 
-  sink.flush(snapshot);
+  sink.flush(snapshot, {});
+  EXPECT_EQ(1, recorder.flush_calls);
+  g_recorder = nullptr;
+}
+
+TEST_F(DynamicModuleStatsSinkTest, FlushReportsFixedTags) {
+  CallRecorder recorder;
+  g_recorder = &recorder;
+
+  config_->on_flush_ = [](envoy_dynamic_module_type_stat_sink_config_module_ptr,
+                          envoy_dynamic_module_type_stat_sink_snapshot_envoy_ptr snapshot_ptr) {
+    g_recorder->flush_calls++;
+    std::vector<Stats::Tag> tags;
+    size_t tag_count = 0;
+    ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag_count(
+        snapshot_ptr, 0, &tag_count));
+    for (size_t i = 0; i < tag_count; i++) {
+      char name[64];
+      char value[64];
+      size_t name_size = 0;
+      size_t value_size = 0;
+      ASSERT_TRUE(envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_tag(
+          snapshot_ptr, 0, i, name, sizeof(name), &name_size, value, sizeof(value), &value_size));
+      tags.push_back({std::string(name, name_size), std::string(value, value_size)});
+    }
+    // The counter's own envoy.cluster_name tag wins over the fixed tag with the same name.
+    EXPECT_EQ((std::vector<Stats::Tag>{{"zone", "a"}, {"envoy.cluster_name", "foo"}}), tags);
+  };
+
+  DynamicModuleStatsSink sink(config_);
+  NiceMock<Stats::MockMetricSnapshot> snapshot;
+  ON_CALL(snapshot, textReadouts()).WillByDefault(ReturnRef(snapshot.text_readouts_));
+  NiceMock<Stats::MockCounter> c0;
+  c0.name_ = "cluster.foo.rq_total";
+  c0.setTags({{"envoy.cluster_name", "foo"}});
+  snapshot.counters_.push_back({/*delta=*/1, c0});
+
+  const Stats::TagVector fixed_tags{{"envoy.cluster_name", "fixed"}, {"zone", "a"}};
+  sink.flush(snapshot, fixed_tags);
   EXPECT_EQ(1, recorder.flush_calls);
   g_recorder = nullptr;
 }
@@ -206,8 +245,8 @@ TEST_F(DynamicModuleStatsSinkTest, OnHistogramCompletePassesNameAndValue) {
   NiceMock<Stats::MockHistogram> h;
   h.name_ = "my_histogram";
 
-  sink.onHistogramComplete(h, 123);
-  sink.onHistogramComplete(h, 456);
+  sink.onHistogramComplete(h, 123, {});
+  sink.onHistogramComplete(h, 456, {});
 
   ASSERT_EQ(2, recorder.histogram_complete_calls);
   EXPECT_EQ("my_histogram", recorder.histogram_names[0]);
@@ -237,9 +276,9 @@ TEST_F(DynamicModuleStatsSinkTest, OnHistogramCompleteReusesAndGrowsNameBuffer) 
   NiceMock<Stats::MockHistogram> long_histogram;
   long_histogram.name_ = "a_much_longer_histogram_name_than_before";
 
-  sink.onHistogramComplete(short_histogram, 1);
-  sink.onHistogramComplete(long_histogram, 2);
-  sink.onHistogramComplete(short_histogram, 3);
+  sink.onHistogramComplete(short_histogram, 1, {});
+  sink.onHistogramComplete(long_histogram, 2, {});
+  sink.onHistogramComplete(short_histogram, 3, {});
 
   ASSERT_EQ(3, recorder.histogram_names.size());
   EXPECT_EQ("hh", recorder.histogram_names[0]);
@@ -270,14 +309,14 @@ TEST_F(DynamicModuleStatsSinkTest, OnHistogramCompleteReentrantCallKeepsOuterNam
     if (g_recorder->reentrant_histogram != nullptr) {
       Stats::Histogram* nested = g_recorder->reentrant_histogram;
       g_recorder->reentrant_histogram = nullptr;
-      g_recorder->sink->onHistogramComplete(*nested, 999);
+      g_recorder->sink->onHistogramComplete(*nested, 999, {});
     }
     g_recorder->histogram_complete_calls++;
     g_recorder->histogram_names.emplace_back(name.ptr, name.length);
     g_recorder->histogram_values.push_back(value);
   };
 
-  sink.onHistogramComplete(outer_histogram, 123);
+  sink.onHistogramComplete(outer_histogram, 123, {});
 
   ASSERT_EQ(2, recorder.histogram_complete_calls);
   // The nested call is recorded first, and the outer name survives it intact.

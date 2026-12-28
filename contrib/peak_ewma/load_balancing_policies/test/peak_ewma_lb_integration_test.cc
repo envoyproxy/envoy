@@ -50,6 +50,9 @@ public:
     envoy::extensions::load_balancing_policies::peak_ewma::v3alpha::PeakEwma config;
     config.mutable_decay_time()->set_seconds(10);
 
+    host_data_attacher_ =
+        std::make_unique<PeakEwmaHostDataAttacher>(priority_set_, maxSamplesPerHost(config));
+    host_data_attacher_->initialize();
     lb_ = std::make_unique<PeakEwmaLoadBalancer>(priority_set_, nullptr, stats_, runtime_, random_,
                                                  50, *cluster_info_, time_source_, config);
   }
@@ -67,6 +70,7 @@ protected:
   NiceMock<MockTimeSystem> time_source_;
 
   std::vector<Upstream::HostSharedPtr> hosts_;
+  std::unique_ptr<PeakEwmaHostDataAttacher> host_data_attacher_;
   std::unique_ptr<PeakEwmaLoadBalancer> lb_;
 };
 

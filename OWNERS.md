@@ -105,6 +105,7 @@ without further review.
 * Ignasi Barrera ([nacx](https://github.com/nacx)) (nacx@apache.org)
 * Carlos Chavez ([charz87](https://github.com/charz87)) (cchavezperez@google.com)
 * Aliaksei Khilko ([alekskhilko](https://github.com/alekskhilko)) (khilko@google.com)
+* Sabit Nepal ([sanepal](https://github.com/sanepal)) (sabitn@amazon.com)
 
 # Emeritus maintainers
 

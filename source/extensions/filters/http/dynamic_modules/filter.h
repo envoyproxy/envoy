@@ -29,7 +29,7 @@ class DynamicModuleHttpFilter : public Http::StreamFilter,
 public:
   DynamicModuleHttpFilter(DynamicModuleHttpFilterConfigSharedPtr config,
                           Stats::SymbolTable& symbol_table, uint32_t worker_index)
-      : config_(config), stat_name_pool_(symbol_table), worker_index_(worker_index) {}
+      : config_(config), symbol_table_(symbol_table), worker_index_(worker_index) {}
   ~DynamicModuleHttpFilter() override;
 
   /**
@@ -50,7 +50,9 @@ public:
   void setDecoderFilterCallbacks(StreamDecoderFilterCallbacks& callbacks) override {
     decoder_callbacks_ = &callbacks;
     cached_dispatcher_.store(&callbacks.dispatcher(), std::memory_order_release);
-    scheduler_target_->initialize(callbacks.dispatcher(), weak_from_this());
+    if (scheduler_target_ != nullptr && !destroyed_) {
+      scheduler_target_->initialize(callbacks.dispatcher(), weak_from_this());
+    }
     // Registration is deferred until the in-module filter exists: the factory wires callbacks
     // before initializeInModuleFilter(), and addDownstreamWatermarkCallbacks() synchronously
     // replays any pending onAboveWriteBufferHighWatermark() into the newly registered callback.
@@ -70,6 +72,17 @@ public:
   void encodeComplete() override;
 
   bool isDestroyed() const { return destroyed_; }
+
+  /**
+   * Returns true when the module may not send a response, reset or recreate the stream, send an
+   * immediate go away, continue the filter chain or add buffered data now, and logs the dropped
+   * operation. The local reply hook
+   * runs with a local reply already in progress, where the filter manager asserts that none starts
+   * and where these operations would re-enter it, and the stream has already completed afterwards.
+   * The module's call is dropped, as one after destroy is.
+   * @param operation names the dropped operation for the log.
+   */
+  bool streamControlBlocked(absl::string_view operation);
 
   // RAII guard placed at each event hook that can invoke a module filter-state or metadata getter.
   // Nested hooks share the outermost scope, so the returned views stay valid until the outermost
@@ -101,9 +114,14 @@ public:
   Event::Dispatcher* dispatcher() { return cached_dispatcher_.load(std::memory_order_acquire); }
 
   /**
-   * Returns the target that the schedulers of this filter post through.
+   * Returns the target that the schedulers of this filter post through, creating it on first use.
+   * Must be called on the worker thread of the filter.
    */
-  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleHttpFilter>& schedulerTarget() const {
+  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleHttpFilter>& ensureSchedulerTarget();
+
+  // Test-only accessor for the scheduler target, which is null until a scheduler is created.
+  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleHttpFilter>&
+  schedulerTargetForTest() const {
     return scheduler_target_;
   }
 
@@ -239,13 +257,15 @@ public:
 
   /**
    * This can be used to continue the decoding of the HTTP request after the processing has been
-   * stopped at the normal HTTP event hooks such as decodeHeaders or encodeHeaders.
+   * stopped at decodeHeaders, decodeData or decodeTrailers. A call while the request is iterating
+   * is ignored, since the filter manager forbids a repeat continue.
    */
   void continueDecoding();
 
   /**
    * This can be used to continue the encoding of the HTTP response after the processing has been
-   * stopped at the normal HTTP event hooks such as encodeHeaders or encodeData.
+   * stopped at encodeHeaders, encodeData or encodeTrailers. A call while the response is iterating
+   * is ignored, since the filter manager forbids a repeat continue.
    */
   void continueEncoding();
 
@@ -283,7 +303,7 @@ public:
   bool hasConfig() const { return config_ != nullptr; }
   const DynamicModuleHttpFilterConfig& getFilterConfig() const { return *config_; }
   const DynamicModuleHttpFilterConfigSharedPtr& getFilterConfigSharedPtr() const { return config_; }
-  Stats::StatNameDynamicPool& getStatNamePool() { return stat_name_pool_; }
+  Stats::SymbolTable& symbolTable() { return symbol_table_; }
 
   /**
    * Returns the worker index assigned to this filter.
@@ -319,9 +339,20 @@ private:
 
   // True when the decode or encode direction is in the continue state. Tracked per direction to
   // avoid prohibited repeat continueDecoding() or continueEncoding() calls, and so a continue in
-  // one direction never suppresses a resume in the other.
-  bool decode_in_continue_ = false;
-  bool encode_in_continue_ = false;
+  // one direction never suppresses a resume in the other. Each headers, body or trailers hook that
+  // calls the module sets its direction's flag from the module's status, true when the filter
+  // manager keeps the filter iterating and false when it stops it, and one the configuration
+  // disables sets it true.
+  // continueDecoding() or continueEncoding() set it true before calling the filter manager, and the
+  // encodeData() and encodeTrailers() early returns, which skip the module after a local reply or
+  // when it has no filter, set the encode flag true, since their Continue resumes the filter. The
+  // metadata and 1xx hooks leave both alone, since passing those frames on does not resume a
+  // direction the module stopped. Nothing else writes one.
+  // Both start true, as the filter manager starts every filter iterating, so a continue before a
+  // hook stops the direction is ignored instead of resuming headers that have not reached the
+  // filter.
+  bool decode_in_continue_ = true;
+  bool encode_in_continue_ = true;
 
   // This helps to avoid reentering the module when sending a local reply. For example, if
   // sendLocalReply() is called, encodeHeaders and encodeData will be called again inline on top of
@@ -331,9 +362,14 @@ private:
   // streaming-response ABI (sendResponseHeaders and friends) sets it for the same reason.
   bool sent_local_reply_ = false;
 
+  // True while the module's local reply hook runs, and once the stream completed, whether or not
+  // the configuration disabled the stream complete hook. See streamControlBlocked().
+  bool in_local_reply_hook_ = false;
+  bool stream_completed_ = false;
+
   const DynamicModuleHttpFilterConfigSharedPtr config_ = nullptr;
   envoy_dynamic_module_type_http_filter_module_ptr in_module_filter_ = nullptr;
-  Stats::StatNameDynamicPool stat_name_pool_;
+  Stats::SymbolTable& symbol_table_;
   uint32_t worker_index_ = 0;
   // Tracks whether addDownstreamWatermarkCallbacks() has been invoked on decoder_callbacks_.
   // Also gates the paired remove in onDestroy(), because removeDownstreamWatermarkCallbacks()
@@ -343,10 +379,9 @@ private:
   // Worker dispatcher published at callback-init, cleared on destroy. Read via `dispatcher()`.
   std::atomic<Event::Dispatcher*> cached_dispatcher_{nullptr};
 
-  // Shared with the schedulers of this filter. Initialized when the decoder callbacks are set and
-  // cleared at the start of the teardown.
-  const DynamicModuleSchedulerTargetSharedPtr<DynamicModuleHttpFilter> scheduler_target_{
-      std::make_shared<DynamicModuleSchedulerTarget<DynamicModuleHttpFilter>>()};
+  // Shared with the schedulers of this filter. Created when the module creates the first scheduler,
+  // initialized once the decoder callbacks are set, and cleared at the start of the teardown.
+  DynamicModuleSchedulerTargetSharedPtr<DynamicModuleHttpFilter> scheduler_target_;
 
   /**
    * This implementation of the AsyncClient::Callbacks is used to handle the response from the HTTP

@@ -20,10 +20,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
-using testing::_;
-using testing::Invoke;
 using testing::NiceMock;
-using testing::Return;
 using testing::ReturnRef;
 
 namespace Envoy {
@@ -45,16 +42,22 @@ protected:
     EXPECT_CALL(context_, clusterManager()).WillRepeatedly(ReturnRef(cluster_manager_));
 
     // Create the socket interface.
-    socket_interface_ = std::make_unique<ReverseTunnelInitiator>(context_);
-
-    // Create the extension.
-    extension_ = std::make_unique<ReverseTunnelInitiatorExtension>(context_, config_);
+    socket_interface_ = std::make_unique<ReverseTunnelInitiator>();
   }
 
-  // Thread Local Setup Helpers.
+  // Create and attach the bootstrap extension through the production factory path.
+  void setupExtension() {
+    auto extension = socket_interface_->createBootstrapExtension(config_, context_);
+    ASSERT_OK(extension);
+    bootstrap_extension_ = std::move(*extension);
+    extension_ = socket_interface_->getExtension();
+    ASSERT_NE(extension_, nullptr);
+  }
 
   // Helper function to set up thread local slot for tests.
   void setupThreadLocalSlot() {
+    setupExtension();
+
     // First, call onServerInitialized to set up the extension reference properly.
     extension_->onServerInitialized(server_);
 
@@ -71,21 +74,13 @@ protected:
 
     // Override the TLS slot with our test version.
     extension_->setTestOnlyTLSRegistry(std::move(tls_slot_));
-
-    // Set the extension reference in the socket interface.
-    socket_interface_->extension_ = extension_.get();
-  }
-
-  // Helper to create a test address.
-  Network::Address::InstanceConstSharedPtr createTestAddress(const std::string& ip = "127.0.0.1",
-                                                             uint32_t port = 8080) {
-    return Network::Utility::parseInternetAddressNoThrow(ip, port);
   }
 
   void TearDown() override {
     tls_slot_.reset();
     thread_local_registry_.reset();
-    extension_.reset();
+    bootstrap_extension_.reset();
+    extension_ = nullptr;
     socket_interface_.reset();
   }
 
@@ -101,7 +96,8 @@ protected:
       DownstreamReverseConnectionSocketInterface config_;
 
   std::unique_ptr<ReverseTunnelInitiator> socket_interface_;
-  std::unique_ptr<ReverseTunnelInitiatorExtension> extension_;
+  Server::BootstrapExtensionPtr bootstrap_extension_;
+  ReverseTunnelInitiatorExtension* extension_{nullptr};
 
   // Real thread local slot and registry.
   std::unique_ptr<ThreadLocal::TypedSlot<DownstreamSocketThreadLocal>> tls_slot_;
@@ -112,7 +108,6 @@ protected:
 };
 
 TEST_F(ReverseTunnelInitiatorTest, CreateBootstrapExtension) {
-  // Test createBootstrapExtension function.
   envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
       DownstreamReverseConnectionSocketInterface config;
 
@@ -124,22 +119,25 @@ TEST_F(ReverseTunnelInitiatorTest, CreateBootstrapExtension) {
   EXPECT_NE(socket_interface_->getExtension(), nullptr);
 }
 
-// Socket creation fails cleanly when the bootstrap extension has not been instantiated, rather than
-// dereferencing a null server context and crashing at listener creation.
-TEST_F(ReverseTunnelInitiatorTest, CreateReverseConnectionSocketWithoutExtensionReturnsNullptr) {
+// Socket creation fails cleanly when the bootstrap extension has not been instantiated.
+TEST_F(ReverseTunnelInitiatorTest, SocketWithoutExtensionReturnsNullptr) {
   ReverseTunnelInitiator uninitialized;
-  EXPECT_FALSE(uninitialized.isInitialized());
+  EXPECT_EQ(uninitialized.getExtension(), nullptr);
 
-  ReverseConnectionSocketConfig config;
-  config.remote_clusters.push_back(RemoteClusterConnectionConfig("remote-cluster", 1));
-  auto handle = uninitialized.createReverseConnectionSocket(
-      Network::Socket::Type::Stream, Network::Address::Type::Ip, Network::Address::IpVersion::v4,
-      config);
+  ReverseConnectionAddress::ReverseConnectionConfig config;
+  config.src_cluster_id = "test-cluster";
+  config.src_node_id = "test-node";
+  config.src_tenant_id = "test-tenant";
+  config.remote_cluster = "remote-cluster";
+  config.connection_count = 1;
+  auto reverse_address = std::make_shared<ReverseConnectionAddress>(config);
+
+  auto handle = uninitialized.socket(Network::Socket::Type::Stream, reverse_address,
+                                     Network::SocketCreationOptions{});
   EXPECT_EQ(handle, nullptr);
 }
 
 TEST_F(ReverseTunnelInitiatorTest, CreateEmptyConfigProto) {
-  // Test createEmptyConfigProto function.
   auto config = socket_interface_->createEmptyConfigProto();
   EXPECT_NE(config, nullptr);
 
@@ -151,20 +149,17 @@ TEST_F(ReverseTunnelInitiatorTest, CreateEmptyConfigProto) {
 }
 
 TEST_F(ReverseTunnelInitiatorTest, IpFamilySupported) {
-  // Test IP family support.
   EXPECT_TRUE(socket_interface_->ipFamilySupported(AF_INET));
   EXPECT_TRUE(socket_interface_->ipFamilySupported(AF_INET6));
   EXPECT_FALSE(socket_interface_->ipFamilySupported(AF_UNIX));
 }
 
 TEST_F(ReverseTunnelInitiatorTest, GetLocalRegistryNoExtension) {
-  // Test getLocalRegistry when extension is not set.
   auto* registry = socket_interface_->getLocalRegistry();
   EXPECT_EQ(registry, nullptr);
 }
 
 TEST_F(ReverseTunnelInitiatorTest, GetLocalRegistryWithExtension) {
-  // Test getLocalRegistry when extension is set.
   setupThreadLocalSlot();
 
   auto* registry = socket_interface_->getLocalRegistry();
@@ -177,66 +172,50 @@ TEST_F(ReverseTunnelInitiatorTest, FactoryName) {
             "envoy.bootstrap.reverse_tunnel.downstream_socket_interface");
 }
 
-TEST_F(ReverseTunnelInitiatorTest, SocketMethodBasicIPv4) {
-  // Test basic socket creation for IPv4.
-  auto socket = socket_interface_->socket(Network::Socket::Type::Stream, Network::Address::Type::Ip,
-                                          Network::Address::IpVersion::v4, false,
-                                          Network::SocketCreationOptions{});
-  EXPECT_NE(socket, nullptr);
-  EXPECT_TRUE(socket->isOpen());
-
-  // Verify it's NOT a ReverseConnectionIOHandle (should be a regular socket)
-  auto* reverse_handle = dynamic_cast<ReverseConnectionIOHandle*>(socket.get());
-  EXPECT_EQ(reverse_handle, nullptr);
+TEST_F(ReverseTunnelInitiatorTest, FiveArgSocketOverloadIsNoOp) {
+  EXPECT_EQ(socket_interface_->socket(Network::Socket::Type::Stream, Network::Address::Type::Ip,
+                                      Network::Address::IpVersion::v4, false,
+                                      Network::SocketCreationOptions{}),
+            nullptr);
+  EXPECT_EQ(socket_interface_->socket(Network::Socket::Type::Stream, Network::Address::Type::Ip,
+                                      Network::Address::IpVersion::v6, false,
+                                      Network::SocketCreationOptions{}),
+            nullptr);
+  EXPECT_EQ(socket_interface_->socket(Network::Socket::Type::Datagram, Network::Address::Type::Ip,
+                                      Network::Address::IpVersion::v4, false,
+                                      Network::SocketCreationOptions{}),
+            nullptr);
+  EXPECT_EQ(socket_interface_->socket(Network::Socket::Type::Stream, Network::Address::Type::Pipe,
+                                      Network::Address::IpVersion::v4, false,
+                                      Network::SocketCreationOptions{}),
+            nullptr);
 }
 
-TEST_F(ReverseTunnelInitiatorTest, SocketMethodBasicIPv6) {
-  // Test basic socket creation for IPv6.
-  auto socket = socket_interface_->socket(Network::Socket::Type::Stream, Network::Address::Type::Ip,
-                                          Network::Address::IpVersion::v6, false,
-                                          Network::SocketCreationOptions{});
-  EXPECT_NE(socket, nullptr);
-  EXPECT_TRUE(socket->isOpen());
-}
+TEST_F(ReverseTunnelInitiatorTest, SocketMethodWithNonReverseConnectionAddressReturnsNullptr) {
+  setupExtension();
 
-TEST_F(ReverseTunnelInitiatorTest, SocketMethodDatagram) {
-  // Test datagram socket creation.
-  auto socket = socket_interface_->socket(
-      Network::Socket::Type::Datagram, Network::Address::Type::Ip, Network::Address::IpVersion::v4,
-      false, Network::SocketCreationOptions{});
-  EXPECT_NE(socket, nullptr);
-  EXPECT_TRUE(socket->isOpen());
-}
+  auto ipv4_address = std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 8080);
+  EXPECT_EQ(socket_interface_->socket(Network::Socket::Type::Stream, ipv4_address,
+                                      Network::SocketCreationOptions{}),
+            nullptr);
 
-TEST_F(ReverseTunnelInitiatorTest, SocketMethodUnixDomain) {
-  // Test Unix domain socket creation.
-  auto socket = socket_interface_->socket(
-      Network::Socket::Type::Stream, Network::Address::Type::Pipe, Network::Address::IpVersion::v4,
-      false, Network::SocketCreationOptions{});
-  EXPECT_NE(socket, nullptr);
-  EXPECT_TRUE(socket->isOpen());
-}
+  auto ipv6_address = std::make_shared<Network::Address::Ipv6Instance>("::1", 8080);
+  EXPECT_EQ(socket_interface_->socket(Network::Socket::Type::Stream, ipv6_address,
+                                      Network::SocketCreationOptions{}),
+            nullptr);
 
-TEST_F(ReverseTunnelInitiatorTest, SocketMethodWithAddressIPv4) {
-  // Test socket creation with IPv4 address.
-  auto address = std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 8080);
-  auto socket = socket_interface_->socket(Network::Socket::Type::Stream, address,
-                                          Network::SocketCreationOptions{});
-  EXPECT_NE(socket, nullptr);
-  EXPECT_TRUE(socket->isOpen());
-}
+  Network::SocketCreationOptions options;
+  options.mptcp_enabled_ = true;
+  options.max_addresses_cache_size_ = 100;
+  EXPECT_EQ(socket_interface_->socket(Network::Socket::Type::Stream, ipv4_address, options),
+            nullptr);
 
-TEST_F(ReverseTunnelInitiatorTest, SocketMethodWithAddressIPv6) {
-  // Test socket creation with IPv6 address.
-  auto address = std::make_shared<Network::Address::Ipv6Instance>("::1", 8080);
-  auto socket = socket_interface_->socket(Network::Socket::Type::Stream, address,
-                                          Network::SocketCreationOptions{});
-  EXPECT_NE(socket, nullptr);
-  EXPECT_TRUE(socket->isOpen());
+  EXPECT_EQ(socket_interface_->socket(Network::Socket::Type::Stream, nullptr, options), nullptr);
 }
 
 TEST_F(ReverseTunnelInitiatorTest, SocketMethodWithReverseConnectionAddress) {
-  // Test socket creation with ReverseConnectionAddress.
+  setupExtension();
+
   ReverseConnectionAddress::ReverseConnectionConfig config;
   config.src_cluster_id = "test-cluster";
   config.src_node_id = "test-node";
@@ -248,17 +227,16 @@ TEST_F(ReverseTunnelInitiatorTest, SocketMethodWithReverseConnectionAddress) {
 
   auto socket = socket_interface_->socket(Network::Socket::Type::Stream, reverse_address,
                                           Network::SocketCreationOptions{});
-  EXPECT_NE(socket, nullptr);
+  ASSERT_NE(socket, nullptr);
   EXPECT_TRUE(socket->isOpen());
 
-  // Verify it's a ReverseConnectionIOHandle (not a regular socket)
   auto* reverse_handle = dynamic_cast<ReverseConnectionIOHandle*>(socket.get());
-  EXPECT_NE(reverse_handle, nullptr);
+  ASSERT_NE(reverse_handle, nullptr);
+  EXPECT_EQ(&reverse_handle->getDownstreamExtension().getStatsScope(), stats_scope_.get());
 }
 
 TEST_F(ReverseTunnelInitiatorTest, SocketUsesHandshakeConfiguratorFromExtension) {
   config_.mutable_http_handshake()->set_request_path("/custom/handshake");
-  extension_ = std::make_unique<ReverseTunnelInitiatorExtension>(context_, config_);
   setupThreadLocalSlot();
 
   ReverseConnectionAddress::ReverseConnectionConfig config;
@@ -277,110 +255,25 @@ TEST_F(ReverseTunnelInitiatorTest, SocketUsesHandshakeConfiguratorFromExtension)
   EXPECT_EQ(reverse_handle->handshakeConfigurator(), extension_->handshakeConfigurator().get());
 }
 
-TEST_F(ReverseTunnelInitiatorTest, CreateReverseConnectionSocketStreamIPv4) {
-  // Test createReverseConnectionSocket for stream IPv4 with TLS registry setup.
-  setupThreadLocalSlot();
+TEST_F(ReverseTunnelInitiatorTest, SocketMethodWithDatagramReverseAddressReturnsNullptr) {
+  setupExtension();
 
-  ReverseConnectionSocketConfig config;
+  ReverseConnectionAddress::ReverseConnectionConfig config;
   config.src_cluster_id = "test-cluster";
   config.src_node_id = "test-node";
   config.src_tenant_id = "test-tenant";
-  config.remote_clusters.push_back(RemoteClusterConnectionConfig("remote-cluster", 2));
+  config.remote_cluster = "remote-cluster";
+  config.connection_count = 1;
 
-  auto socket = socket_interface_->createReverseConnectionSocket(
-      Network::Socket::Type::Stream, Network::Address::Type::Ip, Network::Address::IpVersion::v4,
-      config);
-
-  EXPECT_NE(socket, nullptr);
-  EXPECT_TRUE(socket->isOpen());
-
-  // Verify it's a ReverseConnectionIOHandle.
-  auto* reverse_handle = dynamic_cast<ReverseConnectionIOHandle*>(socket.get());
-  EXPECT_NE(reverse_handle, nullptr);
-
-  // Verify that the TLS registry scope is being used.
-  // The socket should be created with the scope from TLS registry, not context scope.
-  EXPECT_EQ(&reverse_handle->getDownstreamExtension()->getStatsScope(), stats_scope_.get());
+  auto reverse_address = std::make_shared<ReverseConnectionAddress>(config);
+  EXPECT_EQ(socket_interface_->socket(Network::Socket::Type::Datagram, reverse_address,
+                                      Network::SocketCreationOptions{}),
+            nullptr);
 }
 
-TEST_F(ReverseTunnelInitiatorTest, CreateReverseConnectionSocketStreamIPv6) {
-  // Test createReverseConnectionSocket for stream IPv6.
-  ReverseConnectionSocketConfig config;
-  config.src_cluster_id = "test-cluster";
-  config.src_node_id = "test-node";
-  config.src_tenant_id = "test-tenant";
-  config.remote_clusters.push_back(RemoteClusterConnectionConfig("remote-cluster", 2));
+TEST_F(ReverseTunnelInitiatorTest, SocketMethodWithEmptyRemoteClusterReturnsNullptr) {
+  setupExtension();
 
-  auto socket = socket_interface_->createReverseConnectionSocket(
-      Network::Socket::Type::Stream, Network::Address::Type::Ip, Network::Address::IpVersion::v6,
-      config);
-
-  EXPECT_NE(socket, nullptr);
-  EXPECT_TRUE(socket->isOpen());
-
-  // Verify it's a ReverseConnectionIOHandle.
-  auto* reverse_handle = dynamic_cast<ReverseConnectionIOHandle*>(socket.get());
-  EXPECT_NE(reverse_handle, nullptr);
-}
-
-TEST_F(ReverseTunnelInitiatorTest, CreateReverseConnectionSocketDatagram) {
-  // Test createReverseConnectionSocket for datagram (should fallback to regular socket)
-  ReverseConnectionSocketConfig config;
-  config.src_cluster_id = "test-cluster";
-  config.src_node_id = "test-node";
-  config.src_tenant_id = "test-tenant";
-  config.remote_clusters.push_back(RemoteClusterConnectionConfig("remote-cluster", 2));
-
-  auto socket = socket_interface_->createReverseConnectionSocket(
-      Network::Socket::Type::Datagram, Network::Address::Type::Ip, Network::Address::IpVersion::v4,
-      config);
-
-  EXPECT_NE(socket, nullptr);
-  EXPECT_TRUE(socket->isOpen());
-
-  // Verify it's NOT a ReverseConnectionIOHandle.
-  auto* reverse_handle = dynamic_cast<ReverseConnectionIOHandle*>(socket.get());
-  EXPECT_EQ(reverse_handle, nullptr);
-}
-
-TEST_F(ReverseTunnelInitiatorTest, CreateReverseConnectionSocketNonIP) {
-  // Test createReverseConnectionSocket for non-IP address (should fallback to regular socket)
-  ReverseConnectionSocketConfig config;
-  config.src_cluster_id = "test-cluster";
-  config.src_node_id = "test-node";
-  config.src_tenant_id = "test-tenant";
-  config.remote_clusters.push_back(RemoteClusterConnectionConfig("remote-cluster", 2));
-
-  auto socket = socket_interface_->createReverseConnectionSocket(
-      Network::Socket::Type::Stream, Network::Address::Type::Pipe, Network::Address::IpVersion::v4,
-      config);
-
-  EXPECT_NE(socket, nullptr);
-  EXPECT_TRUE(socket->isOpen());
-
-  // Verify it's NOT a ReverseConnectionIOHandle (should be a regular socket)
-  auto* reverse_handle = dynamic_cast<ReverseConnectionIOHandle*>(socket.get());
-  EXPECT_EQ(reverse_handle, nullptr);
-}
-
-TEST_F(ReverseTunnelInitiatorTest, CreateReverseConnectionSocketEmptyRemoteClusters) {
-  // Test createReverseConnectionSocket with empty remote_clusters (should return early)
-  ReverseConnectionSocketConfig config;
-  config.src_cluster_id = "test-cluster";
-  config.src_node_id = "test-node";
-  config.src_tenant_id = "test-tenant";
-  // No remote_clusters added - should return early.
-
-  auto socket = socket_interface_->createReverseConnectionSocket(
-      Network::Socket::Type::Stream, Network::Address::Type::Ip, Network::Address::IpVersion::v4,
-      config);
-
-  // Should return nullptr due to empty remote_clusters.
-  EXPECT_EQ(socket, nullptr);
-}
-
-TEST_F(ReverseTunnelInitiatorTest, SocketMethodWithEmptyReverseConnectionAddress) {
-  // Test socket creation with empty ReverseConnectionAddress.
   ReverseConnectionAddress::ReverseConnectionConfig config;
   config.src_cluster_id = "";
   config.src_node_id = "";
@@ -389,23 +282,9 @@ TEST_F(ReverseTunnelInitiatorTest, SocketMethodWithEmptyReverseConnectionAddress
   config.connection_count = 0;
 
   auto reverse_address = std::make_shared<ReverseConnectionAddress>(config);
-
-  auto socket = socket_interface_->socket(Network::Socket::Type::Stream, reverse_address,
-                                          Network::SocketCreationOptions{});
-  EXPECT_NE(socket, nullptr);
-  EXPECT_TRUE(socket->isOpen());
-}
-
-TEST_F(ReverseTunnelInitiatorTest, SocketMethodWithSocketCreationOptions) {
-  // Test socket creation with socket creation options.
-  Network::SocketCreationOptions options;
-  options.mptcp_enabled_ = true;
-  options.max_addresses_cache_size_ = 100;
-
-  auto address = std::make_shared<Network::Address::Ipv4Instance>("127.0.0.1", 0);
-  auto socket = socket_interface_->socket(Network::Socket::Type::Stream, address, options);
-  EXPECT_NE(socket, nullptr);
-  EXPECT_TRUE(socket->isOpen());
+  EXPECT_EQ(socket_interface_->socket(Network::Socket::Type::Stream, reverse_address,
+                                      Network::SocketCreationOptions{}),
+            nullptr);
 }
 
 } // namespace ReverseConnection

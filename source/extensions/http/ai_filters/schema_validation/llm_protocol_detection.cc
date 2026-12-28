@@ -27,7 +27,10 @@ const Http::LowerCaseString& anthropicVersionHeader() {
 constexpr absl::string_view GeminiOnlyKeys[]{Keys::Contents, "systemInstruction",
                                              "system_instruction", Keys::GenerationConfig,
                                              Keys::GenerationConfigSnake};
-constexpr absl::string_view AnthropicOnlyKeys[]{"system", "stop_sequences", "top_k", "thinking"};
+// `anthropic_version` and `anthropic_beta` carry the API version and beta flags in the body on
+// hosted providers such as Vertex AI and Bedrock instead of in request headers.
+constexpr absl::string_view AnthropicOnlyKeys[]{"system",   "stop_sequences",    "top_k",
+                                                "thinking", "anthropic_version", "anthropic_beta"};
 constexpr absl::string_view OpenAiOnlyKeys[]{Keys::MaxCompletionTokens, "response_format",
                                              "frequency_penalty",       "presence_penalty",
                                              "stream_options",          "logit_bias"};

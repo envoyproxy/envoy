@@ -115,7 +115,7 @@ registry_updater(
 go_proto_compiler(
     name = "vtprotobuf_plugin_go",
     options = [
-        "features=marshal_strict+size",
+        "features=marshal_strict+size+equal",
         "buildTag=vtprotobuf",
     ],
     plugin = "@com_github_planetscale_vtprotobuf//cmd/protoc-gen-go-vtproto",

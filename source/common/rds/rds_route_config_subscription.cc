@@ -74,6 +74,17 @@ RdsRouteConfigSubscription::RdsRouteConfigSubscription(
       manager_identifier_(manager_identifier), config_update_info_(std::move(config_update)),
       resource_decoder_(std::move(resource_decoder)) {
   const auto resource_type = route_config_provider_manager_.protoTraits().resourceType();
+  worker_config_update_tracker_ = std::make_unique<Envoy::Config::WorkerConfigUpdateTracker>(
+      factory_context.singletonManager(), resource_type, route_config_name_,
+      [this]() -> std::optional<Envoy::Config::WorkerConfigUpdateTracker::Resource> {
+        const auto& config_info = config_update_info_->configInfo();
+        if (!config_info.has_value()) {
+          return std::nullopt;
+        }
+        return Envoy::Config::WorkerConfigUpdateTracker::Resource{config_info->config_,
+                                                                  config_info->version_};
+      },
+      [this]() { stats_.config_reload_worker_complete_.inc(); });
   auto subscription_or_error =
       Runtime::runtimeFeatureEnabled(
           "envoy.reloadable_features.xdstp_based_config_singleton_subscriptions")
@@ -92,6 +103,9 @@ RdsRouteConfigSubscription::RdsRouteConfigSubscription(
 }
 
 RdsRouteConfigSubscription::~RdsRouteConfigSubscription() {
+  // Stop reporting the route configuration before it is destroyed below.
+  worker_config_update_tracker_.reset();
+
   // To destroy the receiver to ensure it will never callback to this observer.
   config_update_info_->setObserver({});
   config_update_info_.reset();
@@ -162,6 +176,10 @@ absl::Status RdsRouteConfigSubscription::onConfigUpdate(
 }
 
 void RdsRouteConfigSubscription::onConfigWarmed() {
+  // Marked as published even if the provider fails to publish it below, since config_update_info_
+  // has moved on regardless and no longer holds what earlier publishes installed on the workers.
+  worker_config_update_tracker_->publish();
+  const auto complete = worker_config_update_tracker_->completionCallback();
   stats_.config_reload_.inc();
   stats_.config_reload_time_ms_.set(DateUtil::nowToMilliseconds(factory_context_.timeSource()));
 
@@ -177,16 +195,28 @@ void RdsRouteConfigSubscription::onConfigWarmed() {
   ENVOY_LOG(debug, "rds: loading new configuration: config_name={} hash={}", route_config_name_,
             config_update_info_->configHash());
 
+  const auto* updated_provider = route_config_provider_;
+  bool provider_updated = false;
   if (route_config_provider_ != nullptr) {
     if (const absl::Status status = route_config_provider_->onConfigUpdate(); !status.ok()) {
       ENVOY_LOG(warn, "rds: onConfigUpdate() failed for route config '{}': {}", route_config_name_,
                 status.message());
+    } else {
+      provider_updated = true;
     }
   }
 
   if (const absl::Status status = afterProviderUpdate(); !status.ok()) {
     ENVOY_LOG(warn, "rds: afterProviderUpdate() failed for route config '{}': {}",
               route_config_name_, status.message());
+  }
+
+  // After afterProviderUpdate(), so that the workers have also run whatever it posted to them, e.g.
+  // the scoped routes that scoped RDS updates. Before signalling readiness, which may run arbitrary
+  // init watchers, so that nothing here is accessed after them.
+  if (provider_updated && route_config_provider_ == updated_provider &&
+      route_config_provider_ != nullptr) {
+    route_config_provider_->onConfigUpdateComplete(complete);
   }
 
   local_init_target_.ready();

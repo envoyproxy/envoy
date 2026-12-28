@@ -27,9 +27,13 @@ to match the desired locale of a client.
 
 `Unicode ICU <https://github.com/unicode-org>`_ is used for ``Accept-Language`` header parsing.
 
-.. code-block:: yaml
-
-  supported_languages: [en, fr]
+.. yamlinclude:: _include/language-filter-french.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.language]
+       typed_config.supported_languages
 
 .. code-block:: yaml
 
@@ -54,13 +58,12 @@ Example configuration
 
 Full filter configuration:
 
-.. code-block:: yaml
-
-  name: envoy.filters.http.language
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.language.v3alpha.Language
-    default_language: en
-    supported_languages: [en, en-uk, de, dk, es, fr, zh, zh-tw]
+.. yamlinclude:: _include/language-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.language]
 
 The above configuration can be understood as follows:
 

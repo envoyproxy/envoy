@@ -699,6 +699,49 @@ TEST_F(TcpConnPoolImplTest, MaxPendingRequests) {
 }
 
 /**
+ * Test that a connection request waiting for the only connection, which is established and in use,
+ * fails with PendingTimeout once the cluster's pending request timeout passes, and that the
+ * connection stays up.
+ */
+TEST_F(TcpConnPoolImplTest, PendingRequestTimeout) {
+  ON_CALL(*cluster_, pendingRqTimeout()).WillByDefault(Return(std::chrono::milliseconds(100)));
+  // Allow one connection, so that a second request has to wait for the first one's.
+  cluster_->resetResourceManager(1, 1024, 1024, 1, 1);
+  initialize();
+
+  // Request 1 takes the only connection. The pool arms a request's timer as it queues the request,
+  // before it creates the connection, so this timer is set up after the connect timer and its
+  // newer expectation takes the first createTimer() call.
+  ConnPoolCallbacks callbacks;
+  conn_pool_->expectConnCreate();
+  new NiceMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_NE(nullptr, conn_pool_->newConnection(callbacks));
+  EXPECT_CALL(callbacks.mock_pool_ready_cb_, Call);
+  conn_pool_->test_conns_[0].connection_->raiseEvent(Network::ConnectionEvent::Connected);
+
+  // Request 2 waits for that connection.
+  ConnPoolCallbacks callbacks2;
+  Event::MockTimer* pending_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_NE(nullptr, conn_pool_->newConnection(callbacks2));
+  EXPECT_TRUE(pending_timer->enabled());
+
+  EXPECT_CALL(callbacks2.mock_pool_failure_cb_, Call);
+  pending_timer->invokeCallback();
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::PendingTimeout, callbacks2.reason_);
+  EXPECT_EQ("pending request timeout", callbacks2.failure_reason_string_);
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_rq_pending_timeout_.value());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_rq_pending_active_.value());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_destroy_.value());
+
+  EXPECT_CALL(*conn_pool_, onConnReleasedForTest());
+  callbacks.conn_data_.reset();
+
+  EXPECT_CALL(*conn_pool_, onConnDestroyedForTest());
+  conn_pool_->test_conns_[0].connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
+  dispatcher_.clearDeferredDeleteList();
+}
+
+/**
  * Tests a connection failure before a request is bound which should result in the pending request
  * getting purged.
  */

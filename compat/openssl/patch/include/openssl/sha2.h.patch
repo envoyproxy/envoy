@@ -1,0 +1,87 @@
+--- a/include/openssl/sha2.h
++++ b/include/openssl/sha2.h
+@@ -68,15 +68,7 @@
+ // `out`.
+ //
+ // `static inline` to not generate such short-named linker symbols or macros.
+-static inline uint8_t *SHA224(const uint8_t *data, size_t len,
+-                              uint8_t out[SHA224_DIGEST_LENGTH]) {
+-  SHA256_CTX ctx;
+-  SHA224_Init(&ctx);
+-  SHA224_Update(&ctx, data, len);
+-  SHA224_Final(out, &ctx);
+-  OPENSSL_cleanse(&ctx, sizeof(ctx));
+-  return out;
+-}
++OPENSSL_EXPORT uint8_t *SHA224(const uint8_t *data, size_t len, uint8_t out[SHA224_DIGEST_LENGTH]);
+ 
+ // SHA256_Init initialises `sha` for SHA-256 and returns 1.
+ OPENSSL_EXPORT int SHA256_Init(SHA256_CTX *sha);
+@@ -99,15 +91,7 @@
+ // `out`.
+ //
+ // `static inline` to not generate such short-named linker symbols or macros.
+-static inline uint8_t *SHA256(const uint8_t *data, size_t len,
+-                              uint8_t out[SHA256_DIGEST_LENGTH]) {
+-  SHA256_CTX ctx;
+-  SHA256_Init(&ctx);
+-  SHA256_Update(&ctx, data, len);
+-  SHA256_Final(out, &ctx);
+-  OPENSSL_cleanse(&ctx, sizeof(ctx));
+-  return out;
+-}
++OPENSSL_EXPORT uint8_t *SHA256(const uint8_t *data, size_t len, uint8_t out[SHA256_DIGEST_LENGTH]);
+ 
+ // SHA256_Transform is a low-level function that performs a single, SHA-256
+ // block transformation using the state from `sha` and `SHA256_CBLOCK` bytes
+@@ -172,15 +156,7 @@
+ // `out`.
+ //
+ // `static inline` to not generate such short-named linker symbols or macros.
+-static inline uint8_t *SHA384(const uint8_t *data, size_t len,
+-                              uint8_t out[SHA384_DIGEST_LENGTH]) {
+-  SHA512_CTX ctx;
+-  SHA384_Init(&ctx);
+-  SHA384_Update(&ctx, data, len);
+-  SHA384_Final(out, &ctx);
+-  OPENSSL_cleanse(&ctx, sizeof(ctx));
+-  return out;
+-}
++OPENSSL_EXPORT uint8_t *SHA384(const uint8_t *data, size_t len, uint8_t out[SHA384_DIGEST_LENGTH]);
+ 
+ // SHA512_Init initialises `sha` and returns 1.
+ OPENSSL_EXPORT int SHA512_Init(SHA512_CTX *sha);
+@@ -203,15 +179,7 @@
+ // `out`.
+ //
+ // `static inline` to not generate such short-named linker symbols or macros.
+-static inline uint8_t *SHA512(const uint8_t *data, size_t len,
+-                              uint8_t out[SHA512_DIGEST_LENGTH]) {
+-  SHA512_CTX ctx;
+-  SHA512_Init(&ctx);
+-  SHA512_Update(&ctx, data, len);
+-  SHA512_Final(out, &ctx);
+-  OPENSSL_cleanse(&ctx, sizeof(ctx));
+-  return out;
+-}
++OPENSSL_EXPORT uint8_t *SHA512(const uint8_t *data, size_t len, uint8_t out[SHA512_DIGEST_LENGTH]);
+ 
+ // SHA512_Transform is a low-level function that performs a single, SHA-512
+ // block transformation using the state from `sha` and `SHA512_CBLOCK` bytes
+@@ -241,15 +209,7 @@
+ // `out`.
+ //
+ // `static inline` to not generate such short-named linker symbols or macros.
+-static inline uint8_t *SHA512_256(const uint8_t *data, size_t len,
+-                                  uint8_t out[SHA512_256_DIGEST_LENGTH]) {
+-  SHA512_CTX ctx;
+-  SHA512_256_Init(&ctx);
+-  SHA512_256_Update(&ctx, data, len);
+-  SHA512_256_Final(out, &ctx);
+-  OPENSSL_cleanse(&ctx, sizeof(ctx));
+-  return out;
+-}
++OPENSSL_EXPORT uint8_t *SHA512_256(const uint8_t *data, size_t len, uint8_t out[SHA512_256_DIGEST_LENGTH]);
+ 
+ 
+ #if defined(__cplusplus)

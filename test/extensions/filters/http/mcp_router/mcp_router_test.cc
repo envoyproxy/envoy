@@ -1728,6 +1728,56 @@ TEST_F(McpRouterFilterTest, LazyInitToolsCallInitFailure) {
   EXPECT_TRUE(error_sent);
 }
 
+// Verifies lazy init tools/call sends error when starting the lazy init stream fails.
+TEST_F(McpRouterFilterTest, LazyInitToolsCallMulticastFailure) {
+  envoy::extensions::filters::http::mcp_router::v3::McpRouter proto_config;
+  proto_config.set_lazy_initialization(true);
+  auto* server = proto_config.add_servers();
+  server->set_name("test");
+  server->mutable_mcp_cluster()->set_cluster("test_cluster");
+
+  setMcpToolCallMetadata("get_time");
+
+  auto config = createConfig(proto_config);
+
+  auto filter = std::make_shared<McpRouterFilter>(config);
+  filter->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  factory_context_.server_factory_context_.cluster_manager_.initializeThreadLocalClusters(
+      {"test_cluster"});
+  EXPECT_CALL(
+      factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_.async_client_,
+      start(_, _))
+      .WillOnce(testing::Return(nullptr));
+
+  absl::flat_hash_map<std::string, std::string> empty_sessions;
+  std::string composite =
+      SessionCodec::buildCompositeSessionId("default", "default", empty_sessions);
+  std::string encoded_session = SessionCodec::encode(composite);
+
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {":path", "/mcp"},
+                                         {"content-type", "application/json"},
+                                         {"mcp-session-id", encoded_session}};
+
+  filter->decodeHeaders(headers, false);
+
+  bool error_sent = false;
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, _))
+      .WillOnce([&](Http::ResponseHeaderMap& response_headers, bool) {
+        EXPECT_EQ("500", response_headers.getStatusValue());
+        error_sent = true;
+      });
+  EXPECT_CALL(decoder_callbacks_, encodeData(_, true));
+
+  const std::string body =
+      R"({"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"get_time"}})";
+  Buffer::OwnedImpl buffer(body);
+  filter->decodeData(buffer, true);
+
+  EXPECT_TRUE(error_sent);
+}
+
 // Verifies lazy init tools/list sends error when fanout init fails.
 TEST_F(McpRouterFilterTest, LazyInitToolsListInitFailure) {
   envoy::extensions::filters::http::mcp_router::v3::McpRouter proto_config;

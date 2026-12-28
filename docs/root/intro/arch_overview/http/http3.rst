@@ -14,9 +14,6 @@ ensuring the downstream transport socket is a
 :ref:`QuicDownstreamTransport <envoy_v3_api_msg_extensions.transport_sockets.quic.v3.QuicDownstreamTransport>`,
 and setting the codec to HTTP/3.
 
-.. note::
-   Hot restart is not gracefully handled for HTTP/3 yet.
-
 .. tip::
    See :repo:`downstream HTTP/3 configuration </configs/envoyproxy_io_proxy_http3_downstream.yaml>`
    for example configuration.
@@ -46,6 +43,30 @@ but may require root, or at least ``sudo``-with-permissions (e.g. ``sudo setcap 
 
 If multiple worker threads are configured and BPF is unsupported on the platform, or is attempted and fails,
 Envoy will log a warning on start-up.
+
+.. _arch_overview_http3_downstream_hot_restart:
+
+Hot restarts and listener updates
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+How existing and new HTTP/3 connections are handled depends on how a listener is replaced:
+
+* :ref:`Hot restart <arch_overview_hot_restart>`: the new instance inherits the listen sockets, and
+  the draining instance keeps serving its connections and forwards the packets of new connections to
+  the new instance. Changing the number of worker threads (:option:`--concurrency`) or the
+  :ref:`connection ID generator
+  <envoy_v3_api_field_config.listener.v3.QuicProtocolOptions.connection_id_generator_config>` across
+  a hot restart is not supported.
+* A listener update that only changes the filter chains keeps the listener, its sockets and its
+  connections, and drains only the connections of the removed or changed filter chains, provided
+  the new configuration has a nonempty ``filter_chains`` list. If the new configuration uses only
+  ``default_filter_chain``, the update replaces the listener and has the packet-loss risk described
+  below.
+* Adding and removing listeners works, as long as a new listener doesn't use an address of a
+  listener that is still draining.
+* Any other listener update, including adding or removing addresses of a listener, isn't supported.
+  Until the old listener finishes draining, the packets of existing connections, new connections,
+  or both may be dropped, depending on whether the old and the new listener share the listen sockets.
 
 .. _arch_overview_http3_downstream_stats:
 

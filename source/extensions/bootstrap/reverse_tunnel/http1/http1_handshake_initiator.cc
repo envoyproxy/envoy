@@ -2,12 +2,16 @@
 
 #include <algorithm>
 
+#include "envoy/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/v3/downstream_reverse_connection_socket_interface.pb.validate.h"
 #include "envoy/network/address.h"
 #include "envoy/network/connection.h"
+#include "envoy/registry/registry.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/http/utility.h"
+#include "source/common/protobuf/protobuf.h"
+#include "source/common/protobuf/utility.h"
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 
@@ -22,22 +26,21 @@ Http1HandshakeInitiator::Http1HandshakeInitiator(InitiatorHandshakeCallbacks& ca
                                                  Http1InitiatorFramingConstSharedPtr framing)
     : callbacks_(callbacks), framing_(std::move(framing)) {}
 
-absl::Status Http1HandshakeInitiator::start(std::optional<int64_t> initiation_time_ms) {
+void Http1HandshakeInitiator::start(std::optional<int64_t> initiation_time_ms) {
   createCodec();
   const Http::RequestHeaderMapPtr headers = buildRequestHeaders(initiation_time_ms);
 
   // Encode via HTTP/1 codec.
   Http::RequestEncoder& request_encoder = http1_client_codec_->newStream(*this);
   const Http::Status encode_status = request_encoder.encodeHeaders(*headers, true);
-  if (!encode_status.ok()) {
-    ENVOY_LOG(error, "RCConnectionWrapper: encodeHeaders failed: {}", encode_status.message());
-    terminal_reported_ = true;
-    callbacks_.onHandshakeDone(HandshakeOutcome::failure(HandshakeFailureReason::encodeError()),
-                               std::nullopt);
-    return absl::InternalError(absl::StrCat("handshake encode failed: ", encode_status.message()));
+  if (encode_status.ok()) {
+    return;
   }
 
-  return absl::OkStatus();
+  ENVOY_LOG(error, "RCConnectionWrapper: encodeHeaders failed: {}", encode_status.message());
+  terminal_reported_ = true;
+  callbacks_.onHandshakeDone(HandshakeOutcome::failure(HandshakeFailureReason::encodeError()),
+                             std::nullopt);
 }
 
 void Http1HandshakeInitiator::createCodec() {
@@ -98,7 +101,7 @@ Http1HandshakeInitiator::buildRequestHeaders(std::optional<int64_t> initiation_t
   const Http::LowerCaseString& worker_id_hdr = reverseTunnelWorkerIdHeader();
   const Http::LowerCaseString& connection_id_hdr = reverseTunnelConnectionIdHeader();
   headers->addCopy(worker_id_hdr, connection.dispatcher().name());
-  headers->addCopy(connection_id_hdr, absl::StrCat(connection.id()));
+  headers->addCopy(connection_id_hdr, callbacks_.reverseConnectionId());
 
   using HeaderValueOption = envoy::config::core::v3::HeaderValueOption;
   const auto apply_header = [&headers](const Http::LowerCaseString& key, absl::string_view value,
@@ -250,6 +253,32 @@ void Http1HandshakeInitiator::cancel() { http1_client_codec_.reset(); }
 Buffer::InstancePtr Http1HandshakeInitiator::takeResidual() {
   return std::move(handshake_residual_);
 }
+
+absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr>
+Http1InitiatorHandshakeConfiguratorFactory::createConfigurator(
+    const Protobuf::Message& config, Server::Configuration::ServerFactoryContext& context) {
+  const auto& http_config = MessageUtil::downcastAndValidate<
+      const envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
+          DownstreamReverseConnectionSocketInterface::HttpHandshakeConfig&>(
+      config, context.messageValidationVisitor());
+  if (!http_config.formatters().empty()) {
+    return absl::InvalidArgumentError(
+        "reverse_tunnel: custom_handshake typed_config for "
+        "'envoy.reverse_tunnel.initiator_handshake.http1' does not support formatters");
+  }
+  Http1InitiatorFraming framing;
+  if (!http_config.request_path().empty()) {
+    framing.request_path = http_config.request_path();
+  }
+  framing.use_http_upgrade = http_config.use_http_upgrade();
+  framing.additional_headers = {http_config.additional_headers().begin(),
+                                http_config.additional_headers().end()};
+  return std::make_shared<Http1HandshakeConfigurator>(
+      std::move(framing),
+      std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(http_config, handshake_timeout, 15000)));
+}
+
+REGISTER_FACTORY(Http1InitiatorHandshakeConfiguratorFactory, InitiatorHandshakeConfiguratorFactory);
 
 } // namespace ReverseConnection
 } // namespace Bootstrap

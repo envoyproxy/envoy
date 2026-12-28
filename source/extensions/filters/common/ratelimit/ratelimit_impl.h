@@ -51,7 +51,9 @@ public:
   static void createRequest(envoy::service::ratelimit::v3::RateLimitRequest& request,
                             const std::string& domain,
                             const std::vector<Envoy::RateLimit::Descriptor>& descriptors,
-                            uint32_t hits_addend);
+                            uint32_t hits_addend,
+                            envoy::service::ratelimit::v3::QuotaMode quota_mode =
+                                envoy::service::ratelimit::v3::QuotaMode::DEFAULT);
 
   // Filters::Common::RateLimit::Client
   void cancel() override;
@@ -60,6 +62,10 @@ public:
              const std::vector<Envoy::RateLimit::Descriptor>& descriptors,
              Tracing::Span& parent_span, const StreamInfo::StreamInfo& stream_info,
              uint32_t hits_addend = 0) override;
+  void limit(RequestCallbacks& callbacks, const std::string& domain,
+             const std::vector<Envoy::RateLimit::Descriptor>& descriptors,
+             Tracing::Span& parent_span, const StreamInfo::StreamInfo& stream_info,
+             uint32_t hits_addend, envoy::service::ratelimit::v3::QuotaMode quota_mode) override;
 
   // Grpc::AsyncRequestCallbacks
   void onCreateInitialMetadata(Http::RequestHeaderMap&) override {}
@@ -75,6 +81,8 @@ private:
   Grpc::AsyncRequest* request_{};
   std::optional<std::chrono::milliseconds> timeout_;
   RequestCallbacks* callbacks_{};
+  envoy::service::ratelimit::v3::QuotaMode requested_quota_mode_{
+      envoy::service::ratelimit::v3::QuotaMode::DEFAULT};
   const Protobuf::MethodDescriptor& service_method_;
 };
 

@@ -350,6 +350,46 @@ TEST_P(DynamicModuleBridgeIntegrationTest, OneRequestPerConnectionWithReuse) {
   ASSERT_NO_FATAL_FAILURE(runOneRequestPerConnection("request_response_reuse"));
 }
 
+// Regression test for a bridge use after free. The module sends non terminal 503 headers from
+// on_upstream_data, and the route retries a 503, so the router resets the upstream request and
+// destroys the bridge as soon as the headers reach it. The headers are applied after the module's
+// hook returned, so the bridge is never torn down under the hook's borrow.
+TEST_P(DynamicModuleBridgeIntegrationTest, RetriedNonTerminalResponseHeaders) {
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) {
+        auto* retry_policy = hcm.mutable_route_config()
+                                 ->mutable_virtual_hosts(0)
+                                 ->mutable_routes(0)
+                                 ->mutable_route()
+                                 ->mutable_retry_policy();
+        retry_policy->set_retry_on("5xx");
+        retry_policy->mutable_num_retries()->set_value(1);
+      });
+  initializeWithBridgeConfig("retriable");
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  response_ = codec_client_->makeHeaderOnlyRequest(request_headers_);
+
+  // The first attempt gets its 503 and is retried on a new connection.
+  FakeRawConnectionPtr first_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(first_connection));
+  ASSERT_TRUE(first_connection->write("first"));
+  // The router resets the first attempt, which the fake upstream sees as the end of the stream, so
+  // it closes its side.
+  ASSERT_TRUE(first_connection->close());
+
+  // The retry gets a 503 too and, with no retry left, the response reaches the client.
+  FakeRawConnectionPtr second_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(second_connection));
+  ASSERT_TRUE(second_connection->write("second"));
+  ASSERT_TRUE(response_->waitForEndStream());
+  EXPECT_EQ("503", response_->headers().getStatusValue());
+  EXPECT_EQ("unavailable", response_->body());
+  test_server_->waitForCounter("cluster.cluster_0.upstream_rq_retry", testing::Eq(1));
+  ASSERT_TRUE(second_connection->close());
+}
+
 // The bridge loads its module when the cluster is created, so a missing module rejects the cluster,
 // which here is a static cluster of the bootstrap.
 TEST_P(DynamicModuleBridgeIntegrationTest, ModuleLoadFailureRejectsTheCluster) {

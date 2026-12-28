@@ -1,5 +1,6 @@
 #include "test/mocks/server/server_factory_context.h"
 
+#include "source/common/config/worker_config_update_notifier_impl.h"
 #include "source/common/secret/secret_manager_impl.h"
 
 namespace Envoy {
@@ -16,6 +17,10 @@ MockServerFactoryContext::MockServerFactoryContext()
 
   ON_CALL(*this, clusterManager()).WillByDefault(ReturnRef(cluster_manager_));
   ON_CALL(*this, xdsManager()).WillByDefault(ReturnRef(xds_manager_));
+  ON_CALL(*this, workerConfigUpdateNotifier())
+      .WillByDefault([this]() -> Config::WorkerConfigUpdateNotifier& {
+        return *Config::WorkerConfigUpdateNotifierImpl::get(*singleton_manager_);
+      });
   ON_CALL(*this, httpServerPropertiesCacheManager())
       .WillByDefault(ReturnRef(http_server_properties_cache_manager_));
   ON_CALL(*this, mainThreadDispatcher()).WillByDefault(ReturnRef(dispatcher_));

@@ -87,12 +87,10 @@ The filter supports :ref:`per-filter configuration
 
 If you use the per-filter configuration, the target cluster *must* have the following metadata:
 
-.. literalinclude:: _include/aws-lambda-typed-filter.yaml
-    :language: yaml
-    :lines: 44-47
-    :lineno-start: 44
-    :linenos:
-    :caption: :download:`aws-lambda-typed-filter.yaml <_include/aws-lambda-typed-filter.yaml>`
+.. yamlinclude:: _include/aws-lambda-typed-filter.yaml
+    :path:
+       static_resources.clusters[name=lambda_egress_gateway]
+       metadata
 
 If you use the upstream filter configuration, this metadata is not required.
 
@@ -103,41 +101,35 @@ Example configuration
 
 In this configuration, the filter applies to all routes in the filter chain of the HTTP connection manager:
 
-.. literalinclude:: _include/aws-lambda-filter.yaml
-    :language: yaml
-    :lines: 25-30
-    :lineno-start: 25
-    :linenos:
-    :caption: :download:`aws-lambda-filter.yaml <_include/aws-lambda-filter.yaml>`
+.. yamlinclude:: _include/aws-lambda-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.aws_lambda]
 
 The corresponding regional endpoint must be specified in the target cluster. So, for example if the Lambda function is
 in us-west-2:
 
-.. literalinclude:: _include/aws-lambda-filter.yaml
-    :language: yaml
-    :lines: 35-53
-    :lineno-start: 35
-    :linenos:
-    :caption: :download:`aws-lambda-filter.yaml <_include/aws-lambda-filter.yaml>`
+.. yamlinclude:: _include/aws-lambda-filter.yaml
+    :path: static_resources.clusters
 
 The filter can also be configured per virtual-host, route or weighted-cluster. In that case, the target cluster *must*
 have specific Lambda metadata and target cluster's endpoint should point to a region where the Lambda function is present.
 
-.. literalinclude:: _include/aws-lambda-typed-filter.yaml
-    :language: yaml
-    :lines: 24-33
-    :lineno-start: 24
-    :linenos:
-    :caption: :download:`aws-lambda-typed-filter.yaml <_include/aws-lambda-typed-filter.yaml>`
+.. yamlinclude:: _include/aws-lambda-typed-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       route.weighted_clusters
 
 An example with the Lambda metadata applied to a weighted-cluster:
 
-.. literalinclude:: _include/aws-lambda-typed-filter.yaml
-    :language: yaml
-    :lines: 39-61
-    :lineno-start: 39
-    :linenos:
-    :caption: :download:`aws-lambda-typed-filter.yaml <_include/aws-lambda-typed-filter.yaml>`
+.. yamlinclude:: _include/aws-lambda-typed-filter.yaml
+    :path: static_resources.clusters
 
 Configuration as an upstream HTTP filter
 ----------------------------------------
@@ -152,12 +144,10 @@ HTTP fields.
 Configuring this filter as an upstream HTTP filter is done in a similar way to the downstream case, but using the :ref:`http_filters <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.http_filters>`
 filter chain within the cluster configuration.
 
-.. literalinclude:: _include/aws-lambda-filter-upstream.yaml
-    :language: yaml
-    :lines: 26-50
-    :lineno-start: 26
-    :linenos:
-    :caption: :download:`aws-lambda-filter-upstream.yaml <_include/aws-lambda-filter-upstream.yaml>`
+.. yamlinclude:: _include/aws-lambda-filter-upstream.yaml
+    :path:
+       static_resources.clusters[name=default_service]
+       typed_extension_protocol_options."envoy.extensions.upstreams.http.v3.HttpProtocolOptions".http_filters[name=envoy.filters.http.aws_lambda]
 
 .. _config_http_filters_aws_lambda_credentials:
 

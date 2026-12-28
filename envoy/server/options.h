@@ -217,6 +217,12 @@ public:
   virtual uint64_t fileFlushMinSizeKB() const PURE;
 
   /**
+   * @return uint64_t the default maximum size in kilobytes of the buffer of each log file. Zero
+   *         means unlimited.
+   */
+  virtual uint64_t fileBufferMaxSizeKB() const PURE;
+
+  /**
    * @return const std::string& the server's cluster.
    */
   virtual const std::string& serviceClusterName() const PURE;
