@@ -68,6 +68,8 @@ test_program(name = "no_http_filter_per_route_config_new")
 
 test_program(name = "no_http_filter_per_route_config_destroy")
 
+test_program(name = "http_per_route_config_destroy_callback")
+
 test_program(name = "no_http_config_destroy")
 
 test_program(name = "no_http_filter_new")

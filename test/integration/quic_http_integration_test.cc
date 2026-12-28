@@ -590,8 +590,8 @@ TEST_P(QuicHttpIntegrationTest, UpstreamTlsHandshakeStats) {
   codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
   auto response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
   waitForNextUpstreamRequest(0);
-  // Neither end of an upstream QUIC connection can be configured with a key exchange group or a
-  // cipher suite, so take the negotiated ones from the upstream.
+  // The key exchange group and the cipher suite are not configured, so take the negotiated ones
+  // from the upstream.
   std::string cipher;
   std::string group;
   ASSERT_TRUE(fake_upstream_connection_->sharedConnection().executeOnDispatcher(
