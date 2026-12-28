@@ -150,6 +150,8 @@ private:
   TimeSource& time_source_;
   Filesystem::Instance& file_system_;
   DispatcherStatsPtr stats_;
+  // Set with stats_ only when the restart feature dispatcher_loop_cpu_time is true.
+  std::unique_ptr<DispatcherCpuStats> cpu_stats_;
   Thread::ThreadId run_tid_;
   Buffer::WatermarkFactorySharedPtr buffer_factory_;
   LibeventScheduler base_scheduler_;
