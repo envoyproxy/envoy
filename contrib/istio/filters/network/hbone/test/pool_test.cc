@@ -385,6 +385,36 @@ TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRuntimeCanDisableRetries) {
   expectTunnelUsed();
 }
 
+// Without a buffered body the router cannot retry a request that is still arriving.
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenBodyBufferingIsDisabledMidRequest) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1);
+  info_.setShouldDisableRequestBodyBuffering(true);
+  EXPECT_CALL(router_, downstreamEndStream()).WillRepeatedly(Return(false));
+  expectTunnelUsed();
+}
+
+// Once the request is complete the router retries it even without body buffering.
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsDiscardedWhenBodyBufferingIsDisabledAfterRequest) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1);
+  info_.setShouldDisableRequestBodyBuffering(true);
+  EXPECT_CALL(router_, downstreamEndStream()).WillRepeatedly(Return(true));
+  auto upstream = std::make_unique<StrictMock<MockHttpUpstream>>();
+  EXPECT_CALL(*upstream, resetStream());
+  StrictMock<Network::MockConnection> connection;
+  EXPECT_CALL(connection, connectionInfoProvider());
+  EXPECT_CALL(callbacks_, onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                        PeerDrainingReason, host_));
+  adapter_callbacks_->onPoolReady(std::move(upstream), host_, connection.connectionInfoProvider(),
+                                  upstream_info_, Http::Protocol::Http11);
+  run();
+}
+
 // The route's limit is the one the router buffers against, even when the stream allows more.
 TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRequestExceedsRouteRetryBuffer) {
   config_.set_discard_draining_tunnels(true);

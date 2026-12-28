@@ -150,6 +150,8 @@ state to the adapter. The tunnel is discarded only when all of these hold:
   defaults to 100, is not set to a lower value.
 * No downstream response has started, and the request body is within the router's retry
   buffer limit.
+* If a filter has disabled the router's request body buffering for the stream, the whole
+  request has arrived.
 
 The estimate has known gaps. It does not see a request's ``x-envoy-max-retries`` override,
 which the router removes before the adapter runs, and it does not account for hedging. A

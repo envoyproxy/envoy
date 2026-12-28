@@ -150,6 +150,12 @@ private:
     if (router_.config().runtime_.snapshot().getInteger("upstream.use_retry", 100) < 100) {
       return false;
     }
+    // A filter can tell the router to keep no copy of the request body. With nothing to
+    // replay, the router refuses retries until the whole request has arrived.
+    if (downstream_.streamInfo().shouldDisableRequestBodyBuffering() &&
+        !router_.downstreamEndStream()) {
+      return false;
+    }
     // The router abandons retries once the request body exceeds its buffer limit. As in
     // the router, the route's limit takes precedence over the stream's.
     uint64_t limit = entry->requestBodyBufferLimit();
