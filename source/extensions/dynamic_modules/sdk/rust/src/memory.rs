@@ -1160,6 +1160,7 @@ mod tests {
       // A free of at most a batch that trims a slot keeps a batch and hands more than a batch back
       // to the pool, so the frees update the shared reserved bytes about once per batch freed
       // rather than on every free.
+      assert!(returns > 0, "limit {limit_bytes:?}: no return to the pool");
       assert!(
         returns * batch <= before - reserved + batch,
         "limit {limit_bytes:?}: {returns} returns of {} bytes",

@@ -500,6 +500,7 @@ TEST_F(MemoryTrackingTest, SmallFreesReturnCreditToThePoolOncePerBatch) {
       returns += now != reserved;
       reserved = now;
     }
+    EXPECT_GT(returns, 0u);
     EXPECT_LE(returns * batch, before - reserved + batch) << returns << " returns";
   }
 }
