@@ -308,7 +308,9 @@ BENCHMARK(bufferMovePartial)->Arg(1)->Arg(4096)->Arg(16384)->Arg(65536);
 // slice capacity it now copies into a non-empty destination instead of moving ownership,
 // and at a quarter full it still moves as-is. Setup is excluded from the timing, and
 // moves are timed in batches because pausing/resuming the timer around a single move
-// costs more than the move itself. Compare runs with the
+// costs more than the move itself. The batch is destroyed after timing resumes, so each
+// figure also times freeing the batch's buffers; that teardown is the same with the
+// guard on and off, so the on/off deltas stay fair. Compare runs with the
 // envoy.reloadable_features.buffer_coalesce_sparse_slices runtime guard on and off
 // (via --runtime_feature) to isolate the cost of the new path.
 static void bufferMoveSparseReadSlice(benchmark::State& state) {

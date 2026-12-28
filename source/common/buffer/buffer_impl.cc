@@ -351,7 +351,10 @@ void OwnedImpl::coalesceOrAddSlice(Slice&& other_slice) {
   // Keeping the non-empty requirement preserves zero-copy pass-through moves into an empty
   // destination; subsequent small reads pack into the first slice's remaining space. Slices
   // at or above the sparse cut (for example 4KiB in a 16KiB slice) still retain up to
-  // ~SparseSliceDenominator times their data size.
+  // ~SparseSliceDenominator times their data size. The bound also needs room in the
+  // destination's last slice: without it (for example a run of slabs each filled by one
+  // read and drained from the front) a sparse slice is still retained whole, at up to
+  // ~32x its data size.
   if (other_slice.canCoalesce() && !slices_.empty() &&
       slices_.back().reservableSize() >= slice_size &&
       (slice_size < CopyThreshold ||
