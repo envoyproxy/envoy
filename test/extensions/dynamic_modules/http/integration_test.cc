@@ -2517,7 +2517,8 @@ matcher:
   request_headers.addCopy("match-header", "match");
   auto response = sendRequestAndWaitForResponse(request_headers, 0, default_response_headers_, 0);
   EXPECT_EQ("200", response->headers().getStatusValue());
-  // The module ran, so the filter created it at its first hook rather than shedding the stream.
+  // The module ran, so the filter created its in-module filter at its first hook rather than
+  // shedding the stream.
   EXPECT_EQ("absent", loadShedPointPresence());
   EXPECT_THAT(waitForAccessLog(access_log_name_), testing::HasSubstr("- via_upstream"));
   // The point counted the stream, since the filter checked it when the composite filter created it.

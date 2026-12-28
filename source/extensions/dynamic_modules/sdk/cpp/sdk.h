@@ -1508,6 +1508,11 @@ public:
 
   /**
    * Creates a StreamPlugin instance for a given stream handle.
+   *
+   * This is not called for a stream that the load shed point of the filter configuration sheds. A
+   * filter in an upstream filter chain never sheds, so when the point decides to shed a stream
+   * there, this is called at the first request or response headers, body or trailers hook of the
+   * filter instead.
    * @param handle The stream plugin handle.
    * @return Unique pointer to a new StreamPlugin instance.
    */

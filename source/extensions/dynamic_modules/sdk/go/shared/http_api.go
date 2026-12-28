@@ -176,6 +176,11 @@ type HttpFilterFactory interface {
 	// Returning nil causes filter creation to fail, and Envoy answers the request with a 500. A
 	// factory that wants a stream to pass through returns &EmptyHttpFilter{} instead. A typed nil
 	// pointer is not nil as an HttpFilter, so return the untyped nil.
+	//
+	// Create is not called for a stream that the load shed point of the filter configuration sheds.
+	// A filter in an upstream filter chain never sheds, so when the point decides to shed a stream
+	// there, Create is called at the first request or response headers, body or trailers hook of
+	// the filter instead.
 	Create(handle HttpFilterHandle) HttpFilter
 
 	// OnDestroy is called when the factory is being destroyed. This is a good place to clean up any

@@ -1352,7 +1352,8 @@ void envoy_dynamic_module_on_http_filter_per_route_config_destroy(
  * envoy_dynamic_module_on_http_filter_new is called when the HTTP filter is created for each HTTP
  * stream, unless the load shed point that the filter configuration names sheds the stream, in which
  * case nothing of that stream reaches the module. A filter in an upstream filter chain never sheds,
- * so for a stream that the point shed there, this is called at the first event hook of the filter.
+ * so when the point decides to shed a stream there, this is called at the first request or response
+ * headers, body or trailers hook of the filter instead.
  *
  * @param filter_config_ptr is the pointer to the in-module HTTP filter configuration.
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
