@@ -183,9 +183,9 @@ as a watermark or the local reply callback, is only logged, and the filter keeps
 
 Error handling (C++ SDK)
 --------------------------
-The C++ SDK catches every exception that a callback throws at the ABI boundary and logs it, apart
-from a ``std::bad_alloc``, which it logs only the first, second, fourth and each later power of two
-times, so an exception never unwinds into Envoy. An HTTP filter fails closed much as the Rust SDK guard does.
+The C++ SDK catches every exception that a callback throws at the ABI boundary and logs it, so an
+exception never unwinds into Envoy. It logs a ``std::bad_alloc`` only the first, second, fourth and
+each later power of two times. An HTTP filter fails closed much as the Rust SDK guard does.
 After a request-path, response-path or asynchronous callback throws, the SDK does not call the
 filter again and returns the stop status of each later callback that has one and that the
 configuration did not disable, and it ends the stream once. A request-path callback sends a 500
@@ -338,28 +338,31 @@ thread that exits returns its credit. A batch is 1/8192 of the limit, between 1 
 the library keeps 256 thread slots, so once each thread has freed memory under a limit, the idle
 credit is at most 32 MiB, at most a sixteenth of a limit of 8 MiB or more, and at most 512 KiB under
 a smaller limit. Set the limit that much above what the module uses. An allocation whose usable size
-is above two batches, which is 1/4096 of the limit and at most 128 KiB, takes its credit from the
-pool that every thread shares and returns it on its free, each an atomic operation on one cache line
-that every thread contends on, so under a limit below 64 MiB an allocation of 16 KiB does. Before a
-limit is set, each live thread can hold up to two batches of 64 KiB, so a first limit set on a
-module that already runs needs up to 128 KiB more per live thread. It does not count memory that C
-libraries allocate with ``malloc``, memory that the module maps with ``mmap``, or memory that Envoy
-holds for the module. Apart from the rules above for modules loaded globally, a module accepts a
-limit at or above the current one, the removal of the limit, and a stricter limit when the reserved
-bytes fit under it. While a stricter limit takes effect, an allocation made under the previous one
-can hold the reserved bytes above it for a moment, which can refuse an allocation that fits.
+is above two batches, which is 1/4096 of the limit, between 2 KiB and 128 KiB, takes its credit from
+the pool that every thread shares and returns it on its free, each an atomic operation on one cache
+line that every thread contends on, so under a limit below 64 MiB an allocation of 16 KiB does.
+Before a limit is set, each live thread can hold up to two batches of 64 KiB, so a first limit set
+on a module that already runs needs up to 128 KiB more per live thread. It does not count memory
+that C libraries allocate with ``malloc``, memory that the module maps with ``mmap``, or memory that
+Envoy holds for the module. Apart from the rules above for modules loaded globally, a module accepts
+a limit at or above the current one, the removal of the limit, and a stricter limit when the
+reserved bytes fit under it. While a stricter limit takes effect, an allocation made under the
+previous one can hold the reserved bytes above it for a moment, which can refuse an allocation that
+fits.
 
 A refused allocation throws ``std::bad_alloc``, or returns null from a ``std::nothrow`` form. An
 event hook that does not catch the exception fails as it does on any other exception, as the C++
 SDK's error handling above describes, so a request headers hook of an HTTP filter that a refusal
-fails answers with a 500 reply unless the filter sent its own local reply. A network or listener
-filter hook that a refusal fails returns its stop status, so the connection waits until a timeout or
-the module closes it. The SDK logs the first, second, fourth and each later power of two
-``std::bad_alloc`` that its hooks catch. A refused allocation in a destructor, in a ``noexcept``
-function or on a thread that the module owns terminates the process, so such code does not allocate,
-or allocates only with a ``std::nothrow`` form and checks for null, which the standard containers do
-not do. The library logs the first refusal under each limit, and counts an allocation that the new
-handler satisfies as no refusal.
+fails answers with a 500 reply unless the filter sent its own local reply. A refusal while a network
+or listener filter is created closes the connection. A network or listener filter hook that a
+refusal fails later returns its stop status for that event, so the connection stalls until a later
+hook continues or closes it, the peer closes it, or a timeout such as the listener filter timeout
+fires. The SDK logs the first, second, fourth and each later power of two ``std::bad_alloc`` that
+its hooks catch. A refused allocation in a destructor, in a ``noexcept`` function or on a thread
+that the module owns terminates the process, so such code does not allocate, or allocates only with
+a ``std::nothrow`` form and checks for null, which the standard containers do not do. The library
+logs the first refusal under each limit, and counts an allocation that the new handler satisfies as
+no refusal.
 
 Logging
 ---------------------------
