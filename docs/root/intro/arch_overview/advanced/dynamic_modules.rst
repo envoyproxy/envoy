@@ -361,11 +361,12 @@ or listener filter is created closes the connection. A network or listener filte
 refusal fails later returns its stop status for that event, so the connection stalls until a later
 hook continues or closes it, the peer closes it, or a timeout such as the listener filter timeout
 fires, which a network filter does not have of its own. The SDK logs the first, second, fourth and
-each later power of two ``std::bad_alloc`` that its hooks catch. A refused allocation in a
-destructor, in a ``noexcept`` function or on a thread that the module owns terminates the process,
-so such code does not allocate, or allocates only with a ``std::nothrow`` form and checks for null,
-which the standard containers do not do. The library logs the first refusal under each limit, and
-counts an allocation that the new handler satisfies as no refusal.
+each later power of two ``std::bad_alloc`` that its hooks catch, and every
+``std::bad_array_new_length``. A refused allocation in a destructor, in a ``noexcept`` function or
+on a thread that the module owns terminates the process, so such code does not allocate, or
+allocates only with a ``std::nothrow`` form and checks for null, which the standard containers do
+not do. The library logs the first refusal under each limit, and counts an allocation that the new
+handler satisfies as no refusal.
 
 Logging
 ---------------------------

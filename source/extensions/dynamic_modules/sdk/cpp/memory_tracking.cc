@@ -84,12 +84,13 @@
 //
 // A refused allocation runs the new handler as the default operator new does, and then throws
 // std::bad_alloc, or returns nullptr from a `std::nothrow` form. An event hook that lets the
-// exception escape fails as it does on any other exception, and the SDK logs the 1st, 2nd, 4th,
-// 8th and later power of two std::bad_alloc that its hooks catch. A refused allocation in a
-// destructor, in a `noexcept` function or on a thread that the module owns terminates the process,
-// so such code does not allocate, or allocates only with a `std::nothrow` form and checks for null,
-// which the standard containers do not do. The first refusal under each accepted limit is logged,
-// and an allocation that the new handler satisfies is not counted as refused.
+// exception escape fails as it does on any other exception, and the SDK logs the 1st, 2nd, 4th, 8th
+// and later power of two std::bad_alloc that its hooks catch, and every std::bad_array_new_length.
+// A refused allocation in a destructor, in a `noexcept` function or on a thread that the module
+// owns terminates the process, so such code does not allocate, or allocates only with a
+// `std::nothrow` form and checks for null, which the standard containers do not do. The first
+// refusal under each accepted limit is logged, and an allocation that the new handler satisfies is
+// not counted as refused.
 //
 // The usable size of every allocation is counted, since a delete is not always given the size.
 // Memory that C libraries allocate with malloc, memory mapped with mmap, and memory that Envoy
