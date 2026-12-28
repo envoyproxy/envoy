@@ -42,6 +42,8 @@ sections:
     title: Deprecated
 
 areas:
+  a2a:
+    title: a2a
   access_log:
     title: access_log
   admin:

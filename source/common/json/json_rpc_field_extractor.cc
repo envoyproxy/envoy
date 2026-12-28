@@ -12,40 +12,29 @@ JsonRpcFieldExtractor::JsonRpcFieldExtractor(Protobuf::Struct& metadata,
                                              const JsonRpcParserConfig& config)
     : root_metadata_(metadata), config_(config) {
   // Start with temp storage
-  context_stack_.push({&temp_storage_, nullptr, ""});
-
-  // Pre-calculate total fields needed for early stop optimization
-  fields_needed_ = config_.getAlwaysExtract().size();
+  context_stack_.push({&temp_storage_, nullptr});
 }
 
 JsonRpcFieldExtractor* JsonRpcFieldExtractor::StartObject(absl::string_view name) {
   checkValidJsonRpc(name);
-  if (array_depth_ > 0 || can_stop_parsing_) {
+  if (array_depth_ > 0 || parsing_complete_) {
     return this;
   }
 
   depth_++;
 
-  if (!name.empty()) {
-    path_stack_.push_back(std::string(name));
-    // Update cached path
-    if (!current_path_cache_.empty()) {
-      current_path_cache_ += ".";
-    }
-    current_path_cache_ += name;
-  }
-
+  // Push exactly one frame for every object, so EndObject always pops the matching one. An object
+  // with an empty key ({"": {}}) gets its own frame instead of popping its parent's.
   if (context_stack_.top().is_list()) {
     auto* nested = context_stack_.top().list_ptr->add_values()->mutable_struct_value();
-    context_stack_.push({nested, nullptr, ""});
-  } else if (context_stack_.top().struct_ptr) {
-    if (!name.empty()) {
-      auto* nested = (*context_stack_.top().struct_ptr->mutable_fields())[std::string(name)]
-                         .mutable_struct_value();
-      context_stack_.push({nested, nullptr, std::string(name)});
-    } else if (depth_ == 1) {
-      context_stack_.push({&temp_storage_, nullptr, ""});
-    }
+    context_stack_.push({nested, nullptr});
+  } else if (depth_ == 1) {
+    context_stack_.push({&temp_storage_, nullptr});
+  } else {
+    auto& field = (*context_stack_.top().struct_ptr->mutable_fields())[std::string(name)];
+    // A repeated key replaces the earlier value instead of merging into it (last key wins).
+    field.Clear();
+    context_stack_.push({field.mutable_struct_value(), nullptr});
   }
   return this;
 }
@@ -55,86 +44,65 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::EndObject() {
     return this;
   }
   if (depth_ > 0) {
-    // Before updating path, mark object path as collected for early-stop optimization.
-    // This enables extraction rules targeting object paths (e.g., "params.ref") to work
-    // with early termination, since objects themselves are not rendered as primitives.
-    if (!current_path_cache_.empty()) {
-      if (collected_fields_.insert(current_path_cache_).second) {
-        fields_collected_count_++;
-      }
-    }
-
     depth_--;
-    if (!path_stack_.empty()) {
-      // Update cached path before removing from stack
-      size_t last_dot = current_path_cache_.rfind('.');
-      if (last_dot != std::string::npos) {
-        current_path_cache_.resize(last_dot);
-      } else {
-        current_path_cache_.clear();
-      }
-      path_stack_.pop_back();
-    }
     if (context_stack_.size() > 1) {
       context_stack_.pop();
     }
   }
 
-  // When we finish the root object, do selective extraction
-  if (depth_ == 0 && !can_stop_parsing_) {
+  // When we finish the root object, do selective extraction. No more fields can follow it.
+  if (depth_ == 0 && !parsing_complete_) {
     finalizeExtraction();
+    parsing_complete_ = true;
   }
 
   return this;
 }
 
 JsonRpcFieldExtractor* JsonRpcFieldExtractor::StartList(absl::string_view name) {
-  if (!lists_supported()) {
+  if (depth_ == 0 && array_depth_ == 0 && !parsing_complete_) {
+    // The root is a list, such as a batch, not a single request. Skip what it contains, so an
+    // object inside it is not taken for the root.
+    root_is_list_ = true;
+  }
+  if (!lists_supported() || root_is_list_) {
     array_depth_++;
     return this;
   }
 
   checkValidJsonRpc(name);
 
-  if (can_stop_parsing_) {
+  if (parsing_complete_) {
     return this;
-  }
-
-  if (!name.empty()) {
-    path_stack_.push_back(std::string(name));
-    if (!current_path_cache_.empty()) {
-      current_path_cache_ += ".";
-    }
-    current_path_cache_ += name;
   }
 
   if (context_stack_.top().is_list()) {
     auto* list = context_stack_.top().list_ptr->add_values()->mutable_list_value();
-    context_stack_.push({nullptr, list, ""});
-  } else if (context_stack_.top().struct_ptr) {
-    auto* list = (*context_stack_.top().struct_ptr->mutable_fields())[std::string(name)]
-                     .mutable_list_value();
-    context_stack_.push({nullptr, list, std::string(name)});
+    context_stack_.push({nullptr, list});
+  } else {
+    auto& field = (*context_stack_.top().struct_ptr->mutable_fields())[std::string(name)];
+    // A repeated key replaces the earlier list instead of appending to it (last key wins).
+    field.Clear();
+    context_stack_.push({nullptr, field.mutable_list_value()});
   }
 
   return this;
 }
 
 JsonRpcFieldExtractor* JsonRpcFieldExtractor::EndList() {
-  if (!lists_supported()) {
+  if (!lists_supported() || root_is_list_) {
     if (array_depth_ > 0) {
       array_depth_--;
     }
+    if (root_is_list_ && array_depth_ == 0 && !parsing_complete_) {
+      // The root list has closed. No more fields can follow it.
+      finalizeExtraction();
+      parsing_complete_ = true;
+    }
     return this;
   }
-  if (!path_stack_.empty() && context_stack_.top().is_list()) {
-    size_t last_dot = current_path_cache_.rfind('.');
-    if (last_dot != std::string::npos) {
-      current_path_cache_.resize(last_dot);
-    } else {
-      current_path_cache_.clear();
-    }
-    path_stack_.pop_back();
+  if (parsing_complete_) {
+    return this;
   }
   if (context_stack_.size() > 1) {
     context_stack_.pop();
@@ -142,39 +110,18 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::EndList() {
   return this;
 }
 
-std::string JsonRpcFieldExtractor::buildFullPath(absl::string_view name) const {
-  std::string full_path;
-  if (!name.empty()) {
-    if (!current_path_cache_.empty()) {
-      full_path.reserve(current_path_cache_.size() + 1 + name.size());
-      full_path = current_path_cache_;
-      full_path += ".";
-      full_path += name;
-    } else {
-      full_path = std::string(name);
-    }
-  } else {
-    full_path = current_path_cache_;
-  }
-  return full_path;
-}
-
 JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderString(absl::string_view name,
                                                            absl::string_view value) {
   checkValidJsonRpc(name, value);
-  if (array_depth_ > 0 || can_stop_parsing_) {
+  if (array_depth_ > 0 || parsing_complete_) {
     return this;
   }
-  std::string full_path = buildFullPath(name);
-  ENVOY_LOG_MISC(debug, "render string name {} path {}, value {}", name, full_path, value);
+  ENVOY_LOG_MISC(debug, "render string name {}, value {}", name, value);
 
   // Store in temp storage
   Protobuf::Value proto_value;
   proto_value.set_string_value(std::string(value));
-  storeField(full_path, proto_value);
-
-  // Check for early stop
-  checkEarlyStop();
+  storeField(name, proto_value);
   return this;
 }
 
@@ -183,17 +130,13 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderBool(absl::string_view name,
   if (array_depth_ > 0) {
     return this;
   }
-  if (can_stop_parsing_) {
+  if (parsing_complete_) {
     return this;
   }
 
-  std::string full_path = buildFullPath(name);
-
   Protobuf::Value proto_value;
   proto_value.set_bool_value(value);
-  storeField(full_path, proto_value);
-
-  checkEarlyStop();
+  storeField(name, proto_value);
   return this;
 }
 
@@ -210,17 +153,13 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderInt64(absl::string_view name
   if (array_depth_ > 0) {
     return this;
   }
-  if (can_stop_parsing_) {
+  if (parsing_complete_) {
     return this;
   }
 
-  std::string full_path = buildFullPath(name);
-
   Protobuf::Value proto_value;
   proto_value.set_number_value(static_cast<double>(value));
-  storeField(full_path, proto_value);
-
-  checkEarlyStop();
+  storeField(name, proto_value);
   return this;
 }
 
@@ -229,17 +168,13 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderUint64(absl::string_view nam
   if (array_depth_ > 0) {
     return this;
   }
-  if (can_stop_parsing_) {
+  if (parsing_complete_) {
     return this;
   }
 
-  std::string full_path = buildFullPath(name);
-
   Protobuf::Value proto_value;
   proto_value.set_number_value(static_cast<double>(value));
-  storeField(full_path, proto_value);
-
-  checkEarlyStop();
+  storeField(name, proto_value);
   return this;
 }
 
@@ -249,17 +184,13 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderDouble(absl::string_view nam
   if (array_depth_ > 0) {
     return this;
   }
-  if (can_stop_parsing_) {
+  if (parsing_complete_) {
     return this;
   }
 
-  std::string full_path = buildFullPath(name);
-
   Protobuf::Value proto_value;
   proto_value.set_number_value(value);
-  storeField(full_path, proto_value);
-
-  checkEarlyStop();
+  storeField(name, proto_value);
   return this;
 }
 
@@ -272,17 +203,13 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderNull(absl::string_view name)
   if (array_depth_ > 0) {
     return this;
   }
-  if (can_stop_parsing_) {
+  if (parsing_complete_) {
     return this;
   }
 
-  std::string full_path = buildFullPath(name);
-
   Protobuf::Value proto_value;
   proto_value.set_null_value(Protobuf::NULL_VALUE);
-  storeField(full_path, proto_value);
-
-  checkEarlyStop();
+  storeField(name, proto_value);
   return this;
 }
 
@@ -291,73 +218,34 @@ JsonRpcFieldExtractor* JsonRpcFieldExtractor::RenderBytes(absl::string_view name
   return RenderString(name, value);
 }
 
-void JsonRpcFieldExtractor::storeField(const std::string& path, const Protobuf::Value& value) {
+void JsonRpcFieldExtractor::storeField(absl::string_view name, const Protobuf::Value& value) {
   if (context_stack_.empty()) {
     return;
   }
-  // Store in nested structure in temp storage
+  // Store in nested structure in temp storage. The value is stored under its own key name, so a
+  // key that contains a "." (such as "x.id") is not mistaken for a nested path ("id"). An empty key
+  // is a key like any other, so a later value replaces an earlier object or list under it.
   if (context_stack_.top().is_list()) {
     *context_stack_.top().list_ptr->add_values() = value;
   } else if (context_stack_.top().struct_ptr) {
-    auto* current = context_stack_.top().struct_ptr;
-    size_t last_dot = path.rfind('.');
-    std::string field_name = (last_dot != std::string::npos) ? path.substr(last_dot + 1) : path;
-    if (!field_name.empty()) {
-      (*current->mutable_fields())[field_name] = value;
-    }
+    (*context_stack_.top().struct_ptr->mutable_fields())[std::string(name)] = value;
   }
-
-  // Track new fields for early stop optimization
-  if (collected_fields_.insert(path).second) {
-    fields_collected_count_++;
-  }
-}
-
-void JsonRpcFieldExtractor::checkEarlyStop() {
-  // Can't stop if we haven't seen the method yet
-  if (!has_jsonrpc_ || !has_method_) {
-    return;
-  }
-
-  // Update fields_needed_ now that we know the method
-  if (!fields_needed_updated_) {
-    const auto& required_fields = config_.getFieldsForMethod(method_);
-    fields_needed_ += required_fields.size();
-    // Notifications don't have 'id' field, so reduce the expected count
-    if (is_notification_) {
-      fields_needed_--;
-    }
-    fields_needed_updated_ = true;
-  }
-
-  // Fast path: check if we have collected enough fields
-  if (fields_collected_count_ < fields_needed_) {
-    return; // Still missing fields
-  }
-
-  // Verify we actually have all required fields (not just the count)
-  // Notifications don't have an 'id' field per JSON-RPC spec, so skip it for them
-  for (const auto& field : config_.getAlwaysExtract()) {
-    if (is_notification_ && field == "id") {
-      continue;
-    }
-    if (!collected_fields_.contains(field)) {
-      return;
-    }
-  }
-
-  const auto& required_fields = config_.getFieldsForMethod(method_);
-  for (const auto& field : required_fields) {
-    if (!collected_fields_.contains(field.path)) {
-      return;
-    }
-  }
-
-  can_stop_parsing_ = true;
-  ENVOY_LOG(debug, "early stop: Have all fields for method {}", method_);
 }
 
 void JsonRpcFieldExtractor::finalizeExtraction() {
+  // It runs when the root closes and again when the parse finishes. Copy the fields only once.
+  if (finalized_) {
+    return;
+  }
+  finalized_ = true;
+
+  // A root that is not an object, such as a batch list, is not a single valid request.
+  if (root_is_list_) {
+    ENVOY_LOG(debug, "not a valid {} message: the root is not an object", protocolName());
+    is_valid_jsonrpc_ = false;
+    return;
+  }
+
   // Valid JSON-RPC message must have jsonrpc and either:
   // - method (for requests)
   // - result or error (for responses)
@@ -460,34 +348,24 @@ void JsonRpcFieldExtractor::validateRequiredFields() {
 
 void JsonRpcFieldExtractor::checkValidJsonRpc(absl::string_view name,
                                               std::optional<absl::string_view> value) {
-  if (depth_ == 1) {
-    if (name == jsonRpcField()) {
-      if (value.has_value() && value.value() == jsonRpcVersion()) {
-        has_jsonrpc_ = true;
-      } else {
-        // Early stop if it is not a valid JSON-RPC version.
-        can_stop_parsing_ = true;
-      }
-    } else if (name == methodField()) {
-      if (value.has_value()) {
-        has_method_ = true;
-        method_ = std::string(value.value());
-        is_notification_ = isNotification(method_);
-      } else {
-        // Early stop if method value is not a valid JSON-RPC method.
-        can_stop_parsing_ = true;
-      }
-      // JSON-RPC 2.0 response.
-    } else if (name == "result") {
-      has_result_ = true;
-    } else if (name == "error") {
-      has_error_ = true;
-    }
-
-    if (has_jsonrpc_ && (has_method_ || has_result_ || has_error_)) {
-      is_valid_jsonrpc_ = true;
-    }
+  if (depth_ != 1) {
+    return;
   }
+  // The whole root object is parsed, so a repeated key is seen again and its last occurrence
+  // decides, matching a last-key-wins upstream. A non-string value clears the field.
+  if (name == jsonRpcField()) {
+    has_jsonrpc_ = value.has_value() && value.value() == jsonRpcVersion();
+  } else if (name == methodField()) {
+    has_method_ = value.has_value();
+    method_ = has_method_ ? std::string(value.value()) : std::string();
+    // JSON-RPC 2.0 response.
+  } else if (name == "result") {
+    has_result_ = true;
+  } else if (name == "error") {
+    has_error_ = true;
+  }
+
+  is_valid_jsonrpc_ = has_jsonrpc_ && (has_method_ || has_result_ || has_error_);
 }
 
 } // namespace Json
