@@ -352,12 +352,14 @@ can hold the reserved bytes above it for a moment, which can refuse an allocatio
 A refused allocation throws ``std::bad_alloc``, or returns null from a ``std::nothrow`` form. An
 event hook that does not catch the exception fails as it does on any other exception, as the C++
 SDK's error handling above describes, so a request headers hook of an HTTP filter that a refusal
-fails answers with a 500 reply unless the filter sent its own local reply. The SDK logs the first,
-second, fourth and each later power of two ``std::bad_alloc`` that its hooks catch. A refused
-allocation in a destructor, in a ``noexcept`` function or on a thread that the module owns
-terminates the process, so such code does not allocate, or allocates only with a ``std::nothrow``
-form and checks for null, which the standard containers do not do. The library logs the first
-refusal under each limit, and counts an allocation that the new handler satisfies as no refusal.
+fails answers with a 500 reply unless the filter sent its own local reply. A network or listener
+filter hook that a refusal fails returns its stop status, so the connection waits until a timeout or
+the module closes it. The SDK logs the first, second, fourth and each later power of two
+``std::bad_alloc`` that its hooks catch. A refused allocation in a destructor, in a ``noexcept``
+function or on a thread that the module owns terminates the process, so such code does not allocate,
+or allocates only with a ``std::nothrow`` form and checks for null, which the standard containers do
+not do. The library logs the first refusal under each limit, and counts an allocation that the new
+handler satisfies as no refusal.
 
 Logging
 ---------------------------

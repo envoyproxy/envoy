@@ -96,6 +96,9 @@
 // module is there. A module that does not export it tracks nothing.
 extern "C" void envoy_dynamic_module_cpp_memory_tracking();
 
+// The dynamic section of the object that this library is linked into, which the linker defines.
+extern "C" [[gnu::weak, gnu::visibility("hidden")]] Elf64_Dyn _DYNAMIC[];
+
 namespace Envoy {
 namespace DynamicModules {
 namespace {
@@ -221,9 +224,6 @@ void logTrackingOff(const char* message, size_t length) {
                                        envoy_dynamic_module_type_module_buffer{message, length},
                                        envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
 }
-
-// The dynamic section of the object that this library is linked into, which the linker defines.
-extern "C" [[gnu::weak, gnu::visibility("hidden")]] Elf64_Dyn _DYNAMIC[];
 
 #ifndef DF_1_PIE
 #define DF_1_PIE 0x08000000
