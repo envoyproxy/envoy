@@ -1,6 +1,7 @@
 #include "test/extensions/dynamic_modules/util.h"
 
 #include "source/common/stats/utility.h"
+#include "source/extensions/dynamic_modules/module_registry.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -24,6 +25,15 @@ uint64_t memoryReservedBytes(Stats::Scope& scope, absl::string_view module_name)
                                             Stats::DynamicName("reserved_bytes")},
                                            Stats::Gauge::ImportMode::NeverImport, tags)
       .value();
+}
+
+std::optional<uint64_t> appliedMemoryLimit(absl::string_view module_name) {
+  for (const LoadedModule& module : loadedModules()) {
+    if (module.name == module_name) {
+      return module.memory_limit_bytes;
+    }
+  }
+  return std::nullopt;
 }
 
 uint64_t memoryRefusedAllocations(Stats::Scope& scope, absl::string_view module_name) {

@@ -44,14 +44,19 @@ public:
       : handle_(nullptr), static_module_name_(static_module_name),
         on_program_get_memory_usage_(resolveOnProgramGetMemoryUsage()) {}
   ~DynamicModule();
+  // Each holder releases its own registration and memory limit request when it is destroyed.
+  DynamicModule(const DynamicModule&) = delete;
+  DynamicModule& operator=(const DynamicModule&) = delete;
 
   /**
    * Records this object in the process-wide registry of loaded modules until it is destroyed. The
    * loader calls it once the program init of the module succeeded. A later call does nothing.
-   * @param name the name that the registry records, if this is the first record of the loaded
+   * @param name the name that the registry records, if no other DynamicModule holds the loaded
    * object.
+   * @param newly_loaded whether the loader knows that no earlier load counted the refusals of the
+   * loaded object, as registerLoadedModule() takes it.
    */
-  void registerLoaded(absl::string_view name);
+  void registerLoaded(absl::string_view name, bool newly_loaded);
 
   /**
    * Requests a memory limit for the loaded object on behalf of this holder until it is destroyed.
@@ -59,9 +64,10 @@ public:
    * the module through envoy_dynamic_module_on_program_set_memory_limit when it changes. Called on
    * the thread that loads the module, at most once per holder.
    * @param limit_bytes the requested memory limit in bytes.
-   * @return FailedPrecondition if the program init of the module did not succeed, and
-   * InvalidArgument if the limit is 0 or above MaxMemoryLimitBytes, the module does not export the
-   * hook or it rejects a limit stricter than the one it enforces.
+   * @return FailedPrecondition if the program init of the module did not succeed, AlreadyExists
+   * if the holder already requests a limit, and InvalidArgument if the limit is 0 or above
+   * MaxMemoryLimitBytes, the module does not export the hook or it rejects a limit stricter than
+   * the one it enforces.
    */
   absl::Status setMemoryLimit(uint64_t limit_bytes);
 
@@ -290,7 +296,8 @@ struct DynamicModuleLoadResult {
  * @param context the server factory context, used to access the singleton, cluster, dispatcher and
  * random generator needed for remote fetches and background caching, to count load failures and to
  * start the dynamic_modules.memory statistics. May be absent; in that case a remote source is
- * rejected with an error while local-file and by-name sources still load.
+ * rejected with an error while local-file and by-name sources still load, and a load on the main
+ * thread starts the statistics from the server factory context of the process.
  * @param init_manager the init manager used to register the asynchronous remote fetch target. May
  * be absent; in that case a remote source that is not already cached is rejected with an error.
  * @param on_loaded invoked on the main thread with the loaded module once an asynchronous remote

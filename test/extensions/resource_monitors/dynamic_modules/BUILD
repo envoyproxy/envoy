@@ -82,6 +82,7 @@ envoy_extension_cc_dyn_module_test(
         "tsan": {"link": "linux_x64_small"},
     },
     deps = [
+        "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//source/extensions/filters/http/dynamic_modules:abi_impl",
         "//source/extensions/filters/http/dynamic_modules:factory_registration",
         "//source/extensions/resource_monitors/dynamic_modules:config",
@@ -90,6 +91,7 @@ envoy_extension_cc_dyn_module_test(
         "//test/test_common:utility_lib",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/overload/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/dynamic_modules/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
     ],
 )

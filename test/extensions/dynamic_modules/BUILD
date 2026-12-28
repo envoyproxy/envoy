@@ -34,6 +34,7 @@ envoy_cc_dyn_module_test(
         "//test/extensions/dynamic_modules/test_data/c:program_init_fail_once",
         "//test/extensions/dynamic_modules/test_data/c:program_memory_limit",
         "//test/extensions/dynamic_modules/test_data/c:program_memory_usage",
+        "//test/extensions/dynamic_modules/test_data/c:program_memory_usage_untracked",
         "//test/extensions/dynamic_modules/test_data/rust:abi_version_mismatch",
         "//test/extensions/dynamic_modules/test_data/rust:no_op",
         "//test/extensions/dynamic_modules/test_data/rust:no_program_init",
@@ -132,6 +133,7 @@ envoy_cc_test_library(
     hdrs = ["util.h"],
     deps = [
         "//source/common/stats:utility_lib",
+        "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//test/test_common:environment_lib",
         "//test/test_common:utility_lib",
     ],

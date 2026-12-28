@@ -31,7 +31,7 @@ using OnProgramSetMemoryLimitType = bool (*)(uint64_t);
  * A snapshot of one loaded object in the registry of loaded modules.
  */
 struct LoadedModule {
-  // The name that the first load of the object gave it.
+  // The name that the load that registered the object while no other load held it gave it.
   std::string name;
   // The number of DynamicModule objects that hold the object.
   uint32_t references;
@@ -72,18 +72,24 @@ inline uint64_t combineMemoryLimits(uint64_t first, uint64_t second) {
 
 /**
  * Records in the process-wide registry of loaded modules that one more DynamicModule holds the
- * loaded object. The first registration of an object records its name and memory usage hook, and
- * reads the hook once so that only the refusals after it count as new. When the hook reports
- * nothing then, the first count that it reports later is the baseline. A later registration only
- * counts the reference.
+ * loaded object. A registration while no other DynamicModule holds the object records its name and
+ * memory usage hook. Every refusal that the module reports counts when the loader knows that no
+ * earlier load counted its refusals. A static module, and an object that stayed loaded since an
+ * earlier registration, count only the refusals after their first report from now on, so that
+ * refusals that an earlier load counted do not count again. A registration while another
+ * DynamicModule holds the object only counts the reference.
  * @param handle the handle of the loaded object, nullptr for a statically linked module.
  * @param static_module_name the name of a statically linked module, empty otherwise.
  * @param name the name to record for the object.
  * @param on_program_get_memory_usage the memory usage hook of the module, or nullptr.
+ * @param newly_loaded whether the loader knows that no earlier load counted the refusals of the
+ * object, which it knows only when this load ran the program init of a shared object successfully
+ * for the first time.
  */
 void registerLoadedModule(const void* handle, absl::string_view static_module_name,
                           absl::string_view name,
-                          OnProgramGetMemoryUsageType on_program_get_memory_usage);
+                          OnProgramGetMemoryUsageType on_program_get_memory_usage,
+                          bool newly_loaded);
 
 /**
  * Records that one DynamicModule no longer holds the loaded object. When no DynamicModule holds it
@@ -98,9 +104,11 @@ void unregisterLoadedModule(const void* handle, absl::string_view static_module_
 /**
  * Records that one holder of a registered object requests a memory limit. The object enforces the
  * strictest limit that its live holders request, so Envoy calls the memory limit hook of the module
- * only when the request is stricter than the limit that it applied, or when it applied none. A
- * request that the module rejects is not recorded. The registry stays locked while the module runs
- * the hook, so that the applied limit is always the one the module accepted last.
+ * only when the request is stricter than the limit that it applied, when it applied none, or when
+ * the object has no recorded request and the request is looser than the limit it kept, which then
+ * becomes the applied limit when the module accepts it. A stricter request that the module rejects
+ * is not recorded. The registry stays locked while the module runs the hook, so that the applied
+ * limit is always the one the module accepted last.
  * @param handle the handle of the loaded object, nullptr for a statically linked module.
  * @param static_module_name the name of a statically linked module, empty otherwise.
  * @param on_program_set_memory_limit the memory limit hook of the module.

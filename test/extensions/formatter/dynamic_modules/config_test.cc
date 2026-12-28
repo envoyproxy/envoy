@@ -31,6 +31,7 @@ using ::Envoy::StatusHelpers::IsOk;
 using ::testing::Not;
 
 // Pull the shared dynamic-modules test helper into scope.
+using ::Envoy::Extensions::DynamicModules::appliedMemoryLimit;
 using ::Envoy::Extensions::DynamicModules::failureCounter;
 
 // Builds a proto config that loads the named module with the given in-module formatter name.
@@ -105,9 +106,14 @@ TEST_F(DynamicModuleFormatterFactoryTest, InvalidModule) {
 TEST_F(DynamicModuleFormatterFactoryTest, MemoryLimitAccepted) {
   auto proto_config = protoConfig("formatter_no_op", "test_formatter");
   proto_config.mutable_dynamic_module_config()->mutable_memory_limit_bytes()->set_value(1 << 20);
-  EXPECT_NE(nullptr, factory_.createCommandParserFromProto(proto_config, context_));
+  auto parser = factory_.createCommandParserFromProto(proto_config, context_);
+  EXPECT_NE(nullptr, parser);
   EXPECT_EQ(0U, failureCounter(context_.server_context_.serverScope(), "memory_limit_error",
                                "test_formatter"));
+  // The parser holds the limit that its configuration requests for as long as it lives.
+  EXPECT_EQ(1U << 20, appliedMemoryLimit("formatter_no_op"));
+  parser.reset();
+  EXPECT_EQ(0U, appliedMemoryLimit("formatter_no_op").value_or(0));
 }
 
 // The memory limit is applied before the formatter symbols are resolved.

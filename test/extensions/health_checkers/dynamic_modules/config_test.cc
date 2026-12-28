@@ -23,6 +23,7 @@ namespace DynamicModules {
 namespace {
 
 // Pull the shared dynamic-modules test helper into scope.
+using ::Envoy::Extensions::DynamicModules::appliedMemoryLimit;
 using ::Envoy::Extensions::DynamicModules::failureCounter;
 
 // Builds a HealthCheck config whose custom_health_check points at the dynamic module checker.
@@ -116,10 +117,15 @@ TEST_F(DynamicModuleHealthCheckerFactoryTest, MemoryLimitAccepted) {
   const std::string yaml = absl::StrReplaceAll(
       healthCheckYaml("health_checker_no_op", "test", /*with_config=*/false),
       {{"do_not_close: true", "do_not_close: true\n          memory_limit_bytes: 1048576"}});
-  EXPECT_NE(nullptr, factory_.createCustomHealthChecker(Upstream::parseHealthCheckFromV3Yaml(yaml),
-                                                        context));
+  auto checker =
+      factory_.createCustomHealthChecker(Upstream::parseHealthCheckFromV3Yaml(yaml), context);
+  EXPECT_NE(nullptr, checker);
   EXPECT_EQ(0U,
             failureCounter(context.server_context_.serverScope(), "memory_limit_error", "test"));
+  // The checker holds the limit that its configuration requests for as long as it lives.
+  EXPECT_EQ(1U << 20, appliedMemoryLimit("health_checker_no_op"));
+  checker.reset();
+  EXPECT_EQ(0U, appliedMemoryLimit("health_checker_no_op").value_or(0));
 }
 
 // The memory limit is applied before the health checker symbols are resolved.

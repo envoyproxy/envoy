@@ -1,9 +1,11 @@
+#include <cstdint>
 #include <fstream>
 #include <limits>
 #include <optional>
 #include <vector>
 
 #include "envoy/extensions/dynamic_modules/v3/dynamic_modules.pb.h"
+#include "envoy/extensions/dynamic_modules/v3/dynamic_modules.pb.validate.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/hex.h"
@@ -30,6 +32,10 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+// The limit that program_memory_limit_static enforces. Its archive prefixes only the event hooks,
+// so the test reads it through the unprefixed symbol.
+extern "C" uint64_t program_memory_limit_get_limit(void);
+
 namespace Envoy {
 namespace Extensions {
 namespace DynamicModules {
@@ -37,6 +43,11 @@ namespace DynamicModules {
 using ::Envoy::StatusHelpers::HasStatus;
 using ::Envoy::StatusHelpers::HasStatusCode;
 using ::Envoy::StatusHelpers::HasStatusMessage;
+
+// Defined by the program_memory_usage_static test module that the test links in. A static module
+// stays loaded for the life of the process, so each test that reads its state sets it first.
+extern "C" void set_memory_usage(bool tracks, uint64_t reserved, uint64_t refused);
+extern "C" void add_refused_allocations(uint64_t refused);
 
 namespace {
 
@@ -166,9 +177,11 @@ TEST(DynamicModuleTestGeneral, MemoryLimitNeedsASuccessfulProgramInit) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues(
       {{"envoy.reloadable_features.dynamic_modules_rerun_failed_program_init", "false"}});
-  // A copy of its own, since do_not_close keeps the module loaded after its program init fails.
-  const std::filesystem::path path =
-      TestEnvironment::temporaryPath("program_init_fail_once_memory_limit.so");
+  // Every run loads a copy of its own, since do_not_close keeps the module loaded after its program
+  // init fails.
+  static int runs = 0;
+  const std::filesystem::path path = TestEnvironment::temporaryPath(
+      absl::StrCat("program_init_fail_once_memory_limit_", ++runs, ".so"));
   std::filesystem::remove(path);
   std::filesystem::copy_file(testSharedObjectPath("program_init_fail_once", "c"), path);
   EXPECT_LOG_CONTAINS("error", "envoy_dynamic_module_on_program_init returned null", {
@@ -400,7 +413,7 @@ TEST(LoadedModuleRegistry, RegisteringAgainDoesNothing) {
   absl::StatusOr<DynamicModulePtr> module =
       newDynamicModule(testSharedObjectPath("program_memory_usage", "c"), false);
   ASSERT_OK(module);
-  (*module)->registerLoaded("another_name");
+  (*module)->registerLoaded("another_name", /*newly_loaded=*/true);
   std::optional<LoadedModule> loaded = findLoadedModule("program_memory_usage");
   ASSERT_TRUE(loaded.has_value());
   EXPECT_EQ(1U, loaded->references);
@@ -438,7 +451,8 @@ bool fakeSetMemoryLimit(uint64_t limit_bytes) {
 } // namespace
 
 // The registry applies the strictest limit that the live holders of an object request, calls the
-// hook only when that limit changes, and keeps no limit for an object after its last holder.
+// hook only when that limit changes, and keeps no limit for an object after its last holder unless
+// the module refused to remove it.
 TEST(LoadedModuleRegistry, AppliesTheStrictestRequestOfLiveHolders) {
   // Only the address identifies the fake object, so no loader or module is involved.
   static const int fake_object = 0;
@@ -447,7 +461,7 @@ TEST(LoadedModuleRegistry, AppliesTheStrictestRequestOfLiveHolders) {
   hook = FakeMemoryLimitHook{};
   constexpr uint64_t MiB = uint64_t{1} << 20;
   for (int holder = 0; holder < 4; ++holder) {
-    registerLoadedModule(handle, "", "fake_limited", nullptr);
+    registerLoadedModule(handle, "", "fake_limited", nullptr, /*newly_loaded=*/false);
   }
   EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 4 * MiB));
   EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 8 * MiB));
@@ -478,7 +492,7 @@ TEST(LoadedModuleRegistry, AppliesTheStrictestRequestOfLiveHolders) {
   EXPECT_FALSE(findLoadedModule("fake_limited").has_value());
 
   // A handle that a later object reuses starts without a limit.
-  registerLoadedModule(handle, "", "fake_limited", nullptr);
+  registerLoadedModule(handle, "", "fake_limited", nullptr, /*newly_loaded=*/false);
   EXPECT_EQ(0U, findLoadedModule("fake_limited").value().memory_limit_bytes);
   EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 8 * MiB));
   EXPECT_EQ(8 * MiB, hook.calls.back());
@@ -492,22 +506,77 @@ TEST(LoadedModuleRegistry, AppliesTheStrictestRequestOfLiveHolders) {
                       releaseLoadedModuleMemoryLimit(handle, "", 8 * MiB));
   unregisterLoadedModule(handle, "");
   EXPECT_FALSE(findLoadedModule("fake_limited").has_value());
-  registerLoadedModule(handle, "", "fake_limited", nullptr);
+  registerLoadedModule(handle, "", "fake_limited", nullptr, /*newly_loaded=*/false);
   EXPECT_EQ(8 * MiB, findLoadedModule("fake_limited").value().memory_limit_bytes);
-  // A looser request does not call the hook, and its release tries the removal again.
-  const size_t calls = hook.calls.size();
+  // No live request backs that limit, so the next request sets its own limit on the object even
+  // when it is looser, and replaces the kept limit when the module accepts it.
+  hook.refuses_to_loosen = false;
   EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 16 * MiB));
-  EXPECT_EQ(calls, hook.calls.size());
+  EXPECT_EQ(16 * MiB, hook.calls.back());
+  EXPECT_EQ(16 * MiB, findLoadedModule("fake_limited").value().memory_limit_bytes);
+  hook.refuses_to_loosen = true;
+  EXPECT_LOG_CONTAINS("warn", "refused to remove its memory limit of 16777216 bytes",
+                      releaseLoadedModuleMemoryLimit(handle, "", 16 * MiB));
+  unregisterLoadedModule(handle, "");
+
+  // A module that refuses the looser request keeps the stricter limit, which the request accepts,
+  // and its release tries the removal again.
+  registerLoadedModule(handle, "", "fake_limited", nullptr, /*newly_loaded=*/false);
+  EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 8 * MiB));
+  EXPECT_LOG_CONTAINS("warn", "refused to remove its memory limit of 8388608 bytes",
+                      releaseLoadedModuleMemoryLimit(handle, "", 8 * MiB));
+  unregisterLoadedModule(handle, "");
+  registerLoadedModule(handle, "", "fake_limited", nullptr, /*newly_loaded=*/false);
+  EXPECT_EQ(8 * MiB, findLoadedModule("fake_limited").value().memory_limit_bytes);
+  EXPECT_LOG_CONTAINS(
+      "warn", "refused to raise its memory limit from 8388608 to 16777216 bytes",
+      EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 16 * MiB)));
+  EXPECT_EQ(16 * MiB, hook.calls.back());
+  EXPECT_EQ(8 * MiB, findLoadedModule("fake_limited").value().memory_limit_bytes);
   EXPECT_LOG_CONTAINS("warn", "refused to remove its memory limit of 8388608 bytes",
                       releaseLoadedModuleMemoryLimit(handle, "", 16 * MiB));
   EXPECT_EQ(uint64_t{0}, hook.calls.back());
   unregisterLoadedModule(handle, "");
 
+  // A request equal to the kept limit is recorded without a call, since the limit does not change.
+  registerLoadedModule(handle, "", "fake_limited", nullptr, /*newly_loaded=*/false);
+  const size_t calls = hook.calls.size();
+  EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 8 * MiB));
+  EXPECT_EQ(calls, hook.calls.size());
+  EXPECT_LOG_CONTAINS("warn", "refused to remove its memory limit of 8388608 bytes",
+                      releaseLoadedModuleMemoryLimit(handle, "", 8 * MiB));
+  unregisterLoadedModule(handle, "");
+
   // The loader forgets the limit when it opens another object at the handle.
   forgetRetainedMemoryLimit(handle);
-  registerLoadedModule(handle, "", "fake_limited", nullptr);
+  registerLoadedModule(handle, "", "fake_limited", nullptr, /*newly_loaded=*/false);
   EXPECT_EQ(0U, findLoadedModule("fake_limited").value().memory_limit_bytes);
   unregisterLoadedModule(handle, "");
+}
+
+// Two holders can request the same limit, such as a configuration and the identical one that
+// replaces it, and releasing one of them keeps the limit of the other.
+TEST(LoadedModuleRegistry, EqualRequestsAreReleasedOneAtATime) {
+  static const int fake_object = 0;
+  const void* handle = &fake_object;
+  FakeMemoryLimitHook& hook = fake_memory_limit_hook;
+  hook = FakeMemoryLimitHook{};
+  constexpr uint64_t MiB = uint64_t{1} << 20;
+  registerLoadedModule(handle, "", "fake_equal_limits", nullptr, /*newly_loaded=*/false);
+  registerLoadedModule(handle, "", "fake_equal_limits", nullptr, /*newly_loaded=*/false);
+  EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 1 * MiB));
+  EXPECT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 1 * MiB));
+
+  releaseLoadedModuleMemoryLimit(handle, "", 1 * MiB);
+  EXPECT_EQ(1 * MiB, findLoadedModule("fake_equal_limits").value().memory_limit_bytes);
+  EXPECT_THAT(hook.calls, testing::ElementsAre(1 * MiB));
+  releaseLoadedModuleMemoryLimit(handle, "", 1 * MiB);
+  EXPECT_EQ(0U, findLoadedModule("fake_equal_limits").value().memory_limit_bytes);
+  EXPECT_THAT(hook.calls, testing::ElementsAre(1 * MiB, uint64_t{0}));
+
+  unregisterLoadedModule(handle, "");
+  unregisterLoadedModule(handle, "");
+  EXPECT_FALSE(findLoadedModule("fake_equal_limits").has_value());
 }
 
 // The holders that request memory limits can release them on any thread, which raises and removes
@@ -697,6 +766,7 @@ TEST(StaticModule, MultipleRustModules) {
 }
 
 TEST(StaticModule, RegistryRecordsEveryLoad) {
+  set_memory_usage(true, 1234, 5);
   absl::StatusOr<DynamicModulePtr> first = newStaticModule("program_memory_usage_static");
   ASSERT_OK(first);
   absl::StatusOr<DynamicModulePtr> second = newStaticModule("program_memory_usage_static");
@@ -1227,6 +1297,7 @@ TEST_F(NewDynamicModuleByConfigTest, RejectedMemoryLimitFailsTheLoad) {
                 "Failed to set the memory limit of 1024 bytes: the dynamic module does not "
                 "support memory limits or rejected it"));
   EXPECT_EQ(1U, failureCounter(context_.scope(), MemoryLimitErrorStat, "test_module"));
+  EXPECT_EQ(0U, failureCounter(context_.scope(), ModuleLoadErrorStat, "test_module"));
   EXPECT_FALSE(findLoadedModule("limited").has_value());
 }
 
@@ -1239,6 +1310,7 @@ TEST_F(NewDynamicModuleByConfigTest, MemoryLimitFailsTheLoadOfAModuleWithoutTheH
                         "not export envoy_dynamic_module_on_program_set_memory_limit, so it does "
                         "not support memory limits"));
   EXPECT_EQ(1U, failureCounter(context_.scope(), MemoryLimitErrorStat, "test_module"));
+  EXPECT_EQ(0U, failureCounter(context_.scope(), ModuleLoadErrorStat, "test_module"));
 }
 
 // The module enforces the strictest limit that its holders request, whatever the order of their
@@ -1315,9 +1387,11 @@ TEST_F(NewDynamicModuleByConfigTest, RejectedStricterRequestKeepsTheMemoryLimit)
 // The last holder of a module that stays loaded removes the limit that Envoy set, so that the next
 // load starts without one.
 TEST_F(NewDynamicModuleByConfigTest, ResidentModuleLosesTheMemoryLimitWithItsLastHolder) {
-  // A copy of its own, since do_not_close keeps the module loaded for the rest of the process.
+  // Every run loads a copy of its own, since do_not_close keeps the module loaded for the rest of
+  // the process.
+  static int runs = 0;
   const std::filesystem::path path =
-      TestEnvironment::temporaryPath("program_memory_limit_resident.so");
+      TestEnvironment::temporaryPath(absl::StrCat("program_memory_limit_resident_", ++runs, ".so"));
   std::filesystem::remove(path);
   std::filesystem::copy_file(testSharedObjectPath("program_memory_limit", "c"), path);
   ProtoDynamicModuleConfig config = memoryLimitConfig(path.string(), "resident", 1 << 20);
@@ -1332,6 +1406,22 @@ TEST_F(NewDynamicModuleByConfigTest, ResidentModuleLosesTheMemoryLimitWithItsLas
   EXPECT_EQ(0U, enforcedMemoryLimit(*resident->loaded));
   EXPECT_EQ(2U, memoryLimitCalls(*resident->loaded));
   EXPECT_EQ(0U, findLoadedModule("resident").value().memory_limit_bytes);
+}
+
+// The API rejects a limit outside the range that the loader accepts, so the check of
+// OutOfRangeMemoryLimitFailsTheLoad only guards a configuration that skipped validation.
+TEST(DynamicModuleConfigValidation, MemoryLimitBytesMustBeBetweenOneAndTheMaximum) {
+  ProtoDynamicModuleConfig config;
+  config.set_name("limited");
+  TestUtility::validate(config);
+  config.mutable_memory_limit_bytes()->set_value(1);
+  TestUtility::validate(config);
+  config.mutable_memory_limit_bytes()->set_value(MaxMemoryLimitBytes);
+  TestUtility::validate(config);
+  config.mutable_memory_limit_bytes()->set_value(0);
+  EXPECT_THROW(TestUtility::validate(config), ProtoValidationException);
+  config.mutable_memory_limit_bytes()->set_value(MaxMemoryLimitBytes + 1);
+  EXPECT_THROW(TestUtility::validate(config), ProtoValidationException);
 }
 
 // A configuration that skipped validation cannot request a limit of 0, which removes a limit, or a
@@ -1355,9 +1445,11 @@ TEST_F(NewDynamicModuleByConfigTest, OutOfRangeMemoryLimitFailsTheLoad) {
 // A module that refuses to remove its limit when its last holder releases it keeps the limit, and
 // the next load of the module, which stays loaded, sees it.
 TEST_F(NewDynamicModuleByConfigTest, RefusedRemovalKeepsTheMemoryLimitOfAResidentModule) {
-  // A copy of its own, since do_not_close keeps the module loaded for the rest of the process.
-  const std::filesystem::path path =
-      TestEnvironment::temporaryPath("program_memory_limit_refuses_removal.so");
+  // Every run loads a copy of its own, since do_not_close keeps the module loaded for the rest of
+  // the process.
+  static int runs = 0;
+  const std::filesystem::path path = TestEnvironment::temporaryPath(
+      absl::StrCat("program_memory_limit_refuses_removal_", ++runs, ".so"));
   std::filesystem::remove(path);
   std::filesystem::copy_file(testSharedObjectPath("program_memory_limit", "c"), path);
   ProtoDynamicModuleConfig config = memoryLimitConfig(path.string(), "keeps_limit", 1 << 20);
@@ -1378,14 +1470,35 @@ TEST_F(NewDynamicModuleByConfigTest, RefusedRemovalKeepsTheMemoryLimitOfAResiden
   EXPECT_EQ(1U << 20, findLoadedModule("keeps_limit").value().memory_limit_bytes);
   EXPECT_EQ(1U << 20, enforcedMemoryLimit(*resident->loaded));
 
-  // A later request and its release remove the limit once the module accepts the removal.
+  // A later request sets its own limit on the module, even a looser one, and its release removes
+  // the limit once the module accepts the removal.
   (*set_refuses_removal)(false);
   auto limited =
       newDynamicModuleByConfig(memoryLimitConfig(path.string(), "keeps_limit", 2 << 20), "test");
   ASSERT_OK(limited);
+  EXPECT_EQ(2U << 20, findLoadedModule("keeps_limit").value().memory_limit_bytes);
+  EXPECT_EQ(2U << 20, enforcedMemoryLimit(*resident->loaded));
   limited->loaded.reset();
   EXPECT_EQ(0U, findLoadedModule("keeps_limit").value().memory_limit_bytes);
   EXPECT_EQ(0U, enforcedMemoryLimit(*resident->loaded));
+}
+
+// A holder requests one limit, so a second request fails and its release lifts the first.
+TEST_F(NewDynamicModuleByConfigTest, SecondMemoryLimitOfAHolderFails) {
+  const std::string path = testSharedObjectPath("program_memory_limit", "c");
+  auto unlimited = newDynamicModuleByConfig(memoryLimitConfig(path, "one_request", 0), "test");
+  ASSERT_OK(unlimited);
+  auto limited = newDynamicModuleByConfig(memoryLimitConfig(path, "one_request", 2 << 20), "test");
+  ASSERT_OK(limited);
+  EXPECT_THAT(limited->loaded->setMemoryLimit(1 << 20),
+              HasStatus(absl::StatusCode::kAlreadyExists,
+                        "Failed to set the memory limit of 1048576 bytes: the holder already "
+                        "requests a memory limit of 2097152 bytes"));
+  EXPECT_EQ(2U << 20, findLoadedModule("one_request").value().memory_limit_bytes);
+  EXPECT_EQ(2U << 20, enforcedMemoryLimit(*limited->loaded));
+  limited->loaded.reset();
+  EXPECT_EQ(0U, findLoadedModule("one_request").value().memory_limit_bytes);
+  EXPECT_EQ(0U, enforcedMemoryLimit(*unlimited->loaded));
 }
 
 TEST_F(NewDynamicModuleByConfigTest, StaticModuleMemoryLimit) {
@@ -1394,6 +1507,7 @@ TEST_F(NewDynamicModuleByConfigTest, StaticModuleMemoryLimit) {
   config.mutable_memory_limit_bytes()->set_value(1 << 20);
   auto result = newDynamicModuleByConfig(config, "test_module", context_);
   ASSERT_OK(result);
+  EXPECT_EQ(1U << 20, program_memory_limit_get_limit());
 
   config.mutable_memory_limit_bytes()->set_value(1024);
   EXPECT_THAT(newDynamicModuleByConfig(config, "test_module", context_),
@@ -1402,6 +1516,7 @@ TEST_F(NewDynamicModuleByConfigTest, StaticModuleMemoryLimit) {
   std::optional<LoadedModule> loaded = findLoadedModule("program_memory_limit_static");
   ASSERT_TRUE(loaded.has_value());
   EXPECT_EQ(1U << 20, loaded->memory_limit_bytes);
+  EXPECT_EQ(1U << 20, program_memory_limit_get_limit());
 
   // A statically linked module stays loaded, and its last holder removes the limit.
   result->loaded.reset();
@@ -1411,6 +1526,7 @@ TEST_F(NewDynamicModuleByConfigTest, StaticModuleMemoryLimit) {
   loaded = findLoadedModule("program_memory_limit_static");
   ASSERT_TRUE(loaded.has_value());
   EXPECT_EQ(0U, loaded->memory_limit_bytes);
+  EXPECT_EQ(0U, program_memory_limit_get_limit());
 }
 
 TEST_F(NewDynamicModuleByConfigTest, RemoteCacheHitAppliesMemoryLimit) {
@@ -1429,6 +1545,7 @@ TEST_F(NewDynamicModuleByConfigTest, RemoteCacheHitAppliesMemoryLimit) {
               HasStatusMessage(testing::HasSubstr(
                   "does not export envoy_dynamic_module_on_program_set_memory_limit")));
   EXPECT_EQ(1U, failureCounter(context_.scope(), MemoryLimitErrorStat, "test_module"));
+  EXPECT_EQ(0U, failureCounter(context_.scope(), ModuleLoadErrorStat, "test_module"));
   std::filesystem::remove(cached);
 }
 
@@ -1436,7 +1553,7 @@ TEST_F(NewDynamicModuleByConfigTest, RemoteCacheHitAppliesMemoryLimit) {
 
 TEST(MemoryStatsReporter, ReportsTheMemoryOfEachModuleName) {
   const std::string path = testSharedObjectPath("program_memory_usage", "c");
-  // The registry counts only the refusals after the first load, here 5.
+  // The load opens the object, so every refusal that it reports counts.
   absl::StatusOr<DynamicModulePtr> module = newDynamicModule(path, false, false, "memory_module");
   ASSERT_OK(module);
   setMemoryUsage(**module, true, 1000, 8);
@@ -1449,8 +1566,8 @@ TEST(MemoryStatsReporter, ReportsTheMemoryOfEachModuleName) {
   testing::NiceMock<Event::MockDispatcher> dispatcher;
   auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
   const std::chrono::milliseconds interval(5000);
-  // Once when the reporter starts, and again after each of the six reports below.
-  EXPECT_CALL(*timer, enableTimer(interval, testing::_)).Times(7);
+  // Once when the reporter starts, and again after each of the seven reports below.
+  EXPECT_CALL(*timer, enableTimer(interval, testing::_)).Times(8);
   MemoryStatsReporter reporter(dispatcher, scope, interval);
   EXPECT_EQ(nullptr, TestUtility::findGauge(
                          store, "dynamic_modules.memory.reserved_bytes.module_name.memory_module"));
@@ -1460,9 +1577,11 @@ TEST(MemoryStatsReporter, ReportsTheMemoryOfEachModuleName) {
       store, "dynamic_modules.memory.reserved_bytes.module_name.memory_module");
   ASSERT_NE(nullptr, gauge);
   EXPECT_EQ(1000U, gauge->value());
+  // A hot restart does not add the memory of the parent's modules.
+  EXPECT_EQ(Stats::Gauge::ImportMode::NeverImport, gauge->importMode());
   EXPECT_EQ("dynamic_modules.memory.reserved_bytes", gauge->tagExtractedName());
   EXPECT_THAT(gauge->tags(), testing::ElementsAre(Stats::Tag{"module_name", "memory_module"}));
-  EXPECT_EQ(3U, memoryRefusedAllocations(scope, "memory_module"));
+  EXPECT_EQ(8U, memoryRefusedAllocations(scope, "memory_module"));
   // A module without the hook has no statistics.
   EXPECT_EQ(nullptr,
             TestUtility::findGauge(
@@ -1472,10 +1591,10 @@ TEST(MemoryStatsReporter, ReportsTheMemoryOfEachModuleName) {
   setMemoryUsage(**module, true, 1500, 12);
   timer->invokeCallback();
   EXPECT_EQ(1500U, memoryReservedBytes(scope, "memory_module"));
-  EXPECT_EQ(7U, memoryRefusedAllocations(scope, "memory_module"));
+  EXPECT_EQ(12U, memoryRefusedAllocations(scope, "memory_module"));
 
   // Another object whose name sanitizes the same adds its memory and refusals. A copy of the file
-  // is another object with its own state, which counts its refusals after its load, here 5.
+  // is another object with its own state.
   const std::filesystem::path copy_path =
       TestEnvironment::temporaryPath("program_memory_usage_copy.so");
   std::filesystem::remove(copy_path);
@@ -1486,17 +1605,17 @@ TEST(MemoryStatsReporter, ReportsTheMemoryOfEachModuleName) {
   setMemoryUsage(**copy, true, 500, 7);
   timer->invokeCallback();
   EXPECT_EQ(2000U, memoryReservedBytes(scope, "memory_module"));
-  EXPECT_EQ(9U, memoryRefusedAllocations(scope, "memory_module"));
+  EXPECT_EQ(19U, memoryRefusedAllocations(scope, "memory_module"));
 
   // A module that stops reporting for a while does not count its refusals again.
   setMemoryUsage(**module, false, 0, 0);
   timer->invokeCallback();
   EXPECT_EQ(500U, memoryReservedBytes(scope, "memory_module"));
-  EXPECT_EQ(9U, memoryRefusedAllocations(scope, "memory_module"));
+  EXPECT_EQ(19U, memoryRefusedAllocations(scope, "memory_module"));
   setMemoryUsage(**module, true, 1500, 13);
   timer->invokeCallback();
   EXPECT_EQ(2000U, memoryReservedBytes(scope, "memory_module"));
-  EXPECT_EQ(10U, memoryRefusedAllocations(scope, "memory_module"));
+  EXPECT_EQ(20U, memoryRefusedAllocations(scope, "memory_module"));
 
   // The refusals that an object makes before its last holder releases it count in the next report,
   // and the gauge of a name whose objects are all unloaded goes back to 0.
@@ -1505,16 +1624,22 @@ TEST(MemoryStatsReporter, ReportsTheMemoryOfEachModuleName) {
   copy->reset();
   timer->invokeCallback();
   EXPECT_EQ(0U, gauge->value());
-  EXPECT_EQ(12U, memoryRefusedAllocations(scope, "memory_module"));
+  EXPECT_EQ(22U, memoryRefusedAllocations(scope, "memory_module"));
+  // The refusals of the released objects count once.
+  timer->invokeCallback();
+  EXPECT_EQ(0U, gauge->value());
+  EXPECT_EQ(22U, memoryRefusedAllocations(scope, "memory_module"));
   std::filesystem::remove(copy_path);
 }
 
 // A module that stays loaded after its last holder releases it keeps its refusals, so a later load
 // counts only the refusals after it.
 TEST(MemoryStatsReporter, ResidentModuleCountsOnlyNewRefusals) {
-  // A copy of its own, since do_not_close keeps the module loaded for the rest of the process.
+  // A copy of its own on every run, since do_not_close keeps the module loaded for the rest of
+  // the process, and a later load from the same path reuses it.
+  static int runs = 0;
   const std::filesystem::path path =
-      TestEnvironment::temporaryPath("program_memory_usage_resident.so");
+      TestEnvironment::temporaryPath(absl::StrCat("program_memory_usage_resident_", ++runs, ".so"));
   // A copy that an earlier process left behind is read-only, like the shared object that it copies.
   std::filesystem::remove(path);
   std::filesystem::copy_file(testSharedObjectPath("program_memory_usage", "c"), path);
@@ -1529,26 +1654,28 @@ TEST(MemoryStatsReporter, ResidentModuleCountsOnlyNewRefusals) {
   auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
   MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
   timer->invokeCallback();
-  EXPECT_EQ(5U, memoryRefusedAllocations(scope, "resident_module"));
+  EXPECT_EQ(10U, memoryRefusedAllocations(scope, "resident_module"));
 
   // The module stays loaded, so the next load reuses it with its refusals.
   module->reset();
   module = newDynamicModule(path, /*do_not_close=*/true, false, "resident_module");
   ASSERT_OK(module);
   timer->invokeCallback();
-  EXPECT_EQ(5U, memoryRefusedAllocations(scope, "resident_module"));
+  EXPECT_EQ(10U, memoryRefusedAllocations(scope, "resident_module"));
 
   setMemoryUsage(**module, true, 100, 12);
   timer->invokeCallback();
-  EXPECT_EQ(7U, memoryRefusedAllocations(scope, "resident_module"));
+  EXPECT_EQ(12U, memoryRefusedAllocations(scope, "resident_module"));
 }
 
 // A module that stops reporting before a later load reuses it gets its baseline from its first
 // report after that load, so the refusals that it made earlier are not counted again.
 TEST(MemoryStatsReporter, BaselineOfAModuleThatReportsNothingAtItsLoadIsItsFirstReport) {
-  // A copy of its own, since do_not_close keeps the module loaded for the rest of the process.
-  const std::filesystem::path path =
-      TestEnvironment::temporaryPath("program_memory_usage_resident_untracked.so");
+  // A copy of its own on every run, since do_not_close keeps the module loaded for the rest of
+  // the process, and a later load from the same path reuses it.
+  static int runs = 0;
+  const std::filesystem::path path = TestEnvironment::temporaryPath(
+      absl::StrCat("program_memory_usage_resident_untracked_", ++runs, ".so"));
   // A copy that an earlier process left behind is read-only, like the shared object that it copies.
   std::filesystem::remove(path);
   std::filesystem::copy_file(testSharedObjectPath("program_memory_usage", "c"), path);
@@ -1563,7 +1690,7 @@ TEST(MemoryStatsReporter, BaselineOfAModuleThatReportsNothingAtItsLoadIsItsFirst
   auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
   MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
   timer->invokeCallback();
-  EXPECT_EQ(5U, memoryRefusedAllocations(scope, "untracked_module"));
+  EXPECT_EQ(10U, memoryRefusedAllocations(scope, "untracked_module"));
 
   // The module reports nothing when the next load reuses it.
   setMemoryUsage(**module, false, 100, 10);
@@ -1572,11 +1699,55 @@ TEST(MemoryStatsReporter, BaselineOfAModuleThatReportsNothingAtItsLoadIsItsFirst
   ASSERT_OK(module);
   setMemoryUsage(**module, true, 100, 12);
   timer->invokeCallback();
-  EXPECT_EQ(5U, memoryRefusedAllocations(scope, "untracked_module"));
+  EXPECT_EQ(10U, memoryRefusedAllocations(scope, "untracked_module"));
 
   setMemoryUsage(**module, true, 100, 14);
   timer->invokeCallback();
-  EXPECT_EQ(7U, memoryRefusedAllocations(scope, "untracked_module"));
+  EXPECT_EQ(12U, memoryRefusedAllocations(scope, "untracked_module"));
+}
+
+// An object that its load opened counts every refusal that it reports, also when it reports nothing
+// at its load, as a Rust module does until its first allocation.
+TEST(MemoryStatsReporter, OpenedModuleThatReportsNothingAtItsLoadCountsEveryRefusal) {
+  absl::StatusOr<DynamicModulePtr> module =
+      newDynamicModule(testSharedObjectPath("program_memory_usage_untracked", "c"), false, false,
+                       "opened_untracked_module");
+  ASSERT_OK(module);
+  setMemoryUsage(**module, true, 100, 3);
+
+  Stats::IsolatedStoreImpl store;
+  Stats::Scope& scope = *store.rootScope();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
+  timer->invokeCallback();
+  EXPECT_EQ(3U, memoryRefusedAllocations(scope, "opened_untracked_module"));
+
+  setMemoryUsage(**module, true, 100, 4);
+  timer->invokeCallback();
+  EXPECT_EQ(4U, memoryRefusedAllocations(scope, "opened_untracked_module"));
+}
+
+// A static module runs its program init at every load, so its first report after a load is the
+// baseline, and the refusals that it reported earlier do not count.
+TEST(MemoryStatsReporter, StaticModuleCountsOnlyRefusalsAfterItsFirstReport) {
+  set_memory_usage(true, 1234, 5);
+  absl::StatusOr<DynamicModulePtr> module = newStaticModule("program_memory_usage_static");
+  ASSERT_OK(module);
+
+  Stats::IsolatedStoreImpl store;
+  Stats::Scope& scope = *store.rootScope();
+  testing::NiceMock<Event::MockDispatcher> dispatcher;
+  auto* timer = new testing::NiceMock<Event::MockTimer>(&dispatcher);
+  MemoryStatsReporter reporter(dispatcher, scope, std::chrono::milliseconds(5000));
+  timer->invokeCallback();
+  EXPECT_EQ(0U, memoryRefusedAllocations(scope, "program_memory_usage_static"));
+
+  // The helpers of a static test module keep their names, since only its event hooks get the
+  // prefix of the module.
+  add_refused_allocations(2);
+  timer->invokeCallback();
+  EXPECT_EQ(2U, memoryRefusedAllocations(scope, "program_memory_usage_static"));
 }
 
 // The refusals that a server did not report do not reach the next server of the process.
@@ -1641,7 +1812,9 @@ TEST(MemoryStatsReporter, ReportsWhileHoldersReleaseOnOtherThreads) {
   }
   timer->invokeCallback();
   EXPECT_FALSE(findLoadedModule("concurrent_module").has_value());
-  EXPECT_EQ(holders * refusals_per_holder, memoryRefusedAllocations(scope, "concurrent_module"));
+  // The module reports 5 refusals from its load, which count too.
+  EXPECT_EQ(5 + holders * refusals_per_holder,
+            memoryRefusedAllocations(scope, "concurrent_module"));
 }
 
 // A load without a server factory context starts the reporter from the server context of the
@@ -1656,6 +1829,19 @@ TEST(MemoryStatsReporter, LoadWithoutContextStartsFromTheServerContextOfTheProce
   ASSERT_OK(newDynamicModuleByConfig(config, "resource_monitor"));
 }
 
+// The server context of the process is set only on the main thread, so a load without a context
+// on another thread, such as a worker, starts nothing.
+TEST(MemoryStatsReporter, LoadWithoutContextOnAnotherThreadStartsNothing) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ScopedThreadLocalServerContextSetter server_context_setter(context);
+  EXPECT_CALL(context.dispatcher_, createTimer_(testing::_)).Times(0);
+  ProtoDynamicModuleConfig config;
+  config.mutable_module()->mutable_local()->set_filename(testSharedObjectPath("no_op", "c"));
+  Thread::ThreadPtr thread = Thread::threadFactoryForTest().createThread(
+      [&config] { ASSERT_OK(newDynamicModuleByConfig(config, "dns_resolver")); });
+  thread->join();
+}
+
 // A load can start the reporter before the server creates its stats configuration.
 TEST(MemoryStatsReporter, StartsOncePerServer) {
   testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
@@ -1666,8 +1852,6 @@ TEST(MemoryStatsReporter, StartsOncePerServer) {
   MemoryStatsReporter::startIfNeeded(context);
   EXPECT_CALL(context.dispatcher_, createTimer_(testing::_)).Times(0);
   MemoryStatsReporter::startIfNeeded(context);
-  // A load without a factory context starts nothing.
-  MemoryStatsReporter::startIfNeeded(std::nullopt);
 }
 
 // A statically linked module and a shared object loaded under its name share the statistics of the
@@ -1717,7 +1901,7 @@ TEST(MemoryStatsReporter, ReportsTheLimitOfAModuleWithoutMemoryUsage) {
   static const int fake_object = 0;
   const void* handle = &fake_object;
   fake_memory_limit_hook = FakeMemoryLimitHook{};
-  registerLoadedModule(handle, "", "fake_limit_only", nullptr);
+  registerLoadedModule(handle, "", "fake_limit_only", nullptr, /*newly_loaded=*/false);
   ASSERT_TRUE(requestLoadedModuleMemoryLimit(handle, "", fakeSetMemoryLimit, 1 << 20));
 
   Stats::IsolatedStoreImpl store;
@@ -1732,6 +1916,9 @@ TEST(MemoryStatsReporter, ReportsTheLimitOfAModuleWithoutMemoryUsage) {
   EXPECT_EQ(nullptr,
             TestUtility::findGauge(
                 store, "dynamic_modules.memory.reserved_bytes.module_name.fake_limit_only"));
+  EXPECT_EQ(nullptr,
+            TestUtility::findCounter(
+                store, "dynamic_modules.memory.refused_allocations.module_name.fake_limit_only"));
 
   releaseLoadedModuleMemoryLimit(handle, "", 1 << 20);
   unregisterLoadedModule(handle, "");

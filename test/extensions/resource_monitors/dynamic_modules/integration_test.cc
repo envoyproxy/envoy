@@ -2,7 +2,11 @@
 
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/overload/v3/overload.pb.h"
+#include "envoy/extensions/dynamic_modules/v3/dynamic_modules.pb.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
+
+#include "source/extensions/dynamic_modules/dynamic_modules.h"
+#include "source/extensions/dynamic_modules/module_registry.h"
 
 #include "test/integration/http_integration.h"
 #include "test/integration/utility.h"
@@ -267,10 +271,33 @@ TEST_P(DynamicModuleResourceMonitorIntegrationTest, RefusesMemoryBeyondHardLimit
   test_server_->waitForGauge("overload.dynamic_module_monitor.pressure", Lt(10));
 }
 
-// Runs after RefusesMemoryBeyondHardLimit in the order of this file. The module stays loaded
-// between the tests of this binary, and Envoy removed the hard limit of that test when its server
-// released the configurations that requested it, so the module retains more than that limit.
+// The module stays loaded between the tests of this binary, so a hard limit would outlive the
+// configuration that requested it unless Envoy removed it. This test loads the module with a
+// configuration that requests one and releases it before its server starts, and the module then
+// retains more than that limit.
 TEST_P(DynamicModuleResourceMonitorIntegrationTest, RemovesTheHardLimitWithItsConfigurations) {
+  const auto applied_limit = []() -> uint64_t {
+    for (const Extensions::DynamicModules::LoadedModule& module :
+         Extensions::DynamicModules::loadedModules()) {
+      if (module.name == "memory_tracking_integration_test") {
+        return module.memory_limit_bytes;
+      }
+    }
+    return 0;
+  };
+  envoy::extensions::dynamic_modules::v3::DynamicModuleConfig config;
+  config.set_name("memory_tracking_integration_test");
+  config.set_do_not_close(true);
+  {
+    // No earlier server of this binary left a limit on the module.
+    auto unlimited = Extensions::DynamicModules::newDynamicModuleByConfig(config, "test");
+    ASSERT_TRUE(unlimited.ok()) << unlimited.status();
+    EXPECT_EQ(0U, applied_limit());
+    config.mutable_memory_limit_bytes()->set_value(2097152);
+    auto limited = Extensions::DynamicModules::newDynamicModuleByConfig(config, "test");
+    ASSERT_TRUE(limited.ok()) << limited.status();
+    EXPECT_EQ(2097152U, applied_limit());
+  }
   initializeMemoryMonitor("memory_tracking_integration_test", "1048576");
   test_server_->waitForGauge(MemoryLimitBytesStat, Eq(0));
 
