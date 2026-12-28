@@ -1126,6 +1126,29 @@ TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectResponseBridgesDownstream) 
   EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
 }
 
+TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectResponseResetDuringBridgeSkipsDecodeHeaders) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
+
+  negotiateWebTransport();
+  EXPECT_NE(writeWebTransportConnect(), nullptr);
+
+  NiceMock<Http::MockWebTransportSession> downstream_session;
+  NiceMock<Http::MockRawWebTransportSession> downstream_raw;
+  ON_CALL(downstream_session, rawWebTransportSession())
+      .WillByDefault(testing::Return(&downstream_raw));
+  EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
+  EXPECT_CALL(downstream_session, setWebTransportVisitor(_))
+      .WillOnce([this](std::unique_ptr<webtransport::SessionVisitor>) {
+        quic_stream_->resetStream(Http::StreamResetReason::LocalReset);
+      });
+
+  EXPECT_CALL(stream_decoder_, downstreamWebTransportSession())
+      .WillOnce(testing::Return(OptRef<Http::WebTransportSession>(downstream_session)));
+  EXPECT_CALL(stream_decoder_, decodeHeaders_(_, _)).Times(0);
+  receiveWebTransportResponse("200");
+}
+
 #endif
 
 TEST_F(EnvoyQuicClientStreamTest, InconsistentContentLengthHeadersOnly) {
