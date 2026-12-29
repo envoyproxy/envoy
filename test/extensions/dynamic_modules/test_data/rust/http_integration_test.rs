@@ -51,6 +51,11 @@ fn new_http_filter_config_fn<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
     "continue_replay_stops_again" => Some(Box::new(ContinueReplayStopsAgainConfig {})),
     "inject_body_after_headers" => Some(Box::new(InjectBodyAfterHeadersConfig {})),
     "inject_held_body" => Some(Box::new(InjectHeldBodyConfig {})),
+    "paced_inject" => Some(Box::new(PacedInjectConfig {
+      // Asks for the upstream watermark hooks only when the filter config says so.
+      upstream_watermark: config == b"enable_upstream_watermark"
+        && envoy_filter_config.enable_upstream_watermark(),
+    })),
     "span_across_callbacks" => Some(Box::new(SpanAcrossCallbacksConfig {})),
     "fake_external_cache" => Some(Box::new(FakeExternalCachingFilterConfig {})),
     "stats_callbacks" => {
@@ -1613,6 +1618,160 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for InjectHeldBodyFilter {
 
   fn on_scheduled(&self, envoy_filter: &mut EHF, _event_id: u64) {
     envoy_filter.inject_request_data(&self.held.borrow(), true);
+  }
+}
+
+/// The size and count of the chunks the paced_inject filter gives a header-only request as a body.
+const PACED_INJECT_CHUNK_SIZE: usize = 16 * 1024;
+const PACED_INJECT_CHUNKS: usize = 64;
+/// How long the paced_inject filter waits after the request headers before its first chunk.
+const PACED_INJECT_START_DELAY: Duration = Duration::from_millis(300);
+
+/// Chunk `index` of the paced_inject filter's body, one letter repeated, so the test can check
+/// the order.
+fn paced_inject_chunk(index: usize) -> Vec<u8> {
+  vec![b'a' + (index % 26) as u8; PACED_INJECT_CHUNK_SIZE]
+}
+
+struct PacedInjectConfig {
+  upstream_watermark: bool,
+}
+
+impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for PacedInjectConfig {
+  fn new_http_filter(&self, _envoy: &mut EHF) -> Box<dyn HttpFilter<EHF>> {
+    Box::new(PacedInjectFilter {
+      upstream_watermark: self.upstream_watermark,
+      scheduler: RefCell::new(None),
+      injected: Cell::new(0),
+      above_high_watermark: Cell::new(0),
+      high_calls: Cell::new(0),
+      low_calls: Cell::new(0),
+      injected_at_first_high: Cell::new(None),
+      injected_at_first_low: Cell::new(None),
+      start_thread: RefCell::new(None),
+    })
+  }
+}
+
+/// This gives a header-only request a body of PACED_INJECT_CHUNKS chunks, which it injects from
+/// scheduled events. Its headers hook returns ContinueAndDontEndStream, and each event injects
+/// chunks until the body ends or the upstream goes over its high watermark. After the low
+/// watermark it resumes from a new event, since an injection from inside a hook is dropped. The
+/// response headers carry the calls the upstream watermark hooks saw and the chunks it had injected
+/// at the first high and the first low watermark, which are equal when it paused between them.
+struct PacedInjectFilter {
+  upstream_watermark: bool,
+  scheduler: RefCell<Option<Box<dyn EnvoyHttpFilterScheduler>>>,
+  injected: Cell<usize>,
+  above_high_watermark: Cell<u32>,
+  high_calls: Cell<u32>,
+  low_calls: Cell<u32>,
+  injected_at_first_high: Cell<Option<usize>>,
+  injected_at_first_low: Cell<Option<usize>>,
+  start_thread: RefCell<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for PacedInjectFilter {
+  fn drop(&mut self) {
+    if let Some(thread) = self.start_thread.borrow_mut().take() {
+      thread.join().unwrap();
+    }
+  }
+}
+
+impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for PacedInjectFilter {
+  fn on_request_headers(
+    &self,
+    envoy_filter: &mut EHF,
+    end_of_stream: bool,
+  ) -> envoy_dynamic_module_type_on_http_filter_request_headers_status {
+    if !end_of_stream {
+      return envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue;
+    }
+    // The first chunk waits PACED_INJECT_START_DELAY, which gives the test time to stop the
+    // upstream from reading before the body starts.
+    let start = envoy_filter.new_scheduler();
+    *self.start_thread.borrow_mut() = Some(std::thread::spawn(move || {
+      std::thread::sleep(PACED_INJECT_START_DELAY);
+      start.commit(0);
+    }));
+    let scheduler: Box<dyn EnvoyHttpFilterScheduler> = Box::new(envoy_filter.new_scheduler());
+    *self.scheduler.borrow_mut() = Some(scheduler);
+    envoy_dynamic_module_type_on_http_filter_request_headers_status::ContinueAndDontEndStream
+  }
+
+  fn on_scheduled(&self, envoy_filter: &mut EHF, _event_id: u64) {
+    while self.injected.get() < PACED_INJECT_CHUNKS {
+      // The high watermark hook can run inside an injection, so this checks it before each one.
+      // The low watermark hook schedules the next event.
+      if self.above_high_watermark.get() > 0 {
+        return;
+      }
+      let index = self.injected.get();
+      // Counted before the call, since the high watermark hook runs inside the injection that
+      // takes the upstream over its high watermark.
+      self.injected.set(index + 1);
+      if !envoy_filter
+        .inject_request_data(&paced_inject_chunk(index), index + 1 == PACED_INJECT_CHUNKS)
+      {
+        self.injected.set(index);
+        return;
+      }
+    }
+  }
+
+  fn on_upstream_above_write_buffer_high_watermark(&self, _envoy_filter: &mut EHF) {
+    self
+      .above_high_watermark
+      .set(self.above_high_watermark.get() + 1);
+    self.high_calls.set(self.high_calls.get() + 1);
+    if self.injected_at_first_high.get().is_none() {
+      self.injected_at_first_high.set(Some(self.injected.get()));
+    }
+  }
+
+  fn on_upstream_below_write_buffer_low_watermark(&self, _envoy_filter: &mut EHF) {
+    self.low_calls.set(self.low_calls.get() + 1);
+    if self.injected_at_first_low.get().is_none() {
+      self.injected_at_first_low.set(Some(self.injected.get()));
+    }
+    let above = self.above_high_watermark.get().saturating_sub(1);
+    self.above_high_watermark.set(above);
+    if above == 0 && self.injected.get() < PACED_INJECT_CHUNKS {
+      if let Some(scheduler) = self.scheduler.borrow().as_ref() {
+        scheduler.commit(0);
+      }
+    }
+  }
+
+  fn on_response_headers(
+    &self,
+    envoy_filter: &mut EHF,
+    _end_of_stream: bool,
+  ) -> envoy_dynamic_module_type_on_http_filter_response_headers_status {
+    envoy_filter.set_response_header(
+      "x-upstream-watermark-enabled",
+      self.upstream_watermark.to_string().as_bytes(),
+    );
+    envoy_filter.set_response_header(
+      "x-upstream-high-calls",
+      self.high_calls.get().to_string().as_bytes(),
+    );
+    envoy_filter.set_response_header(
+      "x-upstream-low-calls",
+      self.low_calls.get().to_string().as_bytes(),
+    );
+    let at_first_high = self
+      .injected_at_first_high
+      .get()
+      .map_or_else(|| "none".to_string(), |n| n.to_string());
+    envoy_filter.set_response_header("x-injected-at-first-high", at_first_high.as_bytes());
+    let at_first_low = self
+      .injected_at_first_low
+      .get()
+      .map_or_else(|| "none".to_string(), |n| n.to_string());
+    envoy_filter.set_response_header("x-injected-at-first-low", at_first_low.as_bytes());
+    envoy_dynamic_module_type_on_http_filter_response_headers_status::Continue
   }
 }
 

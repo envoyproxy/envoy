@@ -203,6 +203,34 @@ bool DynamicModuleHttpFilterConfig::disableHooks(uint64_t hooks) {
   return true;
 }
 
+bool DynamicModuleHttpFilterConfig::enableUpstreamWatermark() {
+  // The factory reads the request once on the main thread, so a call from another thread would race
+  // it.
+  if (!Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark must "
+                 "be called on the main thread");
+    return false;
+  }
+  // The same freeze as ``disableHooks``, since the factory applies both once the module's
+  // ``config_new`` hook returns.
+  if (hook_disabling_frozen_.load(std::memory_order_acquire)) {
+    ENVOY_LOG(error,
+              "dynamic module http filter config '{}' can only enable the upstream watermark hooks "
+              "while it is created",
+              filter_name_);
+    return false;
+  }
+  if (!upstream_watermark_hooks_exported_) {
+    ENVOY_LOG(error,
+              "dynamic module http filter config '{}' asks for the upstream watermark hooks, which "
+              "the module does not both export",
+              filter_name_);
+    return false;
+  }
+  upstream_watermark_enabled_ = true;
+  return true;
+}
+
 bool DynamicModuleHttpFilterConfig::setRejectionMessage(absl::string_view message) {
   // The factory reads the message once on the main thread, so a call from another thread would
   // race it.
@@ -427,6 +455,14 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
   auto on_local_reply = dynamic_module->getFunctionPointer<OnHttpFilterLocalReplyType>(
       "envoy_dynamic_module_on_http_filter_local_reply");
 
+  // Optional, and called only for a configuration that enables them.
+  auto on_upstream_above_write_buffer_high_watermark =
+      dynamic_module->getFunctionPointer<OnHttpFilterUpstreamAboveWriteBufferHighWatermark>(
+          "envoy_dynamic_module_on_http_filter_upstream_above_write_buffer_high_watermark");
+  auto on_upstream_below_write_buffer_low_watermark =
+      dynamic_module->getFunctionPointer<OnHttpFilterUpstreamBelowWriteBufferLowWatermark>(
+          "envoy_dynamic_module_on_http_filter_upstream_below_write_buffer_low_watermark");
+
   auto config = DynamicModuleHttpFilterConfigSharedPtr(
       new DynamicModuleHttpFilterConfig(filter_name, filter_config, metrics_namespace,
                                         std::move(dynamic_module), stats_scope, context,
@@ -435,6 +471,9 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
         deleteOnMainThread(config, config->main_thread_dispatcher_);
       });
   config->scheduler_target_->initialize(config->main_thread_dispatcher_, config);
+  // Read by enableUpstreamWatermark(), which the module can call from the constructor below.
+  config->upstream_watermark_hooks_exported_ = on_upstream_above_write_buffer_high_watermark.ok() &&
+                                               on_upstream_below_write_buffer_low_watermark.ok();
 
   const void* filter_config_envoy_ptr = (*constructor.value())(
       static_cast<void*>(config.get()), {filter_name.data(), filter_name.size()},
@@ -508,6 +547,17 @@ absl::StatusOr<DynamicModuleHttpFilterConfigSharedPtr> newDynamicModuleHttpFilte
       on_downstream_below_write_buffer_low_watermark.value();
   if (on_local_reply.ok()) {
     config->on_http_filter_local_reply_ = on_local_reply.value();
+  }
+  if (config->upstream_watermark_enabled_) {
+    // Once per configuration load, as for disabled hooks, so an operator can see which filters
+    // pause on upstream back-pressure.
+    ENVOY_LOG_TO_LOGGER(
+        Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules), info,
+        "dynamic module http filter config '{}' enables the upstream watermark hooks", filter_name);
+    config->on_http_filter_upstream_above_write_buffer_high_watermark_ =
+        on_upstream_above_write_buffer_high_watermark.value();
+    config->on_http_filter_upstream_below_write_buffer_low_watermark_ =
+        on_upstream_below_write_buffer_low_watermark.value();
   }
   const uint64_t disabled_hooks = config->disabled_hooks_;
   if (disabled_hooks != 0) {

@@ -129,6 +129,16 @@ public:
   void onAboveWriteBufferHighWatermark() override;
   void onBelowWriteBufferLowWatermark() override;
 
+  // The upstream watermark callbacks, which reach the module only when its configuration enabled
+  // the upstream watermark hooks.
+  void onUpstreamAboveWriteBufferHighWatermark();
+  void onUpstreamBelowWriteBufferLowWatermark();
+
+  // Test-only accessor for the callbacks the filter registers for upstream watermarks.
+  Http::UpstreamWatermarkCallbacks& upstreamWatermarkCallbacksForTest() {
+    return upstream_watermark_callbacks_;
+  }
+
   void sendLocalReply(Code code, absl::string_view body,
                       std::function<void(ResponseHeaderMap& headers)> modify_headers,
                       const std::optional<Grpc::Status::GrpcStatus> grpc_status,
@@ -343,11 +353,29 @@ private:
   void reportHttpStreamReset(uint64_t stream_id);
 
   /**
-   * Registers this filter for downstream watermark callbacks once both decoder callbacks have been
-   * set and the in-module filter has been constructed. Idempotent; safe to call from either
-   * entry point regardless of which runs first.
+   * Registers this filter for downstream watermark callbacks, and for upstream ones when the
+   * configuration enabled the upstream watermark hooks, once both decoder callbacks have been set
+   * and the in-module filter has been constructed. Idempotent; safe to call from either entry point
+   * regardless of which runs first.
    */
   void maybeRegisterDownstreamWatermarkCallbacks();
+
+  // Forwards the upstream watermark callbacks to the filter. It is a separate object because
+  // Http::UpstreamWatermarkCallbacks has the same method names as the
+  // Http::DownstreamWatermarkCallbacks the filter implements.
+  class UpstreamWatermarkCallbacksImpl : public Http::UpstreamWatermarkCallbacks {
+  public:
+    explicit UpstreamWatermarkCallbacksImpl(DynamicModuleHttpFilter& filter) : filter_(filter) {}
+    void onAboveWriteBufferHighWatermark() override {
+      filter_.onUpstreamAboveWriteBufferHighWatermark();
+    }
+    void onBelowWriteBufferLowWatermark() override {
+      filter_.onUpstreamBelowWriteBufferLowWatermark();
+    }
+
+  private:
+    DynamicModuleHttpFilter& filter_;
+  };
 
   // RAII guard placed at each filter manager callback that calls the module: the decode and encode
   // headers, data and trailers callbacks and the watermark callbacks. The filter manager is
@@ -442,6 +470,10 @@ private:
   // Also gates the paired remove in onDestroy(), because removeDownstreamWatermarkCallbacks()
   // asserts that the callback was previously added.
   bool downstream_watermark_callbacks_registered_ = false;
+  UpstreamWatermarkCallbacksImpl upstream_watermark_callbacks_{*this};
+  // Tracks whether addUpstreamWatermarkCallbacks() has been invoked on decoder_callbacks_, for the
+  // same reason as downstream_watermark_callbacks_registered_.
+  bool upstream_watermark_callbacks_registered_ = false;
 
   // Worker dispatcher published at callback-init, cleared on destroy. Read via `dispatcher()`.
   std::atomic<Event::Dispatcher*> cached_dispatcher_{nullptr};

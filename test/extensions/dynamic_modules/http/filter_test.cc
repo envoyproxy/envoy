@@ -784,6 +784,225 @@ TEST_F(DynamicModuleHttpDisabledHooksTest, EarlierGuardsWinOverDisabledHooks) {
   }
 }
 
+// Tests of envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark. The
+// http_upstream_watermark module enables the upstream watermark hooks for each `enable` in its
+// filter config and counts the calls Envoy makes into them.
+class DynamicModuleHttpUpstreamWatermarkTest : public testing::Test {
+public:
+  template <typename T>
+  static T moduleFunction(const DynamicModulePtr& module, const std::string& name) {
+    auto function = module->getFunctionPointer<T>(name);
+    RELEASE_ASSERT(function.ok(), std::string(function.status().message()));
+    return function.value();
+  }
+
+  DynamicModuleHttpFilterConfigSharedPtr newConfig(const std::string& module_name,
+                                                   const std::string& filter_config) {
+    auto dynamic_module = newDynamicModule(testSharedObjectPath(module_name, "c"), false);
+    RELEASE_ASSERT(dynamic_module.ok(), std::string(dynamic_module.status().message()));
+    if (module_name == "http_upstream_watermark" ||
+        module_name == "http_upstream_watermark_high_only") {
+      high_calls_ = moduleFunction<uint64_t (*)()>(dynamic_module.value(),
+                                                   "http_upstream_watermark_high_calls");
+      low_calls_ = moduleFunction<uint64_t (*)()>(dynamic_module.value(),
+                                                  "http_upstream_watermark_low_calls");
+      last_enable_result_ = moduleFunction<bool (*)()>(
+          dynamic_module.value(), "http_upstream_watermark_last_enable_result");
+    }
+    auto config = newDynamicModuleHttpFilterConfig(
+        "upstream_watermark", filter_config, DefaultMetricsNamespace, false,
+        std::move(dynamic_module.value()), *stats_store_.createScope(""), context_);
+    RELEASE_ASSERT(config.ok(), std::string(config.status().message()));
+    return config.value();
+  }
+
+  static void expectNoUpstreamHooks(const DynamicModuleHttpFilterConfig& config) {
+    EXPECT_EQ(nullptr, config.on_http_filter_upstream_above_write_buffer_high_watermark_);
+    EXPECT_EQ(nullptr, config.on_http_filter_upstream_below_write_buffer_low_watermark_);
+  }
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+  Stats::IsolatedStoreImpl stats_store_;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
+  uint64_t (*high_calls_)() = nullptr;
+  uint64_t (*low_calls_)() = nullptr;
+  bool (*last_enable_result_)() = nullptr;
+};
+
+// A filter of an enabling configuration subscribes once the in-module filter exists, the hooks
+// reach the module, and the filter unsubscribes when it is destroyed. The inject tests below show
+// that an injection from inside the hooks is dropped.
+TEST_F(DynamicModuleHttpUpstreamWatermarkTest, EnabledHooksReachTheModule) {
+  DynamicModuleHttpFilterConfigSharedPtr config;
+  EXPECT_LOG_CONTAINS(
+      "info",
+      "dynamic module http filter config 'upstream_watermark' enables the upstream watermark hooks",
+      config = newConfig("http_upstream_watermark", "enable"));
+  EXPECT_TRUE(last_enable_result_());
+  EXPECT_NE(nullptr, config->on_http_filter_upstream_above_write_buffer_high_watermark_);
+  EXPECT_NE(nullptr, config->on_http_filter_upstream_below_write_buffer_low_watermark_);
+
+  auto filter = std::make_shared<DynamicModuleHttpFilter>(config, stats_store_.symbolTable(), 0);
+  EXPECT_CALL(decoder_callbacks_, addUpstreamWatermarkCallbacks(_)).Times(0);
+  filter->setDecoderFilterCallbacks(decoder_callbacks_);
+  filter->setEncoderFilterCallbacks(encoder_callbacks_);
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+
+  Http::UpstreamWatermarkCallbacks& callbacks = filter->upstreamWatermarkCallbacksForTest();
+  EXPECT_CALL(decoder_callbacks_, addUpstreamWatermarkCallbacks(testing::Ref(callbacks)));
+  filter->initializeInModuleFilter();
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+
+  const uint64_t high = high_calls_();
+  const uint64_t low = low_calls_();
+  callbacks.onAboveWriteBufferHighWatermark();
+  EXPECT_EQ(high + 1, high_calls_());
+  callbacks.onBelowWriteBufferLowWatermark();
+  EXPECT_EQ(low + 1, low_calls_());
+
+  EXPECT_CALL(decoder_callbacks_, removeUpstreamWatermarkCallbacks(testing::Ref(callbacks)));
+  filter->onDestroy();
+}
+
+// The subscription replays an outstanding high watermark from inside the add, which reaches the
+// module only after the in-module filter exists, as with the downstream callbacks.
+TEST_F(DynamicModuleHttpUpstreamWatermarkTest, SubscriptionReplaysAnOutstandingHighWatermark) {
+  auto config = newConfig("http_upstream_watermark", "enable");
+  auto filter = std::make_shared<DynamicModuleHttpFilter>(config, stats_store_.symbolTable(), 0);
+  filter->initializeInModuleFilter();
+  const uint64_t high = high_calls_();
+  EXPECT_CALL(decoder_callbacks_, addUpstreamWatermarkCallbacks(_))
+      .WillOnce([](Http::UpstreamWatermarkCallbacks& callbacks) {
+        callbacks.onAboveWriteBufferHighWatermark();
+      });
+  filter->setDecoderFilterCallbacks(decoder_callbacks_);
+  EXPECT_EQ(high + 1, high_calls_());
+  EXPECT_CALL(decoder_callbacks_, removeUpstreamWatermarkCallbacks(_));
+  filter->onDestroy();
+}
+
+// The downstream add replays an outstanding high watermark into the module, which can end the
+// stream from that hook and so destroy the filter inside the add. The filter then subscribes to
+// nothing more, rather than reading the decoder callbacks the destroy cleared.
+TEST_F(DynamicModuleHttpUpstreamWatermarkTest,
+       FilterDestroyedInTheDownstreamReplayDoesNotSubscribe) {
+  auto config = newConfig("http_upstream_watermark", "enable");
+  auto filter = std::make_shared<DynamicModuleHttpFilter>(config, stats_store_.symbolTable(), 0);
+  filter->setEncoderFilterCallbacks(encoder_callbacks_);
+  filter->initializeInModuleFilter();
+  EXPECT_CALL(decoder_callbacks_, addDownstreamWatermarkCallbacks(testing::Ref(*filter)))
+      .WillOnce([&filter](Http::DownstreamWatermarkCallbacks&) { filter->onDestroy(); });
+  // The destroy inside the add removes the downstream callbacks the add registered.
+  EXPECT_CALL(decoder_callbacks_, removeDownstreamWatermarkCallbacks(testing::Ref(*filter)));
+  EXPECT_CALL(decoder_callbacks_, addUpstreamWatermarkCallbacks(_)).Times(0);
+  EXPECT_CALL(decoder_callbacks_, removeUpstreamWatermarkCallbacks(_)).Times(0);
+  filter->setDecoderFilterCallbacks(decoder_callbacks_);
+}
+
+// The upstream add replays an outstanding high watermark into the module, which can end the stream
+// from that hook and so destroy the filter inside the add. The destroy then removes the upstream
+// callbacks the add registered, so no later low watermark reaches the destroyed filter.
+TEST_F(DynamicModuleHttpUpstreamWatermarkTest, FilterDestroyedInTheUpstreamReplayUnsubscribes) {
+  auto config = newConfig("http_upstream_watermark", "enable");
+  auto filter = std::make_shared<DynamicModuleHttpFilter>(config, stats_store_.symbolTable(), 0);
+  filter->setEncoderFilterCallbacks(encoder_callbacks_);
+  filter->initializeInModuleFilter();
+  Http::UpstreamWatermarkCallbacks& callbacks = filter->upstreamWatermarkCallbacksForTest();
+  EXPECT_CALL(decoder_callbacks_, addUpstreamWatermarkCallbacks(testing::Ref(callbacks)))
+      .WillOnce([&filter](Http::UpstreamWatermarkCallbacks&) { filter->onDestroy(); });
+  EXPECT_CALL(decoder_callbacks_, removeUpstreamWatermarkCallbacks(testing::Ref(callbacks)));
+  filter->setDecoderFilterCallbacks(decoder_callbacks_);
+  testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+  // A watermark from a list that still held the entry reaches no module filter.
+  const uint64_t high = high_calls_();
+  const uint64_t low = low_calls_();
+  callbacks.onAboveWriteBufferHighWatermark();
+  callbacks.onBelowWriteBufferLowWatermark();
+  EXPECT_EQ(high, high_calls_());
+  EXPECT_EQ(low, low_calls_());
+}
+
+// A second call while the configuration is created changes nothing and still returns true.
+TEST_F(DynamicModuleHttpUpstreamWatermarkTest, SecondCallStillEnables) {
+  auto config = newConfig("http_upstream_watermark", "enable,enable");
+  EXPECT_TRUE(last_enable_result_());
+  EXPECT_NE(nullptr, config->on_http_filter_upstream_above_write_buffer_high_watermark_);
+}
+
+// A configuration that does not enable the hooks never subscribes, even when its module exports
+// them, so its streams are as they were before the hooks existed.
+TEST_F(DynamicModuleHttpUpstreamWatermarkTest, ConfigurationThatDoesNotEnableNeverSubscribes) {
+  for (const char* module_name : {"http_upstream_watermark", "no_op", "no_op_no_optional_abi"}) {
+    SCOPED_TRACE(module_name);
+    auto config = newConfig(module_name, "");
+    expectNoUpstreamHooks(*config);
+    auto filter = std::make_shared<DynamicModuleHttpFilter>(config, stats_store_.symbolTable(), 0);
+    EXPECT_CALL(decoder_callbacks_, addUpstreamWatermarkCallbacks(_)).Times(0);
+    EXPECT_CALL(decoder_callbacks_, removeUpstreamWatermarkCallbacks(_)).Times(0);
+    filter->setDecoderFilterCallbacks(decoder_callbacks_);
+    filter->setEncoderFilterCallbacks(encoder_callbacks_);
+    filter->initializeInModuleFilter();
+    filter->onDestroy();
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+  }
+}
+
+// Once the configuration is created, a call enables nothing, so no worker sees its hooks change.
+TEST_F(DynamicModuleHttpUpstreamWatermarkTest, CallAfterTheConfigurationIsCreatedEnablesNothing) {
+  auto config = newConfig("http_upstream_watermark", "");
+  EXPECT_LOG_CONTAINS(
+      "error",
+      "dynamic module http filter config 'upstream_watermark' can only enable the upstream "
+      "watermark hooks while it is created",
+      EXPECT_FALSE(envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark(
+          config.get())));
+  expectNoUpstreamHooks(*config);
+  EXPECT_FALSE(config->upstream_watermark_enabled_);
+}
+
+// A module that exports only one of the two hooks cannot enable them, so its configuration
+// loads with neither hook set and its filters never subscribe.
+TEST_F(DynamicModuleHttpUpstreamWatermarkTest, ModuleWithOneHookEnablesNothing) {
+  auto config = newConfig("http_upstream_watermark_high_only", "enable");
+  EXPECT_FALSE(last_enable_result_());
+  expectNoUpstreamHooks(*config);
+  EXPECT_FALSE(config->upstream_watermark_enabled_);
+}
+
+// A module that does not export either hook cannot enable them.
+TEST_F(DynamicModuleHttpUpstreamWatermarkTest, ModuleWithoutTheHooksEnablesNothing) {
+  auto config = newConfig("no_op", "");
+  // Reopen the window that envoy_dynamic_module_on_http_filter_config_new holds open.
+  config->hook_disabling_frozen_.store(false);
+  EXPECT_LOG_CONTAINS(
+      "error",
+      "dynamic module http filter config 'upstream_watermark' asks for the upstream watermark "
+      "hooks, which the module does not both export",
+      EXPECT_FALSE(envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark(
+          config.get())));
+  EXPECT_FALSE(config->upstream_watermark_enabled_);
+}
+
+// A call off the main thread enables nothing, even while the configuration is created. A debug
+// build aborts at the Envoy bug in a child process, so the result check runs only in release and
+// coverage builds.
+TEST_F(DynamicModuleHttpUpstreamWatermarkTest, CallOffTheMainThreadEnablesNothing) {
+  auto config = newConfig("http_upstream_watermark", "");
+  config->hook_disabling_frozen_.store(false);
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread thread([&] {
+          EXPECT_FALSE(envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark(
+              config.get()));
+        });
+        thread.join();
+      },
+      "envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark must be called "
+      "on the main thread");
+  EXPECT_FALSE(config->upstream_watermark_enabled_);
+}
+
 // Tests of envoy_dynamic_module_callback_http_filter_config_set_rejection_message with the Rust
 // test module: only the Rust SDK exposes the callback.
 class DynamicModuleHttpRejectionMessageTest : public testing::Test {
@@ -5743,6 +5962,19 @@ TEST_F(DynamicModuleHttpFilterInjectTest, DroppedInsideTheWatermarkHooks) {
   filter_->onAboveWriteBufferHighWatermark();
   expectBothDropped();
   filter_->onBelowWriteBufferLowWatermark();
+  expectBothDropped();
+}
+
+// The router runs the upstream watermark callbacks while it writes the request, which can be inside
+// the filter chain, such as under an injection.
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedInsideTheUpstreamWatermarkHooks) {
+  continueBothHeadersWithoutTheEnd();
+  expectNoInjection();
+  config_->on_http_filter_upstream_above_write_buffer_high_watermark_ = injectingWatermark;
+  config_->on_http_filter_upstream_below_write_buffer_low_watermark_ = injectingWatermark;
+  filter_->upstreamWatermarkCallbacksForTest().onAboveWriteBufferHighWatermark();
+  expectBothDropped();
+  filter_->upstreamWatermarkCallbacksForTest().onBelowWriteBufferLowWatermark();
   expectBothDropped();
 }
 

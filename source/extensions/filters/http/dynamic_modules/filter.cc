@@ -49,8 +49,19 @@ void DynamicModuleHttpFilter::maybeRegisterDownstreamWatermarkCallbacks() {
       in_module_filter_ == nullptr) {
     return;
   }
-  decoder_callbacks_->addDownstreamWatermarkCallbacks(*this);
+  // Each add replays an outstanding high watermark into the module, which can end the stream from
+  // the hook and so destroy this filter inside the add. Each flag is set before its add, so the
+  // destroy removes what the add registered, and the destroy clears decoder_callbacks_.
   downstream_watermark_callbacks_registered_ = true;
+  decoder_callbacks_->addDownstreamWatermarkCallbacks(*this);
+  if (decoder_callbacks_ == nullptr || destroyed_) {
+    return;
+  }
+  // Both upstream hooks are set together, and only for a configuration that enabled them.
+  if (config_->on_http_filter_upstream_above_write_buffer_high_watermark_ != nullptr) {
+    upstream_watermark_callbacks_registered_ = true;
+    decoder_callbacks_->addUpstreamWatermarkCallbacks(upstream_watermark_callbacks_);
+  }
 }
 
 bool DynamicModuleHttpFilter::streamControlBlocked(absl::string_view operation) {
@@ -91,6 +102,10 @@ void DynamicModuleHttpFilter::onDestroy() {
     decoder_callbacks_->removeDownstreamWatermarkCallbacks(*this);
     downstream_watermark_callbacks_registered_ = false;
   }
+  if (decoder_callbacks_ != nullptr && upstream_watermark_callbacks_registered_) {
+    decoder_callbacks_->removeUpstreamWatermarkCallbacks(upstream_watermark_callbacks_);
+    upstream_watermark_callbacks_registered_ = false;
+  }
   destroy(worker_dispatcher);
 };
 
@@ -128,6 +143,7 @@ void DynamicModuleHttpFilter::destroy(OptRef<Event::Dispatcher> dispatcher) {
   decoder_callbacks_ = nullptr;
   encoder_callbacks_ = nullptr;
   downstream_watermark_callbacks_registered_ = false;
+  upstream_watermark_callbacks_registered_ = false;
 
   if (in_module_filter == nullptr) {
     return;
@@ -618,6 +634,28 @@ void DynamicModuleHttpFilter::onBelowWriteBufferLowWatermark() {
   HookScope hook_scope(*this);
   config_->on_http_filter_downstream_below_write_buffer_low_watermark_(thisAsVoidPtr(),
                                                                        in_module_filter_);
+}
+
+void DynamicModuleHttpFilter::onUpstreamAboveWriteBufferHighWatermark() {
+  // The filter unsubscribes when it is destroyed, even inside its own add, so this guard is
+  // defensive. The downstream handlers above assert instead, as they did before this hook existed.
+  if (in_module_filter_ == nullptr) {
+    return;
+  }
+  FilterChainCallbackScope filter_chain_scope(*this);
+  HookScope hook_scope(*this);
+  config_->on_http_filter_upstream_above_write_buffer_high_watermark_(thisAsVoidPtr(),
+                                                                      in_module_filter_);
+}
+
+void DynamicModuleHttpFilter::onUpstreamBelowWriteBufferLowWatermark() {
+  if (in_module_filter_ == nullptr) {
+    return;
+  }
+  FilterChainCallbackScope filter_chain_scope(*this);
+  HookScope hook_scope(*this);
+  config_->on_http_filter_upstream_below_write_buffer_low_watermark_(thisAsVoidPtr(),
+                                                                     in_module_filter_);
 }
 
 envoy_dynamic_module_type_http_callout_init_result

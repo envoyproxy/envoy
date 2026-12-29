@@ -1824,6 +1824,52 @@ void envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_water
     envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr);
 
 /**
+ * envoy_dynamic_module_on_http_filter_upstream_above_write_buffer_high_watermark is called when
+ * the upstream request path goes over its high watermark, such as when the router cannot write
+ * the request body to the upstream as fast as it arrives. Envoy then stops reading from the
+ * downstream, which does not stop a filter that produces request data of its own, so a filter
+ * that injects request data stops injecting until
+ * envoy_dynamic_module_on_http_filter_upstream_below_write_buffer_low_watermark has been called
+ * as many times as this hook.
+ *
+ * This hook is optional. It is only called for the filters of a configuration that enabled the
+ * upstream watermark hooks with
+ * envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark. Envoy calls it once
+ * for each high watermark already outstanding when the filter is created, and an injection from
+ * inside it is dropped. It runs while Envoy writes the request toward the upstream, which can be
+ * inside the module's own envoy_dynamic_module_callback_http_inject_request_data call, so a module
+ * checks for it after each injection, and a module that ends the stream in response does so from a
+ * scheduled event, not from inside this hook.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
+ * corresponding HTTP filter.
+ * @param filter_module_ptr is the pointer to the in-module HTTP filter created by
+ * envoy_dynamic_module_on_http_filter_new.
+ */
+void envoy_dynamic_module_on_http_filter_upstream_above_write_buffer_high_watermark(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr);
+
+/**
+ * envoy_dynamic_module_on_http_filter_upstream_below_write_buffer_low_watermark is called when
+ * the upstream request path goes from over its high watermark to under its low watermark.
+ *
+ * This hook is optional, and it is called only when
+ * envoy_dynamic_module_on_http_filter_upstream_above_write_buffer_high_watermark is. An injection
+ * from inside it is dropped, so a filter resumes its injection from a scheduled event, and like the
+ * high watermark hook it runs while Envoy writes the request toward the upstream, or when an
+ * upstream attempt ends with a high watermark still outstanding.
+ *
+ * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
+ * corresponding HTTP filter.
+ * @param filter_module_ptr is the pointer to the in-module HTTP filter created by
+ * envoy_dynamic_module_on_http_filter_new.
+ */
+void envoy_dynamic_module_on_http_filter_upstream_below_write_buffer_low_watermark(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_http_filter_module_ptr filter_module_ptr);
+
+/**
  * envoy_dynamic_module_on_http_filter_local_reply is called when sendLocalReply is invoked on the
  * HTTP stream. This allows filters to be notified when a local reply is being generated, which is
  * useful for logging local errors or modifying local reply behavior.
@@ -2326,6 +2372,35 @@ ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr, uint64_t hooks);
 
+// ------------------------ Upstream watermark hooks ---------------------------
+
+/**
+ * envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark is called by the
+ * module during envoy_dynamic_module_on_http_filter_config_new to have Envoy call
+ * envoy_dynamic_module_on_http_filter_upstream_above_write_buffer_high_watermark and
+ * envoy_dynamic_module_on_http_filter_upstream_below_write_buffer_low_watermark for every HTTP
+ * filter created from that configuration. A filter that injects request data with
+ * envoy_dynamic_module_callback_http_inject_request_data uses them to stop injecting while the
+ * upstream is backed up. Envoy calls neither hook for a configuration that does not enable them.
+ * For a filter in a cluster's upstream HTTP filter chain Envoy delivers the hooks only while the
+ * runtime guard ``envoy.reloadable_features.upstream_filter_manager_watermark_propagation`` is on,
+ * its default.
+ *
+ * This must be called on the main thread while envoy_dynamic_module_on_http_filter_config_new runs.
+ * A call at any other time enables nothing and returns false, and a call off the main thread also
+ * reports an Envoy bug. A call from a module that does not export both hooks also enables nothing
+ * and returns false. A module that calls this needs an Envoy that defines it, as with every
+ * callback.
+ *
+ * @param filter_config_envoy_ptr is the pointer to the DynamicModuleHttpFilterConfig object that
+ * envoy_dynamic_module_on_http_filter_config_new received.
+ * @return true if Envoy will call the upstream watermark hooks, including when an earlier call
+ * already enabled them, and false otherwise.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr);
+
 // ------------------------ Configuration rejection ----------------------------
 
 /**
@@ -2774,8 +2849,12 @@ bool envoy_dynamic_module_callback_http_received_buffered_response_body(
  * https://github.com/envoyproxy/envoy/issues/50010 tracks, so a module that injects runs after any
  * filter that stops the request headers. The same holds for the response.
  *
- * Envoy does not slow injected request data down when the upstream backs up, and the ABI has no
- * upstream watermark hook yet, so a module bounds the request data it holds and injects itself.
+ * Envoy does not slow injected request data down when the upstream backs up, so a module bounds
+ * the request data it holds and injects itself. A module that injects much request data can enable
+ * the upstream watermark hooks with
+ * envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark and stops injecting
+ * between envoy_dynamic_module_on_http_filter_upstream_above_write_buffer_high_watermark and
+ * envoy_dynamic_module_on_http_filter_upstream_below_write_buffer_low_watermark.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.

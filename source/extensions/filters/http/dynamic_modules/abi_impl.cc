@@ -1105,6 +1105,12 @@ bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(
   return static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr)->disableHooks(hooks);
 }
 
+bool envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr) {
+  return static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr)
+      ->enableUpstreamWatermark();
+}
+
 bool envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer rejection_message) {

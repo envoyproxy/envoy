@@ -2320,6 +2320,8 @@ WEAK_STUB(HttpFilterConfigGetLoadShedPoint,
                                                                                {nullptr, 0}))
 WEAK_STUB(HttpFilterConfigDisableHooks,
           envoy_dynamic_module_callback_http_filter_config_disable_hooks(nullptr, 0))
+WEAK_STUB(HttpFilterConfigEnableUpstreamWatermark,
+          envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark(nullptr))
 WEAK_STUB(HttpFilterConfigSetRejectionMessage,
           envoy_dynamic_module_callback_http_filter_config_set_rejection_message(nullptr,
                                                                                  {nullptr, 0}))

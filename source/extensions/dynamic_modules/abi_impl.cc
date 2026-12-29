@@ -3959,6 +3959,9 @@ WEAK_STUB(envoy_dynamic_module_type_load_shed_point_envoy_ptr,
 WEAK_STUB(bool, envoy_dynamic_module_callback_http_filter_config_disable_hooks, false,
           envoy_dynamic_module_type_http_filter_config_envoy_ptr, uint64_t)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark, false,
+          envoy_dynamic_module_type_http_filter_config_envoy_ptr)
+
 WEAK_STUB(bool, envoy_dynamic_module_callback_http_filter_config_set_rejection_message, false,
           envoy_dynamic_module_type_http_filter_config_envoy_ptr,
           envoy_dynamic_module_type_module_buffer)
