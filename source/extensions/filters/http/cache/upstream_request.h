@@ -75,6 +75,9 @@ private:
   FilterState filter_state_;
   std::shared_ptr<HttpCache> cache_;
   Http::AsyncClient::Stream* stream_ = nullptr;
+  // The stream keeps a pointer to the headers it is given and can outlive the downstream
+  // request, so it is given this copy instead of the downstream headers.
+  Http::RequestHeaderMapPtr request_headers_;
   std::unique_ptr<CacheInsertQueue> insert_queue_;
 };
 
