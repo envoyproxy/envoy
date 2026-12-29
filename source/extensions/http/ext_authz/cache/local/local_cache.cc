@@ -266,10 +266,10 @@ LocalAuthCacheConfig::LocalAuthCacheConfig(const LocalCacheProto& config, LocalA
 LookupResult LocalAuthCacheSession::lookup(const RequestAttributes& attributes,
                                            const HttpFilters::ExtAuthz::FilterConfig& config,
                                            Envoy::Http::StreamDecoderFilterCallbacks& callbacks) {
-  auto request = std::make_unique<envoy::service::auth::v3::CheckRequest>();
-  auto& attribute_context = *request->mutable_attributes();
-  auto& http = *attribute_context.mutable_request()->mutable_http();
+  // The key is computed first, from the values the check request would carry. The check request is
+  // only built on a miss, so that a hit allocates and copies nothing for it.
   KeyWriter key;
+  std::vector<std::pair<const Envoy::Http::LowerCaseString*, std::string>> key_header_values;
   bool has_key_value = false;
   std::string query;
 
@@ -281,8 +281,7 @@ LookupResult LocalAuthCacheSession::lookup(const RequestAttributes& attributes,
     }
     key.addPresent(*value);
     has_key_value |= !value->empty();
-    // A header the matchers keep out of the check request is still part of the key.
-    addHeader(http, name, *value, config.headersAsBytes(), headerIsSent(config, name));
+    key_header_values.emplace_back(&name, *value);
   }
 
   bool repeated_query_param = false;
@@ -308,7 +307,6 @@ LookupResult LocalAuthCacheSession::lookup(const RequestAttributes& attributes,
                                     MessageUtil::sanitizeUtf8String(*value)));
     }
     query = absl::StrJoin(params, "&");
-    http.set_query(query);
   }
 
   // Without any identity in the request, all such requests would share one decision. With a
@@ -328,19 +326,15 @@ LookupResult LocalAuthCacheSession::lookup(const RequestAttributes& attributes,
     key.addPresent(name);
     key.addPresent(value);
   }
-  *attribute_context.mutable_context_extensions() = attributes.context_extensions;
 
   key.addPresent(MessageUtil::serializeDeterministically(attributes.metadata_context));
-  *attribute_context.mutable_metadata_context() = attributes.metadata_context;
   key.addPresent(MessageUtil::serializeDeterministically(attributes.route_metadata_context));
-  *attribute_context.mutable_route_metadata_context() = attributes.route_metadata_context;
 
   // Decisions made for one client certificate must not be replayed for another.
   const Ssl::ConnectionInfoConstSharedPtr ssl =
       callbacks.connection().has_value() ? callbacks.connection()->ssl() : nullptr;
   if (config.includePeerCertificate() && ssl != nullptr && ssl->peerCertificatePresented()) {
     key.addPresent(ssl->sha256PeerCertificateDigest());
-    attribute_context.mutable_source()->set_certificate(ssl->urlEncodedPemEncodedPeerCertificate());
   } else {
     key.addAbsent();
   }
@@ -351,6 +345,23 @@ LookupResult LocalAuthCacheSession::lookup(const RequestAttributes& attributes,
     LookupResult result;
     result.cached_response = std::move(cached);
     return result;
+  }
+
+  auto request = std::make_unique<envoy::service::auth::v3::CheckRequest>();
+  auto& attribute_context = *request->mutable_attributes();
+  auto& http = *attribute_context.mutable_request()->mutable_http();
+  for (const auto& [name, value] : key_header_values) {
+    // A header the matchers keep out of the check request is still part of the key.
+    addHeader(http, *name, value, config.headersAsBytes(), headerIsSent(config, *name));
+  }
+  if (!config_->key_query_params_.empty()) {
+    http.set_query(query);
+  }
+  *attribute_context.mutable_context_extensions() = attributes.context_extensions;
+  *attribute_context.mutable_metadata_context() = attributes.metadata_context;
+  *attribute_context.mutable_route_metadata_context() = attributes.route_metadata_context;
+  if (config.includePeerCertificate() && ssl != nullptr && ssl->peerCertificatePresented()) {
+    attribute_context.mutable_source()->set_certificate(ssl->urlEncodedPemEncodedPeerCertificate());
   }
 
   // Literal values, the same for every request, so they don't need to be part of the key.
