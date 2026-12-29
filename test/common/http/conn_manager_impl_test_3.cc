@@ -1,4 +1,5 @@
 #include <chrono>
+#include <tuple>
 
 #include "test/common/http/conn_manager_impl_test_base.h"
 #include "test/common/http/custom_header_extension.h"
@@ -296,6 +297,768 @@ TEST_F(HttpConnectionManagerImplTest, FilterStopIterationInjectEncodedHeadersCal
 
   Buffer::OwnedImpl data("response body");
   decoder_filters_[1]->callbacks_->encodeData(data, true);
+}
+
+// Tests for a filter that resumes iteration while an earlier filter holds the end of the stream:
+// the earlier filter returned StopIterationNoBuffer for the frame that ended the stream and sends
+// the body on later, as a filter that streams the body to another service does (e.g. ext_proc in
+// STREAMED body mode). The end of the stream is then the earlier filter's to send on.
+class HttpConnectionManagerImplHeldEndStreamTest : public HttpConnectionManagerImplTest {
+public:
+  // Sends a header-only request through all the decoder filters.
+  void sendHeaderOnlyRequest() {
+    for (auto* filter : decoder_filters_) {
+      EXPECT_CALL(*filter, decodeHeaders(_, true)).WillOnce(Return(FilterHeadersStatus::Continue));
+      EXPECT_CALL(*filter, decodeComplete());
+    }
+    startRequest(true);
+  }
+
+  // Starts a response, without ending it, from the last decoder filter.
+  void startResponse() {
+    decoder_filters_.back()->callbacks_->streamInfo().setResponseCodeDetails("");
+    decoder_filters_.back()->callbacks_->encodeHeaders(
+        makeHeaderMap<TestResponseHeaderMapImpl>({{":status", "200"}}), false, "details");
+  }
+
+  // Finishes the stream with a header-only response from the last decoder filter.
+  void sendHeaderOnlyResponse() {
+    for (auto filter = encoder_filters_.rbegin(); filter != encoder_filters_.rend(); filter++) {
+      EXPECT_CALL(**filter, encodeHeaders(_, true)).WillOnce(Return(FilterHeadersStatus::Continue));
+      EXPECT_CALL(**filter, encodeComplete());
+    }
+    EXPECT_CALL(response_encoder_, encodeHeaders(_, true));
+    expectOnDestroy();
+
+    decoder_filters_.back()->callbacks_->streamInfo().setResponseCodeDetails("");
+    decoder_filters_.back()->callbacks_->encodeHeaders(
+        makeHeaderMap<TestResponseHeaderMapImpl>({{":status", "200"}}), true, "details");
+  }
+
+  // The first decoder filter sends the request headers on and the second one stops them. The
+  // whole body then arrives and the first filter returns first_filter_data_status for it.
+  void startRequestWithSecondFilterStoppingHeaders(FilterDataStatus first_filter_data_status) {
+    EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, false))
+        .WillOnce(Return(FilterHeadersStatus::Continue));
+    EXPECT_CALL(*decoder_filters_[1], decodeHeaders(_, false))
+        .WillOnce(Return(FilterHeadersStatus::StopIteration));
+    startRequest(false);
+
+    EXPECT_CALL(*decoder_filters_[0], decodeData(_, true))
+        .WillOnce(Return(first_filter_data_status));
+    EXPECT_CALL(*decoder_filters_[0], decodeComplete());
+    Buffer::OwnedImpl data("hello");
+    decoder_->decodeData(data, true);
+  }
+
+  // The first encoder filter (the last one in the configuration) sends the response headers on
+  // and the second one stops them. The whole body then arrives and the first filter returns
+  // first_filter_data_status for it.
+  void startResponseWithSecondFilterStoppingHeaders(FilterDataStatus first_filter_data_status) {
+    sendHeaderOnlyRequest();
+
+    EXPECT_CALL(*encoder_filters_[2], encodeHeaders(_, false))
+        .WillOnce(Return(FilterHeadersStatus::Continue));
+    EXPECT_CALL(*encoder_filters_[1], encodeHeaders(_, false))
+        .WillOnce(Return(FilterHeadersStatus::StopIteration));
+    startResponse();
+
+    EXPECT_CALL(*encoder_filters_[2], encodeData(_, true))
+        .WillOnce(Return(first_filter_data_status));
+    EXPECT_CALL(*encoder_filters_[2], encodeComplete());
+    Buffer::OwnedImpl data("hello");
+    decoder_filters_.back()->callbacks_->encodeData(data, true);
+  }
+
+  // A filter that left the frame that ended the stream in the filter manager's buffer does not
+  // hold the end of the stream: a later filter that resumes sends the buffered body on, as the end
+  // of the stream, as it always did without per-filter buffer. The body is not dropped.
+  void testDecodingEndStreamBufferedByEarlierFilter(FilterDataStatus status) {
+    setup();
+    setupFilterChain(3, 2);
+    startRequestWithSecondFilterStoppingHeaders(status);
+
+    EXPECT_CALL(*decoder_filters_[2], decodeHeaders(_, false))
+        .WillOnce(Return(FilterHeadersStatus::Continue));
+    EXPECT_CALL(*decoder_filters_[2], decodeData(BufferString("hello"), true))
+        .WillOnce(Return(FilterDataStatus::Continue));
+    EXPECT_CALL(*decoder_filters_[2], decodeComplete());
+    decoder_filters_[1]->callbacks_->continueDecoding();
+
+    sendHeaderOnlyResponse();
+  }
+
+  // Encoder mirror of testDecodingEndStreamBufferedByEarlierFilter().
+  void testEncodingEndStreamBufferedByEarlierFilter(FilterDataStatus status) {
+    setup();
+    setupFilterChain(1, 3);
+    startResponseWithSecondFilterStoppingHeaders(status);
+
+    EXPECT_CALL(*encoder_filters_[0], encodeHeaders(_, false))
+        .WillOnce(Return(FilterHeadersStatus::Continue));
+    EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
+    EXPECT_CALL(*encoder_filters_[0], encodeData(BufferString("hello"), true))
+        .WillOnce(Return(FilterDataStatus::Continue));
+    EXPECT_CALL(*encoder_filters_[0], encodeComplete());
+    EXPECT_CALL(response_encoder_, encodeData(BufferString("hello"), true));
+    expectOnDestroy();
+    encoder_filters_[1]->callbacks_->continueEncoding();
+  }
+};
+
+// Runs with per-filter buffer disabled and enabled, and with the runtime guard of the fix enabled
+// and disabled. With per-filter buffer a resuming filter never ends the stream on behalf of an
+// earlier filter, whatever the guard is.
+class HttpConnectionManagerImplHeldEndStreamRuntimeTest
+    : public HttpConnectionManagerImplHeldEndStreamTest,
+      public testing::WithParamInterface<std::tuple<bool, bool>> {
+public:
+  HttpConnectionManagerImplHeldEndStreamRuntimeTest() {
+    const std::string per_filter_buffer = std::get<0>(GetParam()) ? "true" : "false";
+    const std::string guard = std::get<1>(GetParam()) ? "true" : "false";
+    scoped_runtime_.mergeValues(
+        {{"envoy.reloadable_features.filter_manager_per_filter_buffer", per_filter_buffer},
+         {"envoy.reloadable_features.filter_manager_continue_without_held_end_stream", guard}});
+  }
+
+  // Whether a resuming filter leaves the end of the stream to the earlier filter holding it.
+  bool endStreamLeftToHoldingFilter() const {
+    return std::get<0>(GetParam()) || std::get<1>(GetParam());
+  }
+
+  TestScopedRuntime scoped_runtime_;
+};
+
+INSTANTIATE_TEST_SUITE_P(PerFilterBufferAndRuntimeGuard,
+                         HttpConnectionManagerImplHeldEndStreamRuntimeTest,
+                         testing::Combine(testing::Bool(), testing::Bool()));
+
+// The second filter continues the headers it stopped, once the whole request has been received
+// and before the first filter has injected the body it holds. It continues the headers only: the
+// body and the end of the stream are the first filter's to send on. Before the fix, without
+// per-filter buffer, the second filter ended the stream with an empty body.
+TEST_P(HttpConnectionManagerImplHeldEndStreamRuntimeTest, ContinueDecodingHeaders) {
+  setup();
+  setupFilterChain(3, 2);
+  startRequestWithSecondFilterStoppingHeaders(FilterDataStatus::StopIterationNoBuffer);
+
+  EXPECT_CALL(*decoder_filters_[2], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  if (endStreamLeftToHoldingFilter()) {
+    EXPECT_CALL(*decoder_filters_[2], decodeData(_, _)).Times(0);
+    EXPECT_CALL(*decoder_filters_[2], decodeComplete()).Times(0);
+  } else {
+    EXPECT_CALL(*decoder_filters_[2], decodeData(BufferString(""), true))
+        .WillOnce(Return(FilterDataStatus::Continue));
+    EXPECT_CALL(*decoder_filters_[2], decodeComplete());
+  }
+  decoder_filters_[1]->callbacks_->continueDecoding();
+  testing::Mock::VerifyAndClearExpectations(decoder_filters_[2]);
+
+  if (endStreamLeftToHoldingFilter()) {
+    // The first filter injects the body, which ends the stream.
+    EXPECT_CALL(*decoder_filters_[1], decodeData(BufferString("hello"), true))
+        .WillOnce(Return(FilterDataStatus::Continue));
+    EXPECT_CALL(*decoder_filters_[1], decodeComplete());
+    EXPECT_CALL(*decoder_filters_[2], decodeData(BufferString("hello"), true))
+        .WillOnce(Return(FilterDataStatus::Continue));
+    EXPECT_CALL(*decoder_filters_[2], decodeComplete());
+    Buffer::OwnedImpl injected("hello");
+    decoder_filters_[0]->callbacks_->injectDecodedDataToFilterChain(injected, true);
+  }
+
+  sendHeaderOnlyResponse();
+}
+
+// Encoder mirror of ContinueDecodingHeaders.
+TEST_P(HttpConnectionManagerImplHeldEndStreamRuntimeTest, ContinueEncodingHeaders) {
+  setup();
+  setupFilterChain(1, 3);
+  startResponseWithSecondFilterStoppingHeaders(FilterDataStatus::StopIterationNoBuffer);
+
+  EXPECT_CALL(*encoder_filters_[0], encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
+  if (!endStreamLeftToHoldingFilter()) {
+    EXPECT_CALL(*encoder_filters_[0], encodeData(BufferString(""), true))
+        .WillOnce(Return(FilterDataStatus::Continue));
+    EXPECT_CALL(*encoder_filters_[0], encodeComplete());
+    EXPECT_CALL(response_encoder_, encodeData(BufferString(""), true));
+    expectOnDestroy();
+    encoder_filters_[1]->callbacks_->continueEncoding();
+    return;
+  }
+  EXPECT_CALL(*encoder_filters_[0], encodeData(_, _)).Times(0);
+  EXPECT_CALL(response_encoder_, encodeData(_, _)).Times(0);
+  encoder_filters_[1]->callbacks_->continueEncoding();
+  testing::Mock::VerifyAndClearExpectations(encoder_filters_[0]);
+  testing::Mock::VerifyAndClearExpectations(&response_encoder_);
+
+  // The first filter injects the body, which ends the stream.
+  EXPECT_CALL(*encoder_filters_[1], encodeData(BufferString("hello"), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*encoder_filters_[1], encodeComplete());
+  EXPECT_CALL(*encoder_filters_[0], encodeData(BufferString("hello"), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*encoder_filters_[0], encodeComplete());
+  EXPECT_CALL(response_encoder_, encodeData(BufferString("hello"), true));
+  expectOnDestroy();
+  Buffer::OwnedImpl injected("hello");
+  encoder_filters_[2]->callbacks_->injectEncodedDataToFilterChain(injected, true);
+}
+
+// The filter holding the end of the stream never resumes iteration and never injects it. The
+// stream is then not ended by the later filter that resumes: it stays open, as it does when no
+// later filter stops the headers, until something else ends it (here, a response). Before the fix,
+// without per-filter buffer, the later filter ended the stream with an empty body.
+TEST_P(HttpConnectionManagerImplHeldEndStreamRuntimeTest, HoldingDecoderFilterNeverResumes) {
+  setup();
+  setupFilterChain(3, 2);
+  startRequestWithSecondFilterStoppingHeaders(FilterDataStatus::StopIterationNoBuffer);
+
+  EXPECT_CALL(*decoder_filters_[2], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  if (endStreamLeftToHoldingFilter()) {
+    EXPECT_CALL(*decoder_filters_[2], decodeData(_, _)).Times(0);
+    EXPECT_CALL(*decoder_filters_[2], decodeComplete()).Times(0);
+  } else {
+    EXPECT_CALL(*decoder_filters_[2], decodeData(BufferString(""), true))
+        .WillOnce(Return(FilterDataStatus::Continue));
+    EXPECT_CALL(*decoder_filters_[2], decodeComplete());
+  }
+  decoder_filters_[1]->callbacks_->continueDecoding();
+  testing::Mock::VerifyAndClearExpectations(decoder_filters_[2]);
+
+  sendHeaderOnlyResponse();
+}
+
+// Encoder mirror of HoldingDecoderFilterNeverResumes. The response stays open until the
+// downstream connection is closed.
+TEST_P(HttpConnectionManagerImplHeldEndStreamRuntimeTest, HoldingEncoderFilterNeverResumes) {
+  setup();
+  setupFilterChain(1, 3);
+  startResponseWithSecondFilterStoppingHeaders(FilterDataStatus::StopIterationNoBuffer);
+
+  EXPECT_CALL(*encoder_filters_[0], encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
+  if (!endStreamLeftToHoldingFilter()) {
+    EXPECT_CALL(*encoder_filters_[0], encodeData(BufferString(""), true))
+        .WillOnce(Return(FilterDataStatus::Continue));
+    EXPECT_CALL(*encoder_filters_[0], encodeComplete());
+    EXPECT_CALL(response_encoder_, encodeData(BufferString(""), true));
+    expectOnDestroy();
+    encoder_filters_[1]->callbacks_->continueEncoding();
+    return;
+  }
+  EXPECT_CALL(*encoder_filters_[0], encodeData(_, _)).Times(0);
+  EXPECT_CALL(response_encoder_, encodeData(_, _)).Times(0);
+  encoder_filters_[1]->callbacks_->continueEncoding();
+  testing::Mock::VerifyAndClearExpectations(encoder_filters_[0]);
+  testing::Mock::VerifyAndClearExpectations(&response_encoder_);
+
+  doRemoteClose();
+}
+
+// The filter holding the end of the stream resumes by continuing, not by injecting. It then sends
+// the end of the stream on itself and no longer holds it: a later filter that stops that frame and
+// resumes ends the stream.
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, HoldingDecoderFilterResumesByContinuing) {
+  setup();
+  setupFilterChain(3, 2);
+  startRequestWithSecondFilterStoppingHeaders(FilterDataStatus::StopIterationNoBuffer);
+
+  EXPECT_CALL(*decoder_filters_[2], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[2], decodeData(_, _)).Times(0);
+  decoder_filters_[1]->callbacks_->continueDecoding();
+  testing::Mock::VerifyAndClearExpectations(decoder_filters_[2]);
+
+  // The first filter continues: the end of the stream reaches the second filter, which stops it.
+  EXPECT_CALL(*decoder_filters_[1], decodeData(BufferString(""), true))
+      .WillOnce(Return(FilterDataStatus::StopIterationAndBuffer));
+  EXPECT_CALL(*decoder_filters_[1], decodeComplete());
+  decoder_filters_[0]->callbacks_->continueDecoding();
+
+  // The second filter continues, and ends the stream.
+  EXPECT_CALL(*decoder_filters_[2], decodeData(BufferString(""), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[2], decodeComplete());
+  decoder_filters_[1]->callbacks_->continueDecoding();
+
+  sendHeaderOnlyResponse();
+}
+
+// Encoder mirror of HoldingDecoderFilterResumesByContinuing.
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, HoldingEncoderFilterResumesByContinuing) {
+  setup();
+  setupFilterChain(1, 3);
+  startResponseWithSecondFilterStoppingHeaders(FilterDataStatus::StopIterationNoBuffer);
+
+  EXPECT_CALL(*encoder_filters_[0], encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(*encoder_filters_[0], encodeData(_, _)).Times(0);
+  encoder_filters_[1]->callbacks_->continueEncoding();
+  testing::Mock::VerifyAndClearExpectations(encoder_filters_[0]);
+
+  // The first filter continues: the end of the stream reaches the second filter, which stops it.
+  EXPECT_CALL(*encoder_filters_[1], encodeData(BufferString(""), true))
+      .WillOnce(Return(FilterDataStatus::StopIterationAndBuffer));
+  EXPECT_CALL(*encoder_filters_[1], encodeComplete());
+  encoder_filters_[2]->callbacks_->continueEncoding();
+
+  // The second filter continues, and ends the stream.
+  EXPECT_CALL(*encoder_filters_[0], encodeData(BufferString(""), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*encoder_filters_[0], encodeComplete());
+  EXPECT_CALL(response_encoder_, encodeData(BufferString(""), true));
+  expectOnDestroy();
+  encoder_filters_[1]->callbacks_->continueEncoding();
+}
+
+// A filter that stopped the headers and holds the end of the stream sends it on by injecting the
+// headers as the end of the stream (i.e. it drops the body). It no longer holds it: a later filter
+// that stops those headers and resumes ends the stream.
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, InjectDecodedHeadersWithEndStreamReleasesIt) {
+  setup();
+  setupFilterChain(3, 2);
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  startRequest(false);
+
+  EXPECT_CALL(*decoder_filters_[0], decodeData(_, true))
+      .WillOnce(Return(FilterDataStatus::StopIterationNoBuffer));
+  EXPECT_CALL(*decoder_filters_[0], decodeComplete());
+  Buffer::OwnedImpl data("hello");
+  decoder_->decodeData(data, true);
+
+  EXPECT_CALL(*decoder_filters_[1], decodeHeaders(_, true))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(*decoder_filters_[1], decodeComplete());
+  decoder_filters_[0]->callbacks_->injectDecodedHeadersToFilterChain(true);
+
+  EXPECT_CALL(*decoder_filters_[2], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[2], decodeData(BufferString(""), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[2], decodeComplete());
+  decoder_filters_[1]->callbacks_->continueDecoding();
+
+  sendHeaderOnlyResponse();
+}
+
+// Encoder mirror of InjectDecodedHeadersWithEndStreamReleasesIt.
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, InjectEncodedHeadersWithEndStreamReleasesIt) {
+  setup();
+  setupFilterChain(1, 3);
+  sendHeaderOnlyRequest();
+
+  EXPECT_CALL(*encoder_filters_[2], encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  startResponse();
+
+  EXPECT_CALL(*encoder_filters_[2], encodeData(_, true))
+      .WillOnce(Return(FilterDataStatus::StopIterationNoBuffer));
+  EXPECT_CALL(*encoder_filters_[2], encodeComplete());
+  Buffer::OwnedImpl data("hello");
+  decoder_filters_.back()->callbacks_->encodeData(data, true);
+
+  EXPECT_CALL(*encoder_filters_[1], encodeHeaders(_, true))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(*encoder_filters_[1], encodeComplete());
+  encoder_filters_[2]->callbacks_->injectEncodedHeadersToFilterChain(true);
+
+  EXPECT_CALL(*encoder_filters_[0], encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(*encoder_filters_[0], encodeData(BufferString(""), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*encoder_filters_[0], encodeComplete());
+  EXPECT_CALL(response_encoder_, encodeData(BufferString(""), true));
+  expectOnDestroy();
+  encoder_filters_[1]->callbacks_->continueEncoding();
+}
+
+// Two filters hold the end of the stream one after the other, each followed by a filter that
+// stops the headers. Whether the end of the stream is held is evaluated relative to the filter
+// that resumes, and the first filter releasing it does not release it for the second one.
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, TwoDecoderFiltersHoldEndStreamInTurn) {
+  setup();
+  setupFilterChain(5, 2);
+  startRequestWithSecondFilterStoppingHeaders(FilterDataStatus::StopIterationNoBuffer);
+
+  // Filter 1 continues the headers, which filter 3 stops. The end of the stream is with filter 0.
+  EXPECT_CALL(*decoder_filters_[2], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[3], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(*decoder_filters_[2], decodeData(_, _)).Times(0);
+  decoder_filters_[1]->callbacks_->continueDecoding();
+  testing::Mock::VerifyAndClearExpectations(decoder_filters_[2]);
+
+  // Filter 0 injects the body as the end of the stream, and filter 2 holds it in turn.
+  EXPECT_CALL(*decoder_filters_[1], decodeData(BufferString("hello"), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[1], decodeComplete());
+  EXPECT_CALL(*decoder_filters_[2], decodeData(BufferString("hello"), true))
+      .WillOnce(Return(FilterDataStatus::StopIterationNoBuffer));
+  EXPECT_CALL(*decoder_filters_[2], decodeComplete());
+  Buffer::OwnedImpl injected("hello");
+  decoder_filters_[0]->callbacks_->injectDecodedDataToFilterChain(injected, true);
+
+  // Filter 3 continues the headers only: the end of the stream is now with filter 2.
+  EXPECT_CALL(*decoder_filters_[4], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[4], decodeData(_, _)).Times(0);
+  EXPECT_CALL(*decoder_filters_[4], decodeComplete()).Times(0);
+  decoder_filters_[3]->callbacks_->continueDecoding();
+  testing::Mock::VerifyAndClearExpectations(decoder_filters_[4]);
+
+  // Filter 2 injects the body, which ends the stream.
+  EXPECT_CALL(*decoder_filters_[3], decodeData(BufferString("hello"), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[3], decodeComplete());
+  EXPECT_CALL(*decoder_filters_[4], decodeData(BufferString("hello"), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[4], decodeComplete());
+  Buffer::OwnedImpl injected_again("hello");
+  decoder_filters_[2]->callbacks_->injectDecodedDataToFilterChain(injected_again, true);
+
+  sendHeaderOnlyResponse();
+}
+
+// Filter 0 holds the end of the stream and injects the body in several frames. Filter 2 returns
+// StopIterationNoBuffer for a frame that does not end the stream, which does not make it the
+// holder of the end of the stream. Filter 1, between them, stops a later frame and resumes: it
+// must not end the stream, as filter 0 has not sent the end of the stream on yet. The stream-level
+// end of stream flag is not updated by the injections here, as it is not when
+// envoy.reloadable_features.ext_proc_inject_data_with_state_update is disabled.
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, LaterFilterStoppingDataDoesNotReleaseEndStream) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.ext_proc_inject_data_with_state_update", "false"}});
+  setup();
+  setupFilterChain(4, 2);
+
+  for (auto* filter : decoder_filters_) {
+    EXPECT_CALL(*filter, decodeHeaders(_, false)).WillOnce(Return(FilterHeadersStatus::Continue));
+  }
+  startRequest(false);
+
+  EXPECT_CALL(*decoder_filters_[0], decodeData(_, true))
+      .WillOnce(Return(FilterDataStatus::StopIterationNoBuffer));
+  EXPECT_CALL(*decoder_filters_[0], decodeComplete());
+  Buffer::OwnedImpl data("helloworld!");
+  decoder_->decodeData(data, true);
+
+  // Filter 2 takes the first injected frame.
+  EXPECT_CALL(*decoder_filters_[1], decodeData(BufferString("hello"), false))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[2], decodeData(BufferString("hello"), false))
+      .WillOnce(Return(FilterDataStatus::StopIterationNoBuffer));
+  Buffer::OwnedImpl first("hello");
+  decoder_filters_[0]->callbacks_->injectDecodedDataToFilterChain(first, false);
+
+  // Filter 1 stops the second injected frame.
+  EXPECT_CALL(*decoder_filters_[1], decodeData(BufferString("world"), false))
+      .WillOnce(Return(FilterDataStatus::StopIterationAndBuffer));
+  Buffer::OwnedImpl second("world");
+  decoder_filters_[0]->callbacks_->injectDecodedDataToFilterChain(second, false);
+
+  // Filter 1 continues: the frame goes on, but not as the end of the stream. Nor does filter 2,
+  // which resumes in turn, end it.
+  EXPECT_CALL(*decoder_filters_[2], decodeData(BufferString("world"), false))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[3], decodeData(BufferString("world"), false))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[3], decodeComplete()).Times(0);
+  decoder_filters_[1]->callbacks_->continueDecoding();
+  testing::Mock::VerifyAndClearExpectations(decoder_filters_[2]);
+  testing::Mock::VerifyAndClearExpectations(decoder_filters_[3]);
+
+  // Filter 0 injects the last frame, which ends the stream.
+  for (int i = 1; i < 4; i++) {
+    EXPECT_CALL(*decoder_filters_[i], decodeData(BufferString("!"), true))
+        .WillOnce(Return(FilterDataStatus::Continue));
+    EXPECT_CALL(*decoder_filters_[i], decodeComplete());
+  }
+  Buffer::OwnedImpl last("!");
+  decoder_filters_[0]->callbacks_->injectDecodedDataToFilterChain(last, true);
+
+  sendHeaderOnlyResponse();
+}
+
+// The first filter holds the body and stops the trailers, while the second one stops the headers.
+// When the second filter continues, it does not send the trailers on ahead of the body: they
+// follow it when the first filter resumes. This is the work of
+// envoy.reloadable_features.filter_manager_forward_held_trailers and is not changed by the handling
+// of a held end of stream.
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, ContinueDecodingHeadersWithTrailersHeld) {
+  setup();
+  setupFilterChain(3, 2);
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[1], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  startRequest(false);
+
+  EXPECT_CALL(*decoder_filters_[0], decodeData(_, false))
+      .WillOnce(Return(FilterDataStatus::StopIterationNoBuffer));
+  Buffer::OwnedImpl data("hello");
+  decoder_->decodeData(data, false);
+
+  EXPECT_CALL(*decoder_filters_[0], decodeTrailers(_))
+      .WillOnce(Return(FilterTrailersStatus::StopIteration));
+  decoder_->decodeTrailers(makeHeaderMap<TestRequestTrailerMapImpl>({{"x-trailer", "v"}}));
+
+  EXPECT_CALL(*decoder_filters_[2], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[1], decodeTrailers(_)).Times(0);
+  EXPECT_CALL(*decoder_filters_[2], decodeTrailers(_)).Times(0);
+  decoder_filters_[1]->callbacks_->continueDecoding();
+  testing::Mock::VerifyAndClearExpectations(decoder_filters_[1]);
+  testing::Mock::VerifyAndClearExpectations(decoder_filters_[2]);
+
+  // The first filter injects the body and then continues: the trailers follow the body.
+  EXPECT_CALL(*decoder_filters_[1], decodeData(BufferString("hello"), false))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[2], decodeData(BufferString("hello"), false))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  Buffer::OwnedImpl injected("hello");
+  decoder_filters_[0]->callbacks_->injectDecodedDataToFilterChain(injected, false);
+
+  EXPECT_CALL(*decoder_filters_[1], decodeTrailers(_))
+      .WillOnce(Return(FilterTrailersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[1], decodeComplete());
+  EXPECT_CALL(*decoder_filters_[2], decodeTrailers(_))
+      .WillOnce(Return(FilterTrailersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[2], decodeComplete());
+  decoder_filters_[0]->callbacks_->continueDecoding();
+
+  sendHeaderOnlyResponse();
+}
+
+// Encoder mirror of ContinueDecodingHeadersWithTrailersHeld.
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, ContinueEncodingHeadersWithTrailersHeld) {
+  setup();
+  setupFilterChain(1, 3);
+  sendHeaderOnlyRequest();
+
+  EXPECT_CALL(*encoder_filters_[2], encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*encoder_filters_[1], encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  startResponse();
+
+  EXPECT_CALL(*encoder_filters_[2], encodeData(_, false))
+      .WillOnce(Return(FilterDataStatus::StopIterationNoBuffer));
+  Buffer::OwnedImpl data("hello");
+  decoder_filters_.back()->callbacks_->encodeData(data, false);
+
+  EXPECT_CALL(*encoder_filters_[2], encodeTrailers(_))
+      .WillOnce(Return(FilterTrailersStatus::StopIteration));
+  decoder_filters_.back()->callbacks_->encodeTrailers(
+      makeHeaderMap<TestResponseTrailerMapImpl>({{"x-trailer", "v"}}));
+
+  EXPECT_CALL(*encoder_filters_[0], encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(*encoder_filters_[1], encodeTrailers(_)).Times(0);
+  EXPECT_CALL(*encoder_filters_[0], encodeTrailers(_)).Times(0);
+  EXPECT_CALL(response_encoder_, encodeTrailers(_)).Times(0);
+  encoder_filters_[1]->callbacks_->continueEncoding();
+  testing::Mock::VerifyAndClearExpectations(encoder_filters_[1]);
+  testing::Mock::VerifyAndClearExpectations(encoder_filters_[0]);
+  testing::Mock::VerifyAndClearExpectations(&response_encoder_);
+
+  // The first filter injects the body and then continues: the trailers follow the body.
+  EXPECT_CALL(*encoder_filters_[1], encodeData(BufferString("hello"), false))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*encoder_filters_[0], encodeData(BufferString("hello"), false))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(response_encoder_, encodeData(BufferString("hello"), false));
+  Buffer::OwnedImpl injected("hello");
+  encoder_filters_[2]->callbacks_->injectEncodedDataToFilterChain(injected, false);
+
+  EXPECT_CALL(*encoder_filters_[1], encodeTrailers(_))
+      .WillOnce(Return(FilterTrailersStatus::Continue));
+  EXPECT_CALL(*encoder_filters_[1], encodeComplete());
+  EXPECT_CALL(*encoder_filters_[0], encodeTrailers(_))
+      .WillOnce(Return(FilterTrailersStatus::Continue));
+  EXPECT_CALL(*encoder_filters_[0], encodeComplete());
+  EXPECT_CALL(response_encoder_, encodeTrailers(_));
+  expectOnDestroy();
+  encoder_filters_[2]->callbacks_->continueEncoding();
+}
+
+// The runtime guard is enabled while a stream is in flight, after a later filter has already sent
+// the end of the stream on in place of the filter holding it. The end of the stream has then been
+// delivered to the filters after it, and they end the stream when they resume.
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, RuntimeGuardEnabledAfterEndStreamWasSentOn) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.filter_manager_continue_without_held_end_stream", "false"}});
+  setup();
+  setupFilterChain(4, 2);
+  startRequestWithSecondFilterStoppingHeaders(FilterDataStatus::StopIterationNoBuffer);
+
+  // Filter 1 continues and ends the stream, as the guard is disabled. Filter 2 stops the end of
+  // the stream.
+  EXPECT_CALL(*decoder_filters_[2], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[3], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[2], decodeData(BufferString(""), true))
+      .WillOnce(Return(FilterDataStatus::StopIterationAndBuffer));
+  EXPECT_CALL(*decoder_filters_[2], decodeComplete());
+  decoder_filters_[1]->callbacks_->continueDecoding();
+
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.filter_manager_continue_without_held_end_stream", "true"}});
+
+  // Filter 2 continues and ends the stream, although filter 0 never sent the end of it on.
+  EXPECT_CALL(*decoder_filters_[3], decodeData(BufferString(""), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[3], decodeComplete());
+  decoder_filters_[2]->callbacks_->continueDecoding();
+
+  sendHeaderOnlyResponse();
+}
+
+// A filter that moves the frame that ended the stream into the filter manager's buffer and
+// returns StopIterationNoBuffer does not hold the end of the stream: the frame is with the filter
+// manager, as it is for StopIterationAndBuffer. A later filter that resumes sends it on as the end
+// of the stream, and the filters after it do not get it a second time when the first filter
+// resumes.
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, AddDecodedDataWithNoBufferDoesNotHoldEndStream) {
+  setup();
+  setupFilterChain(4, 2);
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[1], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  startRequest(false);
+
+  EXPECT_CALL(*decoder_filters_[0], decodeData(_, true))
+      .WillOnce([&](Buffer::Instance& data, bool) -> FilterDataStatus {
+        decoder_filters_[0]->callbacks_->addDecodedData(data, true);
+        return FilterDataStatus::StopIterationNoBuffer;
+      });
+  EXPECT_CALL(*decoder_filters_[0], decodeComplete());
+  Buffer::OwnedImpl data("hello");
+  decoder_->decodeData(data, true);
+
+  // Filter 1 continues: the buffered body goes on as the end of the stream, and filter 2 stops it.
+  EXPECT_CALL(*decoder_filters_[2], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[3], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[2], decodeData(BufferString("hello"), true))
+      .WillOnce(Return(FilterDataStatus::StopIterationAndBuffer));
+  EXPECT_CALL(*decoder_filters_[2], decodeComplete());
+  decoder_filters_[1]->callbacks_->continueDecoding();
+
+  // Filter 0 resumes: filter 1 gets the body it has not seen, and filter 2, which has seen the end
+  // of the stream, does not get it again.
+  EXPECT_CALL(*decoder_filters_[1], decodeData(BufferString("hello"), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[1], decodeComplete());
+  decoder_filters_[0]->callbacks_->continueDecoding();
+
+  // Filter 2 continues: the body reaches the last filter once, as the end of the stream.
+  EXPECT_CALL(*decoder_filters_[3], decodeData(BufferString("hello"), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[3], decodeComplete());
+  decoder_filters_[2]->callbacks_->continueDecoding();
+
+  sendHeaderOnlyResponse();
+}
+
+// Encoder mirror of AddDecodedDataWithNoBufferDoesNotHoldEndStream. The response is complete once
+// the later filter has resumed.
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, AddEncodedDataWithNoBufferDoesNotHoldEndStream) {
+  setup();
+  setupFilterChain(1, 3);
+  sendHeaderOnlyRequest();
+
+  EXPECT_CALL(*encoder_filters_[2], encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*encoder_filters_[1], encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  startResponse();
+
+  EXPECT_CALL(*encoder_filters_[2], encodeData(_, true))
+      .WillOnce([&](Buffer::Instance& data, bool) -> FilterDataStatus {
+        encoder_filters_[2]->callbacks_->addEncodedData(data, true);
+        return FilterDataStatus::StopIterationNoBuffer;
+      });
+  EXPECT_CALL(*encoder_filters_[2], encodeComplete());
+  Buffer::OwnedImpl data("hello");
+  decoder_filters_.back()->callbacks_->encodeData(data, true);
+
+  EXPECT_CALL(*encoder_filters_[0], encodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(*encoder_filters_[0], encodeData(BufferString("hello"), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*encoder_filters_[0], encodeComplete());
+  EXPECT_CALL(response_encoder_, encodeData(BufferString("hello"), true));
+  expectOnDestroy();
+  encoder_filters_[1]->callbacks_->continueEncoding();
+}
+
+// A filter that stopped the headers injects them as the end of the stream from inside the callback
+// for the frame that ended the stream, and returns StopIterationNoBuffer for it. It has sent the
+// end of the stream on and does not hold it.
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest,
+       InjectDecodedHeadersWithEndStreamInDataCallback) {
+  setup();
+  setupFilterChain(3, 2);
+
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  startRequest(false);
+
+  EXPECT_CALL(*decoder_filters_[0], decodeData(_, true))
+      .WillOnce([&](Buffer::Instance&, bool) -> FilterDataStatus {
+        decoder_filters_[0]->callbacks_->injectDecodedHeadersToFilterChain(true);
+        return FilterDataStatus::StopIterationNoBuffer;
+      });
+  EXPECT_CALL(*decoder_filters_[0], decodeComplete());
+  EXPECT_CALL(*decoder_filters_[1], decodeHeaders(_, true))
+      .WillOnce(Return(FilterHeadersStatus::StopIteration));
+  EXPECT_CALL(*decoder_filters_[1], decodeComplete());
+  Buffer::OwnedImpl data("hello");
+  decoder_->decodeData(data, true);
+
+  EXPECT_CALL(*decoder_filters_[2], decodeHeaders(_, false))
+      .WillOnce(Return(FilterHeadersStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[2], decodeData(BufferString(""), true))
+      .WillOnce(Return(FilterDataStatus::Continue));
+  EXPECT_CALL(*decoder_filters_[2], decodeComplete());
+  decoder_filters_[1]->callbacks_->continueDecoding();
+
+  sendHeaderOnlyResponse();
+}
+
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, DecodingEndStreamBufferedByEarlierFilter) {
+  testDecodingEndStreamBufferedByEarlierFilter(FilterDataStatus::StopIterationAndBuffer);
+}
+
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, DecodingEndStreamWatermarkedByEarlierFilter) {
+  testDecodingEndStreamBufferedByEarlierFilter(FilterDataStatus::StopIterationAndWatermark);
+}
+
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, EncodingEndStreamBufferedByEarlierFilter) {
+  testEncodingEndStreamBufferedByEarlierFilter(FilterDataStatus::StopIterationAndBuffer);
+}
+
+TEST_F(HttpConnectionManagerImplHeldEndStreamTest, EncodingEndStreamWatermarkedByEarlierFilter) {
+  testEncodingEndStreamBufferedByEarlierFilter(FilterDataStatus::StopIterationAndWatermark);
 }
 
 // Filter continues headers iteration without ending the stream, then injects a body later.

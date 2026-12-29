@@ -390,6 +390,23 @@ envoy_cc_test_library(
 )
 
 envoy_cc_test_library(
+    name = "inject_held_body_test_filters_lib",
+    srcs = [
+        "inject_held_body_test_filters.cc",
+    ],
+    deps = [
+        ":test_filters_proto_cc_proto",
+        "//envoy/event:timer_interface",
+        "//envoy/http:filter_interface",
+        "//envoy/registry",
+        "//envoy/server:filter_config_interface",
+        "//source/common/buffer:buffer_lib",
+        "//source/extensions/filters/http/common:pass_through_filter_lib",
+        "//test/extensions/filters/http/common:empty_http_filter_config_lib",
+    ],
+)
+
+envoy_cc_test_library(
     name = "add_invalid_data_filter_lib",
     srcs = [
         "add_invalid_data_filter.cc",
