@@ -15,6 +15,9 @@ static atomic_int result_count = 0;
 static char last_host_address[64];
 static atomic_uint_least32_t last_response_code = 0;
 static atomic_uint_least64_t last_latency_ns = 0;
+// Reports whose config pointers are not the ones on_lb_config_new got and returned.
+static atomic_int bad_pointer_count = 0;
+static atomic_int destroy_count = 0;
 
 int lb_upstream_request_result_enabled(void) { return enable_result; }
 int lb_upstream_request_result_count(void) {
@@ -27,12 +30,20 @@ uint32_t lb_upstream_request_result_last_response_code(void) {
 uint64_t lb_upstream_request_result_last_latency_ns(void) {
   return atomic_load_explicit(&last_latency_ns, memory_order_relaxed);
 }
+int lb_upstream_request_result_bad_pointer_count(void) {
+  return atomic_load_explicit(&bad_pointer_count, memory_order_relaxed);
+}
+int lb_upstream_request_result_destroy_count(void) {
+  return atomic_load_explicit(&destroy_count, memory_order_relaxed);
+}
 
 void lb_upstream_request_result_reset(void) {
   enable_result = 0;
   last_host_address[0] = '\0';
   atomic_store_explicit(&last_response_code, 0, memory_order_relaxed);
   atomic_store_explicit(&last_latency_ns, 0, memory_order_relaxed);
+  atomic_store_explicit(&bad_pointer_count, 0, memory_order_relaxed);
+  atomic_store_explicit(&destroy_count, 0, memory_order_relaxed);
   atomic_store_explicit(&result_count, 0, memory_order_release);
 }
 
@@ -59,6 +70,7 @@ envoy_dynamic_module_type_lb_config_module_ptr envoy_dynamic_module_on_lb_config
 void envoy_dynamic_module_on_lb_config_destroy(
     envoy_dynamic_module_type_lb_config_module_ptr config_module_ptr) {
   (void)config_module_ptr;
+  atomic_fetch_add_explicit(&destroy_count, 1, memory_order_relaxed);
 }
 
 void envoy_dynamic_module_on_lb_config_upstream_request_result(
@@ -66,8 +78,9 @@ void envoy_dynamic_module_on_lb_config_upstream_request_result(
     envoy_dynamic_module_type_lb_config_module_ptr lb_config_module_ptr,
     envoy_dynamic_module_type_envoy_buffer host_address, uint32_t response_code,
     uint64_t latency_ns) {
-  (void)lb_config_envoy_ptr;
-  (void)lb_config_module_ptr;
+  if (lb_config_envoy_ptr == NULL || lb_config_module_ptr != &config_marker) {
+    atomic_fetch_add_explicit(&bad_pointer_count, 1, memory_order_relaxed);
+  }
   size_t length = host_address.length;
   if (length >= sizeof(last_host_address)) {
     length = sizeof(last_host_address) - 1;

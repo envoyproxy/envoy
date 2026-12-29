@@ -156,6 +156,9 @@ TEST_P(DynamicModulesLbIntegrationTest, UpstreamRequestResultReachesTheModule) {
                 ->getFunctionPointer<uint64_t (*)()>("lb_upstream_request_result_last_latency_ns")
                 .value()(),
             0);
+  EXPECT_EQ(0, module.value()
+                   ->getFunctionPointer<int (*)()>("lb_upstream_request_result_bad_pointer_count")
+                   .value()());
 }
 
 // Verify that on_server_initialized and on_timer_fired fire during server startup.

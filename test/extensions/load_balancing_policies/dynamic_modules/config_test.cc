@@ -610,6 +610,12 @@ TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsReachTheModule) {
   auto last_latency_ns =
       result_module.getFunctionPointer<uint64_t (*)()>("lb_upstream_request_result_last_latency_ns")
           .value();
+  auto bad_pointer_count =
+      result_module.getFunctionPointer<int (*)()>("lb_upstream_request_result_bad_pointer_count")
+          .value();
+  auto destroy_count =
+      result_module.getFunctionPointer<int (*)()>("lb_upstream_request_result_destroy_count")
+          .value();
 
   auto thread_aware_lb = createThreadAwareLb("lb_upstream_request_result", /*cluster_policy=*/true);
   EXPECT_EQ(
@@ -642,13 +648,44 @@ TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsReachTheModule) {
   EXPECT_EQ(3, result_count());
   EXPECT_EQ("10.0.0.4:8080", std::string(last_host_address()));
 
+  // A logical DNS host returns a new address object once it re-resolves, so the host data holds
+  // the one it reads for the call. Under ASan this fails if the address dies before the module
+  // reads it.
+  auto host5 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  ON_CALL(*host5, address()).WillByDefault([]() {
+    return Network::Utility::parseInternetAddressNoThrow("10.0.0.5", 8080, false);
+  });
+  priority_set_.runUpdateCallbacks(0, {host5}, {});
+  Upstream::HostUtility::reportUpstreamRequestResult(*host5, {200, std::chrono::milliseconds(1)});
+  EXPECT_EQ(4, result_count());
+  EXPECT_EQ("10.0.0.5:8080", std::string(last_host_address()));
+
   // The host's own reference keeps the module config alive, so a host still reports after the
   // load balancer and the config object it was built from are gone.
+  const int destroys = destroy_count();
   thread_aware_lb.reset();
   lb_configs_.clear();
+  EXPECT_EQ(destroys, destroy_count());
   Upstream::HostUtility::reportUpstreamRequestResult(*host4, {503, std::chrono::milliseconds(2)});
-  EXPECT_EQ(4, result_count());
+  EXPECT_EQ(5, result_count());
   EXPECT_EQ(503, last_response_code());
+  EXPECT_EQ(0, bad_pointer_count());
+}
+
+// The hosts of every priority get the data, the ones present at initialization and the ones an
+// update adds.
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsReachEveryPriority) {
+  auto host_p1 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  auto* host_set_p1 = priority_set_.getMockHostSet(1);
+  host_set_p1->hosts_ = {host_p1};
+  ON_CALL(*host_set_p1, hosts()).WillByDefault(ReturnRef(host_set_p1->hosts_));
+
+  auto thread_aware_lb = createThreadAwareLb("lb_upstream_request_result", /*cluster_policy=*/true);
+  EXPECT_EQ(1U, host_p1->lbPolicyDataCount());
+
+  auto host_p1_added = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.runUpdateCallbacks(1, {host_p1_added}, {});
+  EXPECT_EQ(1U, host_p1_added->lbPolicyDataCount());
 }
 
 // A module that exports the hook without enabling it, as every Rust SDK module can, gets no host

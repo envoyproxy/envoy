@@ -33,8 +33,8 @@ public:
     if (!attach_host_lb_policy_data_) {
       return absl::OkStatus();
     }
-    // The hosts are shared with the workers, so their data is added only on the main thread, which
-    // keeps a composite that built this policy per worker from adding it under a running worker.
+    // The hosts are shared with the workers, so their data is added only on the main thread, and a
+    // policy initialized off it, which no in-tree caller does, attaches nothing.
     if (!Thread::MainThread::isMainOrTestThread()) {
       IS_ENVOY_BUG("dynamic module load balancer host data must be attached on the main thread");
       return absl::OkStatus();

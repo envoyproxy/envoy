@@ -1428,9 +1428,9 @@ pub trait LoadBalancerConfig: Sync {
   /// makes after that, as a dynamic module HTTP-TCP bridge can, is reported as the host's.
   ///
   /// `host_address` is the host's current address, in the form
-  /// [`EnvoyLoadBalancer::get_host_address`] returns, so for a logical DNS host that re-resolved
-  /// during the attempt it can differ from the address the attempt used. It is valid only during
-  /// the call.
+  /// [`EnvoyLoadBalancer::get_host_address`] returns, so for a logical DNS host, whose connections
+  /// outlive a re-resolution, it can differ from the address the attempt's connection used. It is
+  /// valid only during the call.
   /// `response_code` is the status of the final response headers the host sent, as the codec
   /// decoded them, so the 200 of a successful HTTP/2 or HTTP/3 upgrade arrives as 101, or `None`
   /// when the attempt ended before final response headers arrived. `latency` runs from when the
@@ -1448,7 +1448,8 @@ pub trait LoadBalancerConfig: Sync {
   ///
   /// Runs inline on the thread that runs the request, which can be the main thread, and
   /// concurrently on multiple threads, so it should be cheap and must not block. Only the metrics
-  /// methods of `envoy_config` may be called from it. Default is a no-op.
+  /// methods of `envoy_config` may be called from it, even when it runs on the main thread.
+  /// Default is a no-op.
   fn on_upstream_request_result(
     &self,
     _envoy_config: &dyn EnvoyLbConfig,
