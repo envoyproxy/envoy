@@ -5,6 +5,7 @@
 #include "envoy/http/filter_factory.h"
 
 #include "source/extensions/filters/http/rate_limit_quota/config.h"
+#include "source/extensions/filters/http/rate_limit_quota/filter.h"
 #include "source/extensions/filters/http/rate_limit_quota/filter_persistence.h"
 
 #include "test/extensions/filters/http/rate_limit_quota/client_test_utils.h"
@@ -161,6 +162,83 @@ TEST(RateLimitQuotaFilterConfigTest, RateLimitQuotaFilterWithInvalidGrpcClient) 
   auto cb_or = factory.createFilterFactoryFromProto(filter_config, stats_prefix,
                                                     mock_stream_client->context_);
   EXPECT_THAT(cb_or, HasStatus(absl::StatusCode::kInternal, "Mock client creation failure"));
+}
+
+using RateLimitQuotaOverride =
+    envoy::extensions::filters::http::rate_limit_quota::v3::RateLimitQuotaOverride;
+
+class RateLimitQuotaRouteConfigTest : public testing::Test {
+protected:
+  absl::StatusOr<Router::RouteSpecificFilterConfigConstSharedPtr>
+  createRouteConfig(const std::string& yaml) {
+    RateLimitQuotaOverride override_config;
+    TestUtility::loadFromYaml(yaml, override_config);
+    return factory_.createRouteSpecificFilterConfig(override_config, context_,
+                                                    context_.messageValidationVisitor());
+  }
+
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+  RateLimitQuotaFilterFactory factory_;
+};
+
+TEST_F(RateLimitQuotaRouteConfigTest, BucketMatchers) {
+  auto config_or = createRouteConfig(R"EOF(
+  bucket_matchers:
+    on_no_match:
+      action:
+        name: rate_limit_quota
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.http.rate_limit_quota.v3.RateLimitQuotaBucketSettings
+          bucket_id_builder:
+            bucket_id_builder:
+              name:
+                string_value: route
+          reporting_interval: 60s
+  )EOF");
+  ASSERT_OK(config_or);
+  const auto* config = dynamic_cast<const RateLimitQuotaPerRouteConfig*>(config_or->get());
+  ASSERT_NE(config, nullptr);
+  EXPECT_NE(config->matcher(), nullptr);
+}
+
+TEST_F(RateLimitQuotaRouteConfigTest, EmptyOverrideInheritsBucketMatchers) {
+  auto config_or = createRouteConfig("{}");
+  ASSERT_OK(config_or);
+  const auto* config = dynamic_cast<const RateLimitQuotaPerRouteConfig*>(config_or->get());
+  ASSERT_NE(config, nullptr);
+  EXPECT_EQ(config->matcher(), nullptr);
+}
+
+// No config makes Envoy reject the override, or ignore it if it is marked optional.
+TEST_F(RateLimitQuotaRouteConfigTest, DomainIsNotSupported) {
+  auto config_or = createRouteConfig("domain: other");
+  ASSERT_OK(config_or);
+  EXPECT_EQ(*config_or, nullptr);
+}
+
+TEST_F(RateLimitQuotaRouteConfigTest, InvalidBucketMatchers) {
+  EXPECT_THROW_WITH_REGEX(createRouteConfig(R"EOF(
+  bucket_matchers:
+    matcher_list:
+      matchers:
+        predicate:
+          single_predicate:
+            input:
+              name: input_not_found
+              typed_config:
+                "@type": type.googleapis.com/google.protobuf.StringValue
+            value_match:
+              exact: staging
+        on_match:
+          action:
+            name: rate_limit_quota
+            typed_config:
+              "@type": type.googleapis.com/envoy.extensions.filters.http.rate_limit_quota.v3.RateLimitQuotaBucketSettings
+              reporting_interval: 60s
+  )EOF")
+                              .IgnoreError(),
+                          EnvoyException,
+                          "Didn't find a registered implementation.*'input_not_found'");
 }
 
 } // namespace

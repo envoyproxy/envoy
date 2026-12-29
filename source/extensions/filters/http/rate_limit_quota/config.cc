@@ -27,6 +27,27 @@ namespace RateLimitQuota {
 
 using TlsStore = GlobalTlsStores::TlsStore;
 
+namespace {
+
+absl::StatusOr<Matcher::MatchTreeSharedPtr<Http::HttpMatchingData>>
+createBucketMatchers(const xds::type::matcher::v3::Matcher& bucket_matchers,
+                     Server::Configuration::ServerFactoryContext& context) {
+  RateLimitOnMatchActionContext action_context;
+  RateLimitQuotaValidationVisitor visitor;
+  visitor.setSupportKeepMatching(true);
+  Matcher::MatchTreeFactory<Http::HttpMatchingData, RateLimitOnMatchActionContext> matcher_factory(
+      action_context, context, visitor);
+
+  Matcher::MatchTreeSharedPtr<Http::HttpMatchingData> matcher =
+      matcher_factory.create(bucket_matchers)();
+  if (!visitor.errors().empty()) {
+    return absl::InvalidArgumentError(absl::StrJoin(visitor.errors(), "\n"));
+  }
+  return matcher;
+}
+
+} // namespace
+
 absl::StatusOr<Http::FilterFactoryCb>
 RateLimitQuotaFilterFactory::createHttpFilterFactoryFromProtoTyped(
     const envoy::extensions::filters::http::rate_limit_quota::v3::RateLimitQuotaFilterConfig&
@@ -42,18 +63,11 @@ RateLimitQuotaFilterFactory::createHttpFilterFactoryFromProtoTyped(
   Grpc::GrpcServiceConfigWithHashKey config_with_hash_key =
       Grpc::GrpcServiceConfigWithHashKey(config->rlqs_server());
 
-  RateLimitOnMatchActionContext action_context;
-  RateLimitQuotaValidationVisitor visitor;
-  visitor.setSupportKeepMatching(true);
-  Matcher::MatchTreeFactory<Http::HttpMatchingData, RateLimitOnMatchActionContext> matcher_factory(
-      action_context, context, visitor);
-
   Matcher::MatchTreeSharedPtr<Http::HttpMatchingData> matcher = nullptr;
   if (config->has_bucket_matchers()) {
-    matcher = matcher_factory.create(config->bucket_matchers())();
-  }
-  if (!visitor.errors().empty()) {
-    return absl::InvalidArgumentError(absl::StrJoin(visitor.errors(), "\n"));
+    auto matcher_or = createBucketMatchers(config->bucket_matchers(), context);
+    RETURN_IF_NOT_OK_REF(matcher_or.status());
+    matcher = std::move(matcher_or.value());
   }
 
   std::string rlqs_server_target = config->rlqs_server().has_envoy_grpc()
@@ -76,6 +90,27 @@ RateLimitQuotaFilterFactory::createHttpFilterFactoryFromProtoTyped(
         config, context, validation_visitor, std::move(local_client), config_with_hash_key,
         matcher));
   };
+}
+
+absl::StatusOr<Router::RouteSpecificFilterConfigConstSharedPtr>
+RateLimitQuotaFilterFactory::createRouteSpecificFilterConfigTyped(
+    const envoy::extensions::filters::http::rate_limit_quota::v3::RateLimitQuotaOverride&
+        override_config,
+    Server::Configuration::ServerFactoryContext& context, ProtobufMessage::ValidationVisitor&) {
+  // A domain needs its own RLQS stream, which is not implemented for overrides. Returning no config
+  // rather than an error makes Envoy reject the override, or ignore it if it is marked optional.
+  if (!override_config.domain().empty()) {
+    ENVOY_LOG(warn, "Overriding the domain per virtual host or route is not supported");
+    return nullptr;
+  }
+
+  Matcher::MatchTreeSharedPtr<Http::HttpMatchingData> matcher = nullptr;
+  if (override_config.has_bucket_matchers()) {
+    auto matcher_or = createBucketMatchers(override_config.bucket_matchers(), context);
+    RETURN_IF_NOT_OK_REF(matcher_or.status());
+    matcher = std::move(matcher_or.value());
+  }
+  return std::make_shared<const RateLimitQuotaPerRouteConfig>(std::move(matcher));
 }
 
 /**

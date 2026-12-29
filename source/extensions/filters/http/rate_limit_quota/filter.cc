@@ -18,6 +18,7 @@
 
 #include "source/common/common/logger.h"
 #include "source/common/http/matching/data_impl.h"
+#include "source/common/http/utility.h"
 #include "source/common/matcher/matcher.h"
 #include "source/common/protobuf/utility.h"
 #include "source/extensions/filters/http/rate_limit_quota/matcher.h"
@@ -204,6 +205,7 @@ RateLimitQuotaFilter::recordBucketUsage(const Matcher::ActionConstSharedPtr& mat
 Http::FilterHeadersStatus RateLimitQuotaFilter::decodeHeaders(Http::RequestHeaderMap& headers,
                                                               bool end_stream) {
   ENVOY_LOG(trace, "decodeHeaders: end_stream = {}", end_stream);
+  applyRouteOverrides();
   // First, perform the request matching.
   absl::StatusOr<Matcher::ActionConstSharedPtr> match_result = requestMatching(headers);
   if (!match_result.ok()) {
@@ -232,6 +234,17 @@ void RateLimitQuotaFilter::handlePreviewMatch(const Matcher::ActionConstSharedPt
   Http::FilterHeadersStatus status = recordBucketUsage(skipped_action, true);
   ENVOY_LOG(debug, "Previewed matcher would have resulted in FilterHeadersStatus::{}",
             (status == Http::FilterHeadersStatus::Continue) ? "Continue" : "StopIteration");
+}
+
+void RateLimitQuotaFilter::applyRouteOverrides() {
+  // Configs are ordered from least to most specific. Each one only replaces the
+  // fields that it sets.
+  for (const RateLimitQuotaPerRouteConfig& route_config :
+       Http::Utility::getAllPerFilterConfig<RateLimitQuotaPerRouteConfig>(callbacks_)) {
+    if (route_config.matcher() != nullptr) {
+      matcher_ = route_config.matcher();
+    }
+  }
 }
 
 // TODO(tyxia) Currently request matching is only performed on the request

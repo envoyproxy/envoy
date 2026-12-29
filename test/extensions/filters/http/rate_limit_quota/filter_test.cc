@@ -48,6 +48,7 @@ using ::Envoy::StatusHelpers::HasStatusMessage;
 using envoy::type::v3::RateLimitStrategy;
 using envoy::type::v3::TokenBucket;
 using Server::Configuration::MockFactoryContext;
+using ::testing::_;
 using ::testing::NiceMock;
 
 enum class MatcherConfigType {
@@ -202,6 +203,61 @@ TEST_F(FilterTest, EmptyMatcherConfig) {
   auto match_result = filter_->requestMatching(default_headers_);
   EXPECT_THAT(match_result,
               HasStatus(absl::StatusCode::kInternal, "Matcher tree has not been initialized yet."));
+}
+
+// Returns a matcher that puts every request into the bucket {name: <name>}.
+Matcher::MatchTreeSharedPtr<Http::HttpMatchingData> catchAllMatcher(FilterTest& test,
+                                                                    const std::string& name) {
+  xds::type::matcher::v3::Matcher matcher;
+  TestUtility::loadFromYaml(fmt::format(R"EOF(
+  on_no_match:
+    action:
+      name: rate_limit_quota
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.http.rate_limit_quota.v3.RateLimitQuotaBucketSettings
+        bucket_id_builder:
+          bucket_id_builder:
+            name:
+              string_value: {}
+        reporting_interval: 60s
+  )EOF",
+                                        name),
+                            matcher);
+  return test.matcher_factory_.create(matcher)();
+}
+
+size_t bucketIdFor(const std::string& name) {
+  BucketId bucket_id;
+  (*bucket_id.mutable_bucket())["name"] = name;
+  return hashBucketId(bucket_id);
+}
+
+TEST_F(FilterTest, DecodeHeadersUsesMostSpecificBucketMatchers) {
+  match_tree_ = catchAllMatcher(*this, "filter");
+  createFilter();
+  const RateLimitQuotaPerRouteConfig vhost_config(catchAllMatcher(*this, "vhost"));
+  const RateLimitQuotaPerRouteConfig route_config(catchAllMatcher(*this, "route"));
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillOnce(testing::Return(Router::RouteSpecificFilterConfigs{&vhost_config, &route_config}));
+  EXPECT_CALL(*mock_local_client_, getBucket(bucketIdFor("route")));
+  EXPECT_CALL(*mock_local_client_, createBucket(_, bucketIdFor("route"), _, _, _, _));
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Envoy::Http::FilterHeadersStatus::Continue);
+}
+
+TEST_F(FilterTest, DecodeHeadersInheritsBucketMatchers) {
+  match_tree_ = catchAllMatcher(*this, "filter");
+  createFilter();
+  const RateLimitQuotaPerRouteConfig vhost_config(catchAllMatcher(*this, "vhost"));
+  const RateLimitQuotaPerRouteConfig route_config(nullptr);
+  EXPECT_CALL(decoder_callbacks_, perFilterConfigs())
+      .WillOnce(testing::Return(Router::RouteSpecificFilterConfigs{&vhost_config, &route_config}));
+  EXPECT_CALL(*mock_local_client_, getBucket(bucketIdFor("vhost")));
+  EXPECT_CALL(*mock_local_client_, createBucket(_, bucketIdFor("vhost"), _, _, _, _));
+
+  EXPECT_EQ(filter_->decodeHeaders(default_headers_, true),
+            Envoy::Http::FilterHeadersStatus::Continue);
 }
 
 TEST_F(FilterTest, RequestMatchingSucceeded) {

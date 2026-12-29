@@ -80,7 +80,21 @@ Rate Limit Quota Override
 
 Rate limit filter :ref:`configuration <envoy_v3_api_msg_extensions.filters.http.rate_limit_quota.v3.RateLimitQuotaFilterConfig>` can be overridden
 at the virtual host or route levels using the :ref:`RateLimitQuotaOverride <envoy_v3_api_msg_extensions.filters.http.rate_limit_quota.v3.RateLimitQuotaOverride>`
-configuration. The more specific configuration fully overrides less specific configuration.
+configuration, set in ``typed_per_filter_config``. A field set in a more specific configuration fully
+replaces that field of a less specific one, and a field that is not set is inherited.
+
+.. attention::
+
+  Only :ref:`bucket_matchers <envoy_v3_api_field_extensions.filters.http.rate_limit_quota.v3.RateLimitQuotaOverride.bucket_matchers>`
+  can be overridden. A configuration that sets
+  :ref:`domain <envoy_v3_api_field_extensions.filters.http.rate_limit_quota.v3.RateLimitQuotaOverride.domain>`
+  is rejected, or ignored entirely if it is marked
+  :ref:`optional <envoy_v3_api_field_config.route.v3.FilterConfig.is_optional>`.
+
+Quota buckets are shared by all routes and are identified by their bucket ID. If overrides produce the
+same bucket ID, they share usage counts, and the settings used when the bucket was created determine its
+``no_assignment_behavior`` and ``expired_assignment_behavior``. Use distinct bucket IDs to keep
+routes separate.
 
 gRPC Status Configuration
 -------------------------

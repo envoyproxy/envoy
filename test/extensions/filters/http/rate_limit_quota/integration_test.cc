@@ -361,6 +361,49 @@ TEST_P(RateLimitQuotaIntegrationTest, BasicFlowEmptyResponse) {
   ASSERT_TRUE(expectAllowedRequest());
 }
 
+TEST_P(RateLimitQuotaIntegrationTest, RouteOverridesBucketMatchers) {
+  initializeConfig(default_matcher_);
+  config_helper_.addConfigModifier([](envoy::extensions::filters::network::http_connection_manager::
+                                          v3::HttpConnectionManager& hcm) {
+    envoy::extensions::filters::http::rate_limit_quota::v3::RateLimitQuotaOverride override_config;
+    TestUtility::loadFromYaml(R"EOF(
+        bucket_matchers:
+          on_no_match:
+            action:
+              name: rate_limit_quota
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.http.rate_limit_quota.v3.RateLimitQuotaBucketSettings
+                bucket_id_builder:
+                  bucket_id_builder:
+                    name:
+                      string_value: route_bucket
+                reporting_interval: 60s
+        )EOF",
+                              override_config);
+    auto* route = hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0);
+    std::ignore =
+        (*route->mutable_typed_per_filter_config())["envoy.filters.http.rate_limit_quota"].PackFrom(
+            override_config);
+  });
+  HttpIntegrationTest::initialize();
+  absl::flat_hash_map<std::string, std::string> custom_headers = {{"environment", "staging"},
+                                                                  {"group", "envoy"}};
+  sendClientRequest(&custom_headers);
+
+  ASSERT_TRUE(rlqs_upstream_->waitForHttpConnection(*dispatcher_, rlqs_connection_));
+  ASSERT_TRUE(rlqs_connection_->waitForNewStream(*dispatcher_, rlqs_stream_));
+  rlqs_stream_->startGrpcStream();
+
+  RateLimitQuotaUsageReports reports;
+  ASSERT_TRUE(rlqs_stream_->waitForGrpcMessage(*dispatcher_, reports));
+  ASSERT_EQ(reports.bucket_quota_usages_size(), 1);
+  BucketId expected_bucket_id;
+  (*expected_bucket_id.mutable_bucket())["name"] = "route_bucket";
+  EXPECT_THAT(reports.bucket_quota_usages(0).bucket_id(), ProtoEq(expected_bucket_id));
+
+  ASSERT_TRUE(expectAllowedRequest());
+}
+
 TEST_P(RateLimitQuotaIntegrationTest, BasicFlowResponseNotMatched) {
   initializeConfig(default_matcher_);
   HttpIntegrationTest::initialize();
