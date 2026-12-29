@@ -74,6 +74,9 @@ void StreamRateLimiter::onTokenTimer() {
   // Write the data out, indicating end stream if we saw end stream, there is no further data to
   // send, and there are no trailers.
   write_data_cb_(data_to_write, saw_end_stream_ && buffer_.length() == 0 && !saw_trailers_);
+  if (destroyed()) {
+    return;
+  }
 
   // If there is no more data to send and we saw trailers, we need to continue iteration to release
   // the trailers to further filters.

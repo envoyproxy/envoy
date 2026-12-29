@@ -1,3 +1,5 @@
+#include <tuple>
+
 #include "envoy/extensions/filters/http/bandwidth_limit/v3/bandwidth_limit.pb.h"
 
 #include "source/extensions/filters/http/bandwidth_limit/bandwidth_limit.h"
@@ -630,6 +632,81 @@ TEST_F(FilterTest, WithTrailersNoEndStream) {
   EXPECT_EQ("50", response_trailers_.get_("bandwidth-request-filter-delay-ms"));
   EXPECT_EQ("50", response_trailers_.get_("bandwidth-response-filter-delay-ms"));
 }
+
+class BandwidthBodyWriteTeardownTest : public FilterTest,
+                                       public testing::WithParamInterface<std::tuple<bool, bool>> {
+};
+
+TEST_P(BandwidthBodyWriteTeardownTest, QueuedTrailersRespectInlineTeardown) {
+  const auto [response, destroy_during_write] = GetParam();
+  setup(fmt::format(R"(
+stat_prefix: test
+runtime_enabled:
+  default_value: true
+  runtime_key: foo_key
+enable_mode: {}
+limit_kbps: 1
+)",
+                    response ? "RESPONSE" : "REQUEST"));
+
+  ON_CALL(decoder_filter_callbacks_, bufferLimit()).WillByDefault(Return(1024));
+  ON_CALL(encoder_filter_callbacks_, bufferLimit()).WillByDefault(Return(1024));
+  auto& dispatcher =
+      response ? encoder_filter_callbacks_.dispatcher_ : decoder_filter_callbacks_.dispatcher_;
+  auto* token_timer = new NiceMock<Event::MockTimer>(&dispatcher);
+  if (response) {
+    ASSERT_EQ(Http::FilterHeadersStatus::Continue,
+              filter_->encodeHeaders(response_headers_, false));
+  } else {
+    ASSERT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  }
+
+  Buffer::OwnedImpl body("abc");
+  EXPECT_CALL(*token_timer, enableTimer(std::chrono::milliseconds(0), _));
+  if (response) {
+    ASSERT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(body, false));
+    ASSERT_EQ(Http::FilterTrailersStatus::StopIteration,
+              filter_->encodeTrailers(response_trailers_));
+  } else {
+    ASSERT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(body, false));
+    ASSERT_EQ(Http::FilterTrailersStatus::StopIteration,
+              filter_->decodeTrailers(request_trailers_));
+  }
+  EXPECT_EQ(0, body.length());
+
+  bool destroyed_in_write = false;
+  uint32_t body_writes = 0;
+  auto write = [&](Buffer::Instance& data, bool end_stream) {
+    ++body_writes;
+    EXPECT_EQ("abc", data.toString());
+    EXPECT_FALSE(end_stream);
+    data.drain(data.length());
+    if (destroy_during_write) {
+      filter_->onDestroy();
+      destroyed_in_write = true;
+    }
+  };
+  if (response) {
+    EXPECT_CALL(encoder_filter_callbacks_, injectEncodedDataToFilterChain(_, false))
+        .WillOnce(testing::Invoke(write));
+    EXPECT_CALL(encoder_filter_callbacks_, continueEncoding()).Times(destroy_during_write ? 0 : 1);
+  } else {
+    EXPECT_CALL(decoder_filter_callbacks_, injectDecodedDataToFilterChain(_, false))
+        .WillOnce(testing::Invoke(write));
+    EXPECT_CALL(decoder_filter_callbacks_, continueDecoding()).Times(destroy_during_write ? 0 : 1);
+  }
+  token_timer->invokeCallback();
+  EXPECT_EQ(1, body_writes);
+  EXPECT_EQ(destroy_during_write, destroyed_in_write);
+  filter_->onDestroy();
+}
+
+INSTANTIATE_TEST_SUITE_P(Directions, BandwidthBodyWriteTeardownTest,
+                         testing::Combine(testing::Bool(), testing::Bool()),
+                         [](const testing::TestParamInfo<std::tuple<bool, bool>>& info) {
+                           return std::string(std::get<0>(info.param) ? "Response" : "Request") +
+                                  (std::get<1>(info.param) ? "Destroyed" : "LiveControl");
+                         });
 
 } // namespace BandwidthLimitFilter
 } // namespace HttpFilters
