@@ -100,7 +100,8 @@ TEST_F(DecoderFilterChainBridgeTest, SubscribesAtConstructionAndUnsubscribesOnDe
   bridge_->detachFromFilterChain();
 }
 
-// The drain edge invokes the write-resume callback; detaching silences it.
+// The drain edge invokes the write-resume callback; detaching wakes an armed callback once (so
+// parked writers observe detached() and abort) and ignores subsequent watermark edges.
 TEST_F(DecoderFilterChainBridgeTest, ResumesCallbackWhenWatermarksDrain) {
   armResumeCallback();
 
@@ -113,11 +114,13 @@ TEST_F(DecoderFilterChainBridgeTest, ResumesCallbackWhenWatermarksDrain) {
   armResumeCallback();
   EXPECT_CALL(callbacks_, removeUpstreamWatermarkCallbacks(Ref(*bridge_)));
   bridge_->detachFromFilterChain();
+  EXPECT_TRUE(bridge_->detached());
+  EXPECT_EQ(resumed_, 2);
 
-  // The depth keeps tracking, but with no callback registered nothing is notified.
+  // Subsequent watermark edges must not notify after detach.
   bridge_->onAboveWriteBufferHighWatermark();
   bridge_->onBelowWriteBufferLowWatermark();
-  EXPECT_EQ(resumed_, 1);
+  EXPECT_EQ(resumed_, 2);
 }
 
 // Watermarks delivered before a callback is set are tracked but notify nobody.
@@ -145,10 +148,13 @@ TEST_F(DecoderFilterChainBridgeTest, CallbackRegisteredWhilePausedSeesThePause) 
 // cascaded I/O failures.
 TEST_F(DecoderFilterChainBridgeTest, UnrecoverableErrorSendsLocalReplyOnce) {
   EXPECT_FALSE(bridge_->hasUnrecoverableError());
+  EXPECT_FALSE(bridge_->detached());
+  EXPECT_CALL(callbacks_, removeUpstreamWatermarkCallbacks(Ref(*bridge_)));
   EXPECT_CALL(callbacks_, sendLocalReply(Http::Code::InternalServerError, _, _, _,
                                          "ai_protocol_manager_external_buffer_error"));
   bridge_->notifyUnrecoverableError();
   EXPECT_TRUE(bridge_->hasUnrecoverableError());
+  EXPECT_TRUE(bridge_->detached());
   bridge_->notifyUnrecoverableError();
   EXPECT_EQ(stats_.request_external_buffer_error_.value(), 1);
 }
@@ -377,10 +383,12 @@ TEST_F(EncoderFilterChainBridgeTest, ResumesCallbackWhenWatermarksDrain) {
   armResumeCallback();
   EXPECT_CALL(decoder_callbacks_, removeDownstreamWatermarkCallbacks(Ref(*bridge_)));
   bridge_->detachFromFilterChain();
+  EXPECT_TRUE(bridge_->detached());
+  EXPECT_EQ(resumed_, 2);
 
   bridge_->onAboveWriteBufferHighWatermark();
   bridge_->onBelowWriteBufferLowWatermark();
-  EXPECT_EQ(resumed_, 1);
+  EXPECT_EQ(resumed_, 2);
 }
 
 TEST_F(EncoderFilterChainBridgeTest, WatermarksWithNoCallbackAreNoOps) {
@@ -483,10 +491,13 @@ TEST_F(EncoderFilterChainBridgeEchoTest, NonEchoingResumeDoesNotDeadlockWrite) {
 // On the response path the error surfaces a 500 local reply at most once.
 TEST_F(EncoderFilterChainBridgeTest, UnrecoverableErrorSendsLocalReplyOnce) {
   EXPECT_FALSE(bridge_->hasUnrecoverableError());
+  EXPECT_FALSE(bridge_->detached());
+  EXPECT_CALL(decoder_callbacks_, removeDownstreamWatermarkCallbacks(Ref(*bridge_)));
   EXPECT_CALL(encoder_callbacks_, sendLocalReply(Http::Code::InternalServerError, _, _, _,
                                                  "ai_protocol_manager_external_buffer_error"));
   bridge_->notifyUnrecoverableError();
   EXPECT_TRUE(bridge_->hasUnrecoverableError());
+  EXPECT_TRUE(bridge_->detached());
   bridge_->notifyUnrecoverableError();
   EXPECT_EQ(stats_.response_external_buffer_error_.value(), 1);
 }

@@ -122,6 +122,7 @@ public:
       HttpFilters::AiProtocolManager::AiResponseStreamPropagator propagate_response) override;
 
   HttpFilters::AiProtocolManager::BindingUse bindingUse() const override;
+  bool handlesResponse() const override;
 
 private:
   // The backend-side transcoding instructions from filter state or else the route; each is unset

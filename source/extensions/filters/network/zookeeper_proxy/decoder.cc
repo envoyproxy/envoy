@@ -839,7 +839,8 @@ absl::Status DecoderImpl::skipString(Buffer::Instance& data, uint64_t& offset) {
     return absl::OkStatus();
   }
 
-  helper_.skip(slen.value(), offset);
+  absl::Status status = helper_.skip(data, static_cast<uint32_t>(slen.value()), offset);
+  RETURN_INVALID_ARG_ERR_IF_STATUS_NOT_OK(status, fmt::format("skipString: {}", status.message()));
 
   return absl::OkStatus();
 }
@@ -908,6 +909,9 @@ absl::Status DecoderImpl::decodeAndBufferHelper(Buffer::Instance& data, DecodeTy
 
   while (offset < data_len) {
     TRY_NEEDS_AUDIT {
+      // Reset the helper's per-packet cursor before inspecting each packet frame header.
+      helper_.reset();
+
       // Peek packet length.
       len = helper_.peekInt32(data, offset);
       EMIT_DECODER_ERR_AND_RETURN_INVALID_ARG_ERR_IF_STATUS_NOT_OK(

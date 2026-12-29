@@ -311,11 +311,7 @@ class Filter : Logger::Loggable<Logger::Id::router>,
                public Upstream::LoadBalancerContextBase,
                public RouterFilterInterface {
 public:
-  Filter(const FilterConfigSharedPtr& config, FilterStats& stats)
-      : config_(config), stats_(stats),
-        reject_early_connect_data_enabled_(config->reject_connect_request_early_data_),
-        drop_kept_body_(ENVOY_RUNTIME_FEATURE_ENABLED(
-            "envoy.reloadable_features.filter_manager_per_filter_buffer")) {}
+  Filter(const FilterConfigSharedPtr& config, FilterStats& stats);
 
   ~Filter() override;
 
@@ -607,6 +603,12 @@ private:
   envoy::config::core::v3::Metadata shadowDynamicMetadata() const;
   bool maybeRetryReset(Http::StreamResetReason reset_reason, UpstreamRequest& upstream_request,
                        TimeoutRetry is_timeout_retry);
+  // Returns false when router request body buffering is disabled and downstream has not yet sent
+  // end-of-stream, so retries fail closed instead of racing with mid-upload chunks.
+  bool canRetryWithBodyBufferingState() const {
+    return !callbacks_->streamInfo().shouldDisableRequestBodyBuffering() ||
+           downstream_end_stream_received_;
+  }
   uint32_t numRequestsAwaitingHeaders();
   // Returns true if the downstream response has started and no upstream request is left. This is
   // the state after an upstream HTTP filter local reply that is not retried completes the response
@@ -645,6 +647,8 @@ private:
   void updateOutlierDetection(Upstream::Outlier::Result result, UpstreamRequest& upstream_request,
                               std::optional<uint64_t> code);
   void completeRetry();
+  void clearRouterAutoSniAndSan();
+  void updateUpstreamTransportSocketOptions(const Http::RequestHeaderMap& headers);
   void doRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry is_timeout_retry);
   void continueDoRetry(bool can_send_early_data, bool can_use_http3, TimeoutRetry is_timeout_retry,
                        GenericConnPoolPtr generic_conn_pool);
@@ -724,6 +728,9 @@ private:
   bool exclude_http_code_stats_ : 1 = false;
   bool downstream_response_started_ : 1 = false;
   bool downstream_end_stream_ : 1 = false;
+  // Set as soon as end_stream is observed from downstream (before forwarding to upstream), so
+  // synchronous resets or upstream filter local replies on the final frame can still retry.
+  bool downstream_end_stream_received_ : 1 = false;
   bool is_retry_ : 1 = false;
   bool include_attempt_count_in_request_ : 1 = false;
   bool include_timeout_retry_header_in_request_ : 1 = false;
@@ -733,6 +740,9 @@ private:
   // True if cross-cluster retry is enabled: refreshClusterOnRetry is set in the effective retry
   // policy and there is no hedge policy (hedging is incompatible with cross-cluster retry).
   bool cross_cluster_retry_ : 1 = false;
+  // True if decodeData() skipped router body buffering for non-empty request data because the
+  // stream opted out via StreamInfo::shouldDisableRequestBodyBuffering().
+  bool skipped_request_body_buffering_ : 1 = false;
   // Indicate that ORCA report is received to process it only once in either response headers or
   // trailers.
   bool orca_load_report_received_ : 1 = false;
@@ -745,6 +755,9 @@ private:
   // dropped. See dropKeptBody().
   bool drop_kept_body_ : 1 = false;
   bool saw_local_reply_ : 1 = false;
+  bool auto_sni_applied_ : 1 = false;
+  bool auto_san_applied_ : 1 = false;
+  const bool refresh_transport_and_lb_on_retry_ : 1;
   bool retry_complete_ : 1 = false;
   bool destroyed_ : 1 = false;
 };

@@ -594,6 +594,48 @@ TEST_F(EnvoyAsyncClientImplTest, RequestHttpStartFail) {
   EXPECT_EQ(grpc_request, nullptr);
 }
 
+// Validates that the request span is marked as not sampled when the caller opts out of sampling,
+// and that the default does not override the sampling decision of the parent.
+TEST_F(EnvoyAsyncClientImplTest, RequestSpanNotSampled) {
+  MockAsyncRequestCallbacks<helloworld::HelloReply> grpc_callbacks;
+  ON_CALL(http_client_, start(_, _)).WillByDefault(Return(nullptr));
+  EXPECT_CALL(grpc_callbacks, onFailure(Status::WellKnownGrpcStatus::Unavailable, "", _));
+  helloworld::HelloRequest request_msg;
+
+  Tracing::MockSpan active_span;
+  Tracing::MockSpan* child_span{new Tracing::MockSpan()};
+  EXPECT_CALL(active_span, spawnChild_(_, "async helloworld.Greeter.SayHello egress", _))
+      .WillOnce(Return(child_span));
+  EXPECT_CALL(*child_span, setTag(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*child_span, finishSpan());
+  EXPECT_CALL(*child_span, setSampled(false));
+
+  auto* grpc_request =
+      grpc_client_->send(*method_descriptor_, request_msg, grpc_callbacks, active_span,
+                         Http::AsyncClient::RequestOptions().setSampled(false));
+  EXPECT_EQ(grpc_request, nullptr);
+}
+
+// Validates that the sampling decision of the parent is not overridden with default options.
+TEST_F(EnvoyAsyncClientImplTest, RequestSpanDefaultSampling) {
+  MockAsyncRequestCallbacks<helloworld::HelloReply> grpc_callbacks;
+  ON_CALL(http_client_, start(_, _)).WillByDefault(Return(nullptr));
+  EXPECT_CALL(grpc_callbacks, onFailure(Status::WellKnownGrpcStatus::Unavailable, "", _));
+  helloworld::HelloRequest request_msg;
+
+  Tracing::MockSpan active_span;
+  Tracing::MockSpan* child_span{new Tracing::MockSpan()};
+  EXPECT_CALL(active_span, spawnChild_(_, "async helloworld.Greeter.SayHello egress", _))
+      .WillOnce(Return(child_span));
+  EXPECT_CALL(*child_span, setTag(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*child_span, finishSpan());
+  EXPECT_CALL(*child_span, setSampled(_)).Times(0);
+
+  auto* grpc_request = grpc_client_->send(*method_descriptor_, request_msg, grpc_callbacks,
+                                          active_span, Http::AsyncClient::RequestOptions());
+  EXPECT_EQ(grpc_request, nullptr);
+}
+
 // Validates that a failure to sendHeaders() in the HTTP client returns
 // immediately with status INTERNAL.
 TEST_F(EnvoyAsyncClientImplTest, StreamHttpSendHeadersFail) {
@@ -996,6 +1038,87 @@ TEST_F(EnvoyAsyncClientImplTest, ClientDestroyedWhileWaitingForGracefulClose) {
   // Resetting the stream prevents any events from the sidestream server, possibly calling
   // deleted callbacks.
   grpc_client_ptr.reset();
+}
+
+// Verify that watermark callbacks registered via setWatermarkCallbacks() after stream creation are
+// properly unregistered by removeWatermarkCallbacks().
+TEST_F(EnvoyAsyncClientImplTest, SetAndRemoveWatermarkCallbacks) {
+  NiceMock<MockAsyncStreamCallbacks<helloworld::HelloReply>> grpc_callbacks;
+  NiceMock<Http::MockAsyncClientStream> http_stream;
+  EXPECT_CALL(http_client_, start(_, _)).WillOnce(Return(&http_stream));
+  EXPECT_CALL(http_stream, sendHeaders(_, _));
+
+  auto grpc_stream =
+      grpc_client_->start(*method_descriptor_, grpc_callbacks, Http::AsyncClient::StreamOptions());
+  ASSERT_NE(grpc_stream, nullptr);
+
+  testing::StrictMock<Http::MockSidestreamWatermarkCallbacks> watermark_callbacks;
+  EXPECT_CALL(http_stream, setWatermarkCallbacks(testing::Ref(watermark_callbacks)));
+  grpc_stream.setWatermarkCallbacks(watermark_callbacks);
+
+  EXPECT_CALL(http_stream, removeWatermarkCallbacks());
+  grpc_stream.removeWatermarkCallbacks();
+  // Calling removeWatermarkCallbacks() again is a no-op.
+  grpc_stream.removeWatermarkCallbacks();
+
+  EXPECT_CALL(http_stream, reset());
+  grpc_stream.resetStream();
+}
+
+// Verify that watermark callbacks registered via setWatermarkCallbacks() after stream creation are
+// unregistered when waitForRemoteCloseAndDelete() detaches the owner.
+TEST_F(EnvoyAsyncClientImplTest, SetWatermarkCallbacksRemovedOnWaitForRemoteCloseAndDelete) {
+  Http::AsyncClient::StreamCallbacks* http_callbacks = nullptr;
+  NiceMock<Http::MockAsyncClientStream> http_stream;
+  EXPECT_CALL(http_client_, start(_, _))
+      .WillOnce([&](Http::AsyncClient::StreamCallbacks& callbacks,
+                    const Http::AsyncClient::StreamOptions&) {
+        http_callbacks = &callbacks;
+        return &http_stream;
+      });
+  EXPECT_CALL(http_stream, sendHeaders(_, _));
+
+  {
+    NiceMock<MockAsyncStreamCallbacks<helloworld::HelloReply>> grpc_callbacks;
+    testing::StrictMock<Http::MockSidestreamWatermarkCallbacks> watermark_callbacks;
+    auto grpc_stream = grpc_client_->start(*method_descriptor_, grpc_callbacks,
+                                           Http::AsyncClient::StreamOptions());
+    ASSERT_NE(grpc_stream, nullptr);
+
+    EXPECT_CALL(http_stream, setWatermarkCallbacks(testing::Ref(watermark_callbacks)));
+    grpc_stream.setWatermarkCallbacks(watermark_callbacks);
+
+    EXPECT_CALL(http_stream, removeWatermarkCallbacks());
+    grpc_stream.waitForRemoteCloseAndDelete();
+  }
+
+  // Simulate remote close arriving after the owner and watermark callbacks have been destroyed.
+  EXPECT_CALL(http_stream, reset());
+  http_callbacks->onTrailers(
+      std::make_unique<Http::TestResponseTrailerMapImpl>(Http::TestResponseTrailerMapImpl{
+          {"grpc-status", "0"},
+      }));
+}
+
+// Verify that watermark callbacks registered via setWatermarkCallbacks() after stream creation are
+// unregistered when resetStream() cleans up the stream.
+TEST_F(EnvoyAsyncClientImplTest, SetWatermarkCallbacksRemovedOnResetStream) {
+  NiceMock<MockAsyncStreamCallbacks<helloworld::HelloReply>> grpc_callbacks;
+  NiceMock<Http::MockAsyncClientStream> http_stream;
+  EXPECT_CALL(http_client_, start(_, _)).WillOnce(Return(&http_stream));
+  EXPECT_CALL(http_stream, sendHeaders(_, _));
+
+  auto grpc_stream =
+      grpc_client_->start(*method_descriptor_, grpc_callbacks, Http::AsyncClient::StreamOptions());
+  ASSERT_NE(grpc_stream, nullptr);
+
+  testing::StrictMock<Http::MockSidestreamWatermarkCallbacks> watermark_callbacks;
+  EXPECT_CALL(http_stream, setWatermarkCallbacks(testing::Ref(watermark_callbacks)));
+  grpc_stream.setWatermarkCallbacks(watermark_callbacks);
+
+  EXPECT_CALL(http_stream, removeWatermarkCallbacks());
+  EXPECT_CALL(http_stream, reset());
+  grpc_stream.resetStream();
 }
 
 } // namespace

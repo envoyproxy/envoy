@@ -233,22 +233,27 @@ public:
   }
 
   std::optional<bool> filterDisabled(absl::string_view config_name) const override {
-    std::optional<bool> result = config_->per_filter_configs_->disabled(config_name);
-    if (result.has_value()) {
-      return result.value();
+    if (config_->per_filter_configs_ != nullptr) {
+      std::optional<bool> result = config_->per_filter_configs_->disabled(config_name);
+      if (result.has_value()) {
+        return result.value();
+      }
     }
     return DynamicRouteEntry::filterDisabled(config_name);
   }
   const RouteSpecificFilterConfig*
   mostSpecificPerFilterConfig(absl::string_view name) const override {
-    const auto* config = config_->per_filter_configs_->get(name);
+    const auto* config =
+        config_->per_filter_configs_ != nullptr ? config_->per_filter_configs_->get(name) : nullptr;
     return config ? config : DynamicRouteEntry::mostSpecificPerFilterConfig(name);
   }
   RouteSpecificFilterConfigs perFilterConfigs(absl::string_view filter_name) const override {
     auto result = DynamicRouteEntry::perFilterConfigs(filter_name);
-    const auto* cfg = config_->per_filter_configs_->get(filter_name);
-    if (cfg != nullptr) {
-      result.push_back(cfg);
+    if (config_->per_filter_configs_ != nullptr) {
+      const auto* cfg = config_->per_filter_configs_->get(filter_name);
+      if (cfg != nullptr) {
+        result.push_back(cfg);
+      }
     }
     return result;
   }

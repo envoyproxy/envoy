@@ -308,6 +308,7 @@ EXTENSIONS = {
     # Resource monitors
     #
 
+    "envoy.resource_monitors.adaptive_worker_capacity": "//source/extensions/resource_monitors/adaptive_worker_capacity:config",
     "envoy.resource_monitors.fixed_heap":               "//source/extensions/resource_monitors/fixed_heap:config",
     "envoy.resource_monitors.injected_resource":        "//source/extensions/resource_monitors/injected_resource:config",
     "envoy.resource_monitors.global_downstream_max_connections":   "//source/extensions/resource_monitors/downstream_connections:config",
@@ -443,8 +444,15 @@ EXTENSIONS = {
     # Rate limit descriptors
     #
 
+    "envoy.rate_limit_descriptors.ai_routes":           "//source/extensions/rate_limit_descriptors/ai_routes:config",
     "envoy.rate_limit_descriptors.expr":                "//source/extensions/rate_limit_descriptors/expr:config",
-    "envoy.rate_limit_descriptors.jwt_claim":            "//source/extensions/rate_limit_descriptors/jwt_claim:config",
+    "envoy.rate_limit_descriptors.jwt_claim":           "//source/extensions/rate_limit_descriptors/jwt_claim:config",
+
+    #
+    # Rate limit response consumers
+    #
+
+    "envoy.rate_limit_response_consumers.ai_routes":    "//source/extensions/rate_limit_response_consumers/ai_routes:config",
 
     #
     # IO socket

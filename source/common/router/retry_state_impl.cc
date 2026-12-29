@@ -261,6 +261,9 @@ void RetryStateImpl::resetRetry() {
   if (backoff_callback_ != nullptr) {
     cluster_.resourceManager(priority_).retries().dec();
     backoff_callback_ = nullptr;
+    if (retry_timer_) {
+      retry_timer_->disableTimer();
+    }
   }
   if (next_loop_callback_ != nullptr) {
     cluster_.resourceManager(priority_).retries().dec();
@@ -346,6 +349,9 @@ RetryStatus RetryStateImpl::shouldRetryReset(Http::StreamResetReason reset_reaso
 }
 
 RetryStatus RetryStateImpl::shouldHedgeRetryPerTryTimeout(DoRetryCallback callback) {
+  if (!enabled()) {
+    return RetryStatus::No;
+  }
   // A hedged retry on per try timeout is always retried if there are retries
   // left. NOTE: this is a bit different than non-hedged per try timeouts which
   // are only retried if the applicable retry policy specifies either

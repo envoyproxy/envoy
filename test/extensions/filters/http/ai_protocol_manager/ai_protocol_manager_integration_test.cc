@@ -449,7 +449,8 @@ typed_config:
     return Http::TestRequestHeaderMapImpl{{":method", "POST"},
                                           {":path", "/v1/chat/completions"},
                                           {":scheme", "http"},
-                                          {":authority", "sni.lyft.com"}};
+                                          {":authority", "sni.lyft.com"},
+                                          {"content-type", "application/json"}};
   }
 
   Http::TestResponseHeaderMapImpl responseHeaders(absl::string_view content_type) {
@@ -786,6 +787,7 @@ typed_config:
                                      {":path", "/test/long/url"},
                                      {":scheme", "http"},
                                      {":authority", "sni.lyft.com"},
+                                     {"content-type", "application/json"},
                                      // Marks the request internal so the x-envoy-*
                                      // timeout/hedge headers below are honored.
                                      {"x-forwarded-for", "10.0.0.1"},
@@ -965,7 +967,8 @@ typed_config:
         Http::TestRequestHeaderMapImpl{{":method", "POST"},
                                        {":path", "/v1/messages"},
                                        {":scheme", "http"},
-                                       {":authority", "sni.lyft.com"}},
+                                       {":authority", "sni.lyft.com"},
+                                       {"content-type", "application/json"}},
         "{}");
     waitForNextUpstreamRequest();
     upstream_request_->encodeHeaders(

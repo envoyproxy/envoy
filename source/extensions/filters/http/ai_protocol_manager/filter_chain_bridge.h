@@ -68,10 +68,12 @@ public:
   // concern.
   virtual void injectData(Buffer::Instance& data) PURE;
 
-  // Reports an unrecoverable external-buffer error to the bridge at most once per stream.
+  // Reports an unrecoverable external-buffer error to the bridge at most once per stream,
+  // detaching registered clients and watermark callbacks before emitting the error.
   void notifyUnrecoverableError() {
     if (!detached_ && !unrecoverable_error_reported_) {
       unrecoverable_error_reported_ = true;
+      detachFromFilterChain();
       onUnrecoverableError();
     }
   }
@@ -116,9 +118,15 @@ public:
   bool ingestPaused() const { return source_paused_; }
 
   // Registers a one-shot callback invoked when write back-pressure drains (`writePaused()` returns
-  // to false). Only one writer on a path injects at a time.
+  // to false) or when the bridge detaches (`detachFromFilterChain()` / `notifyUnrecoverableError()`
+  // so parked writers observe `detached()` and abort promptly). Only one writer on a path injects
+  // at a time.
   void setWriteResumeCallback(WriteResumeCallback cb) {
     ASSERT(write_resume_cb_ == nullptr);
+    if (detached_) {
+      cb();
+      return;
+    }
     write_resume_cb_ = std::move(cb);
   }
 
@@ -129,6 +137,9 @@ public:
   // destroys its watermark callback lists before it destroys the filters that registered with
   // them, so unsubscribing from the bridge's destructor is too late.
   void detachFromFilterChain();
+
+  // True once detachFromFilterChain() (or notifyUnrecoverableError()) has run.
+  bool detached() const { return detached_; }
 
   // True while the filter chain we inject into is above its write high watermark.
   bool writePaused() const { return write_high_watermark_count_ > 0; }

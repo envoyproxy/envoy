@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "envoy/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/v3/downstream_reverse_connection_socket_interface.pb.h"
+#include "envoy/router/string_accessor.h"
 #include "envoy/server/factory_context.h"
 #include "envoy/thread_local/thread_local.h"
 
@@ -13,6 +14,8 @@
 #include "source/common/network/address_impl.h"
 #include "source/common/network/io_socket_error_impl.h"
 #include "source/common/network/socket_impl.h"
+#include "source/common/router/string_accessor_impl.h"
+#include "source/common/stream_info/filter_state_impl.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/downstream_reverse_connection_io_handle.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/reverse_connection_io_handle.h"
@@ -55,7 +58,7 @@ protected:
     EXPECT_CALL(context_, clusterManager()).WillRepeatedly(ReturnRef(cluster_manager_));
 
     // Create the socket interface.
-    socket_interface_ = std::make_unique<ReverseTunnelInitiator>(context_);
+    socket_interface_ = std::make_unique<ReverseTunnelInitiator>();
 
     // Create the extension.
     extension_ = std::make_unique<ReverseTunnelInitiatorExtension>(context_, config_);
@@ -82,7 +85,7 @@ protected:
 
     // Create the IO handle.
     return std::make_unique<ReverseConnectionIOHandle>(test_fd, config, cluster_manager_,
-                                                       extension_.get(), *stats_scope_);
+                                                       *extension_, *stats_scope_);
   }
 
   // Helper to create a default test configuration.
@@ -743,6 +746,63 @@ TEST_F(DownstreamReverseConnectionIOHandleTest, DoubleShutdownCallNoDoubleClose)
   handle.reset();
 
   ::close(fds[1]);
+}
+
+TEST_F(DownstreamReverseConnectionIOHandleTest, MergeStateIntoSetsConnectionIdInFilterState) {
+  auto mock_socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+  mock_socket->io_handle_ = std::make_unique<Network::IoSocketHandleImpl>(101);
+  EXPECT_CALL(*mock_socket, ioHandle()).WillRepeatedly(ReturnRef(*mock_socket->io_handle_));
+
+  auto handle = std::make_unique<DownstreamReverseConnectionIOHandle>(
+      std::move(mock_socket), io_handle_.get(), "550e8400-e29b-41d4-a716-446655440000",
+      /*connection_id=*/7);
+
+  envoy::config::core::v3::Metadata metadata;
+  StreamInfo::FilterStateImpl filter_state(StreamInfo::FilterState::LifeSpan::Connection);
+  handle->mergeStateInto(metadata, filter_state);
+
+  const auto* accessor = filter_state.getDataReadOnly<Router::StringAccessor>(
+      "envoy.reverse_tunnel.initiator_connection_id");
+  ASSERT_NE(accessor, nullptr);
+  EXPECT_EQ(accessor->asString(), "550e8400-e29b-41d4-a716-446655440000");
+}
+
+TEST_F(DownstreamReverseConnectionIOHandleTest,
+       MergeStateIntoSkipsEmptyKeyAndPreservesExistingEntry) {
+  envoy::config::core::v3::Metadata metadata;
+
+  // Empty connection_key_ must not populate filter state.
+  {
+    auto mock_socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+    mock_socket->io_handle_ = std::make_unique<Network::IoSocketHandleImpl>(102);
+    EXPECT_CALL(*mock_socket, ioHandle()).WillRepeatedly(ReturnRef(*mock_socket->io_handle_));
+    auto handle = std::make_unique<DownstreamReverseConnectionIOHandle>(
+        std::move(mock_socket), io_handle_.get(), "", /*connection_id=*/8);
+
+    StreamInfo::FilterStateImpl filter_state(StreamInfo::FilterState::LifeSpan::Connection);
+    handle->mergeStateInto(metadata, filter_state);
+    EXPECT_FALSE(filter_state.hasDataWithName("envoy.reverse_tunnel.initiator_connection_id"));
+  }
+
+  // Existing filter-state entry must not be overwritten.
+  {
+    auto mock_socket = std::make_unique<NiceMock<Network::MockConnectionSocket>>();
+    mock_socket->io_handle_ = std::make_unique<Network::IoSocketHandleImpl>(103);
+    EXPECT_CALL(*mock_socket, ioHandle()).WillRepeatedly(ReturnRef(*mock_socket->io_handle_));
+    auto handle = std::make_unique<DownstreamReverseConnectionIOHandle>(
+        std::move(mock_socket), io_handle_.get(), "new-uuid", /*connection_id=*/9);
+
+    StreamInfo::FilterStateImpl filter_state(StreamInfo::FilterState::LifeSpan::Connection);
+    filter_state.setData("envoy.reverse_tunnel.initiator_connection_id",
+                         std::make_shared<Router::StringAccessorImpl>("existing-uuid"),
+                         StreamInfo::FilterState::LifeSpan::Connection);
+    handle->mergeStateInto(metadata, filter_state);
+
+    const auto* accessor = filter_state.getDataReadOnly<Router::StringAccessor>(
+        "envoy.reverse_tunnel.initiator_connection_id");
+    ASSERT_NE(accessor, nullptr);
+    EXPECT_EQ(accessor->asString(), "existing-uuid");
+  }
 }
 
 } // namespace ReverseConnection

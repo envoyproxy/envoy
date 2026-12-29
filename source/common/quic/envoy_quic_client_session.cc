@@ -18,6 +18,7 @@
 #include "absl/types/span.h"
 #include "quiche/quic/core/http/http_frames.h"
 #include "quiche/quic/core/quic_bandwidth.h"
+#include "quiche/quic/core/quic_utils.h"
 
 namespace Envoy {
 namespace Quic {
@@ -186,6 +187,13 @@ void EnvoyQuicClientSession::OnConnectionClosed(const quic::QuicConnectionCloseF
 }
 
 void EnvoyQuicClientSession::Initialize() {
+#ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
+  // A GOAWAY only stops new requests, which Envoy already enforces itself: OnHttp3GoAway() drains
+  // the connection and ShouldCreateOutgoingBidirectionalStream() ignores respect_goaway_. A server
+  // may still open streams for a live WebTransport session, so keep accepting them after GOAWAY
+  // rather than leaving them unanswered.
+  set_respect_goaway(false);
+#endif
   quic::QuicSpdyClientSession::Initialize();
   initialized_ = true;
   network_connection_->setEnvoyConnection(*this, *this);
@@ -228,7 +236,18 @@ std::unique_ptr<quic::QuicSpdyClientStream> EnvoyQuicClientSession::CreateClient
                                                  http3_options_.value());
 }
 
-quic::QuicSpdyStream* EnvoyQuicClientSession::CreateIncomingStream(quic::QuicStreamId /*id*/) {
+quic::QuicSpdyStream* EnvoyQuicClientSession::CreateIncomingStream(quic::QuicStreamId id) {
+#ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
+  // A server may open a bidirectional stream only as part of a WebTransport session. When Envoy
+  // offers WebTransport, delegate to QUICHE, which creates a QuicServerInitiatedSpdyStream: a
+  // carrier for a WEBTRANSPORT_STREAM frame which fails on any HTTP semantics. This matches
+  // server-initiated unidirectional WebTransport streams, which QUICHE accepts in the same state.
+  if (WillNegotiateWebTransport() && quic::QuicUtils::IsBidirectionalStreamId(id, version())) {
+    return quic::QuicSpdyClientSession::CreateIncomingStream(id);
+  }
+#else
+  UNREFERENCED_PARAMETER(id);
+#endif
   // Envoy doesn't support server initiated stream.
   return nullptr;
 }

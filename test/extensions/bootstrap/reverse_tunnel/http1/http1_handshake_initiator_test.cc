@@ -47,6 +47,7 @@ public:
   MOCK_METHOD(void, onHandshakeDone,
               (HandshakeOutcome outcome, std::optional<std::chrono::milliseconds> retry_after),
               (override));
+  MOCK_METHOD(absl::string_view, reverseConnectionId, (), (const, override));
 };
 
 // Builds one handshake header with a literal value.
@@ -94,6 +95,8 @@ protected:
     ON_CALL(callbacks_, srcTenantId()).WillByDefault(ReturnRef(tenant_id_));
     ON_CALL(callbacks_, srcClusterId()).WillByDefault(ReturnRef(cluster_id_));
     ON_CALL(callbacks_, srcNodeId()).WillByDefault(ReturnRef(node_id_));
+    ON_CALL(callbacks_, reverseConnectionId())
+        .WillByDefault(testing::Return(absl::string_view("test-reverse-conn-id")));
     ON_CALL(callbacks_, onHandshakeDone(_, _))
         .WillByDefault(
             [this](HandshakeOutcome outcome, std::optional<std::chrono::milliseconds> retry_after) {
@@ -114,7 +117,8 @@ protected:
 
   // Runs start() and returns the captured request bytes.
   const std::string& start(std::optional<int64_t> initiation_time_ms = std::nullopt) {
-    EXPECT_TRUE(handshake().start(initiation_time_ms).ok());
+    handshake().start(initiation_time_ms);
+    EXPECT_TRUE(outcomes_.empty());
     return written_;
   }
 
@@ -166,8 +170,8 @@ TEST_F(Http1HandshakeInitiatorTest, RequestCarriesIdentityAndCorrelationHeaders)
   EXPECT_THAT(request,
               testing::HasSubstr(absl::StrCat(kUpstreamClusterHeader, ": remote-cluster\r\n")));
   EXPECT_THAT(request, testing::HasSubstr(absl::StrCat(kWorkerIdHeader, ": worker_1\r\n")));
-  EXPECT_THAT(request, testing::HasSubstr(
-                           absl::StrCat(kConnectionIdHeader, ": ", connection_->id(), "\r\n")));
+  EXPECT_THAT(request,
+              testing::HasSubstr(absl::StrCat(kConnectionIdHeader, ": test-reverse-conn-id\r\n")));
   EXPECT_THAT(request, testing::HasSubstr("content-length: 0\r\n"));
   EXPECT_THAT(request, testing::Not(testing::HasSubstr("upgrade:")));
 }
@@ -278,8 +282,7 @@ TEST_F(Http1HandshakeInitiatorTest, EncodeFailureReportsTerminal) {
       });
   additional_headers_ = *headers;
 
-  const auto status = handshake().start(std::nullopt);
-  EXPECT_FALSE(status.ok());
+  handshake().start(std::nullopt);
   ASSERT_EQ(outcomes_.size(), 1);
   EXPECT_FALSE(outcomes_[0].accepted);
   ASSERT_TRUE(outcomes_[0].failure_reason.has_value());

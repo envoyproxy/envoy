@@ -31,16 +31,34 @@ namespace Common {
 namespace ExtAuthz {
 
 // Matchers
-HeaderKeyMatcher::HeaderKeyMatcher(std::vector<Matchers::StringMatcherPtr>&& list)
-    : matchers_(std::move(list)) {}
-
-bool HeaderKeyMatcher::matches(absl::string_view key) const {
-  return std::any_of(matchers_.begin(), matchers_.end(),
-                     [&key](auto& matcher) { return matcher->match(key); });
+HeaderKeyMatcher::HeaderKeyMatcher(const envoy::type::matcher::v3::ListStringMatcher& list,
+                                   Server::Configuration::CommonFactoryContext& context,
+                                   const std::vector<Http::LowerCaseString>& exact_keys) {
+  for (const auto& pattern : list.patterns()) {
+    if (pattern.match_pattern_case() != envoy::type::matcher::v3::StringMatcher::kExact) {
+      matchers_.push_back(std::make_unique<Matchers::StringMatcherImpl>(pattern, context));
+    } else if (pattern.ignore_case()) {
+      exact_keys_ignore_case_.insert(pattern.exact());
+    } else {
+      exact_keys_.insert(pattern.exact());
+    }
+  }
+  for (const auto& key : exact_keys) {
+    exact_keys_.insert(key.get());
+  }
 }
 
-NotHeaderKeyMatcher::NotHeaderKeyMatcher(std::vector<Matchers::StringMatcherPtr>&& list)
-    : matcher_(std::move(list)) {}
+bool HeaderKeyMatcher::matches(absl::string_view key) const {
+  return (!exact_keys_.empty() && exact_keys_.contains(key)) ||
+         (!exact_keys_ignore_case_.empty() && exact_keys_ignore_case_.contains(key)) ||
+         std::any_of(matchers_.begin(), matchers_.end(),
+                     [&key](const auto& matcher) { return matcher->match(key); });
+}
+
+NotHeaderKeyMatcher::NotHeaderKeyMatcher(const envoy::type::matcher::v3::ListStringMatcher& list,
+                                         Server::Configuration::CommonFactoryContext& context,
+                                         const std::vector<Http::LowerCaseString>& exact_keys)
+    : matcher_(list, context, exact_keys) {}
 
 bool NotHeaderKeyMatcher::matches(absl::string_view key) const { return !matcher_.matches(key); }
 
@@ -146,22 +164,23 @@ void CheckRequestUtils::setHttpRequest(
   // Calling mutable_header_map() creates the field in the request; only do so when necessary.
   auto* mutable_header_map = encode_raw_headers ? httpreq.mutable_header_map() : nullptr;
 
-  headers.iterate([encode_raw_headers, allowed_headers_matcher, disallowed_headers_matcher,
+  headers.iterate([encode_raw_headers, &allowed_headers_matcher, &disallowed_headers_matcher,
                    mutable_headers, mutable_header_map](const Envoy::Http::HeaderEntry& e) {
+    const absl::string_view key_view = e.key().getStringView();
     // Skip any client EnvoyAuthPartialBody header, which could interfere with internal use.
-    if (e.key().getStringView() == Headers::get().EnvoyAuthPartialBody.get()) {
+    if (key_view == Headers::get().EnvoyAuthPartialBody.get()) {
       return Envoy::Http::HeaderMap::Iterate::Continue;
     }
 
-    const std::string key(e.key().getStringView());
-    if (disallowed_headers_matcher != nullptr && disallowed_headers_matcher->matches(key)) {
+    if (disallowed_headers_matcher != nullptr && disallowed_headers_matcher->matches(key_view)) {
       return Envoy::Http::HeaderMap::Iterate::Continue;
     }
 
-    if (allowed_headers_matcher != nullptr && !allowed_headers_matcher->matches(key)) {
+    if (allowed_headers_matcher != nullptr && !allowed_headers_matcher->matches(key_view)) {
       return Envoy::Http::HeaderMap::Iterate::Continue;
     }
 
+    const std::string key(key_view);
     if (encode_raw_headers) {
       headerMapAddHeader(*mutable_header_map, key, std::string(e.value().getStringView()));
     } else {
@@ -305,31 +324,14 @@ MatcherSharedPtr
 CheckRequestUtils::toRequestMatchers(const envoy::type::matcher::v3::ListStringMatcher& list,
                                      bool add_http_headers,
                                      Server::Configuration::CommonFactoryContext& context) {
-  std::vector<Matchers::StringMatcherPtr> matchers(createStringMatchers(list, context));
-
-  if (add_http_headers) {
-    const std::vector<Http::LowerCaseString> keys{
-        {Http::CustomHeaders::get().Authorization, Http::Headers::get().Method,
-         Http::Headers::get().Path, Http::Headers::get().Host}};
-
-    for (const auto& key : keys) {
-      envoy::type::matcher::v3::StringMatcher matcher;
-      matcher.set_exact(key.get());
-      matchers.push_back(std::make_unique<Matchers::StringMatcherImpl>(matcher, context));
-    }
+  if (!add_http_headers) {
+    return std::make_shared<HeaderKeyMatcher>(list, context);
   }
 
-  return std::make_shared<HeaderKeyMatcher>(std::move(matchers));
-}
-
-std::vector<Matchers::StringMatcherPtr>
-CheckRequestUtils::createStringMatchers(const envoy::type::matcher::v3::ListStringMatcher& list,
-                                        Server::Configuration::CommonFactoryContext& context) {
-  std::vector<Matchers::StringMatcherPtr> matchers;
-  for (const auto& matcher : list.patterns()) {
-    matchers.push_back(std::make_unique<Matchers::StringMatcherImpl>(matcher, context));
-  }
-  return matchers;
+  const std::vector<Http::LowerCaseString> keys{
+      {Http::CustomHeaders::get().Authorization, Http::Headers::get().Method,
+       Http::Headers::get().Path, Http::Headers::get().Host}};
+  return std::make_shared<HeaderKeyMatcher>(list, context, keys);
 }
 
 } // namespace ExtAuthz

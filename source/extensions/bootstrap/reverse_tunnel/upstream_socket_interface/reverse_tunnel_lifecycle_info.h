@@ -6,6 +6,8 @@
 
 #include "envoy/network/socket.h"
 
+#include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
+
 #include "absl/strings/string_view.h"
 
 namespace Envoy {
@@ -45,7 +47,7 @@ inline constexpr absl::string_view kFilterStateFd = "envoy.reverse_tunnel.fd";
 inline constexpr absl::string_view kFilterStateInitiatorWorkerId =
     "envoy.reverse_tunnel.initiator_worker_id";
 inline constexpr absl::string_view kFilterStateInitiatorConnectionId =
-    "envoy.reverse_tunnel.initiator_connection_id";
+    ReverseConnectionUtility::FILTER_STATE_INITIATOR_CONNECTION_ID;
 
 inline constexpr absl::string_view kLifecycleEventTunnelSetup = "tunnel_setup";
 inline constexpr absl::string_view kLifecycleEventIdlePingSent = "idle_ping_sent";

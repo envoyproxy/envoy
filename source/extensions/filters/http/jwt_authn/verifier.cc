@@ -3,7 +3,6 @@
 #include "envoy/extensions/filters/http/jwt_authn/v3/config.pb.h"
 
 #include "source/common/jwt/check_audience.h"
-#include "source/common/runtime/runtime_features.h"
 
 using envoy::extensions::filters::http::jwt_authn::v3::JwtProvider;
 using envoy::extensions::filters::http::jwt_authn::v3::JwtRequirement;
@@ -426,9 +425,7 @@ public:
           // no token was present (collapsed by allow_missing). Any other
           // status is a real verification failure — signal downstream that
           // the forwarded claims are unverified.
-          if (status != Status::Ok && status != Status::JwtMissed &&
-              Runtime::runtimeFeatureEnabled(
-                  "envoy.reloadable_features.jwt_authn_add_verification_status_header")) {
+          if (status != Status::Ok && status != Status::JwtMissed) {
             ctximpl.headers().setCopy(verification_status_header_, kVerificationStatusValue);
           }
           onComplete(Status::Ok, ctximpl);

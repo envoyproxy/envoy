@@ -84,7 +84,8 @@ public:
   bool hasSessionTicketKeys() const { return !session_ticket_keys_.empty(); }
 
   // The session context id that scopes session resumption to this configuration, or empty when it
-  // is not computed, for example when certificates are supplied dynamically by a selector.
+  // is not computed, for example when certificates are supplied dynamically by a selector, or when
+  // the certificate validator doesn't support session resumption.
   absl::Span<const uint8_t> sessionContextId() const {
     return session_context_id_.has_value() ? absl::MakeConstSpan(*session_context_id_)
                                            : absl::Span<const uint8_t>();
@@ -104,7 +105,7 @@ private:
                          unsigned int inlen);
 
   absl::StatusOr<SessionContextID>
-  generateHashForSessionContextId(const std::vector<std::string>& server_names);
+  generateHashForSessionContextId(const Envoy::Ssl::ServerContextConfig& config);
 
   Ssl::TlsCertificateSelectorPtr tls_certificate_selector_;
   const std::vector<Envoy::Ssl::ServerContextConfig::SessionTicketKey> session_ticket_keys_;

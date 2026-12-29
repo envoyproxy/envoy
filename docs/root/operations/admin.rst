@@ -334,6 +334,9 @@ modify different aspects of the server:
   - To change multiple logging levels at once, set the query parameter as ``paths=<logger_name1>:<desired_level1>,<logger_name2>:<desired_level2>``.
   - To list the loggers, send a POST request to the ``/logging`` endpoint without a query parameter.
 
+  ``<desired_level>`` is one of ``trace``, ``debug``, ``info``, ``warning`` (or its alias ``warn``),
+  ``error``, ``critical`` and ``off``.
+
   If ``--enable-fine-grain-logging`` is set, the logger is represented by the path of the file it belongs to (to be specific, the path determined by ``__FILE__``),
   so the logger list will show a list of file paths, and the specific path should be used as ``<logger_name>`` to change the log level.
 

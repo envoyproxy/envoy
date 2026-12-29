@@ -13,6 +13,9 @@ PerFilterConfigs::create(const Protobuf::Map<std::string, Protobuf::Any>& typed_
                          Server::Configuration::ServerFactoryContext& factory_context,
                          ProtobufMessage::ValidationVisitor& validator,
                          Init::Manager& init_manager) {
+  if (typed_configs.empty()) {
+    return nullptr;
+  }
   absl::Status creation_status = absl::OkStatus();
   auto ret = std::unique_ptr<PerFilterConfigs>(new PerFilterConfigs(
       typed_configs, factory_context, validator, init_manager, creation_status));
@@ -129,11 +132,6 @@ const RouteSpecificFilterConfig* PerFilterConfigs::get(absl::string_view name) c
 }
 
 std::optional<bool> PerFilterConfigs::disabled(absl::string_view name) const {
-  // Quick exit if there are no configs.
-  if (configs_.empty()) {
-    return std::nullopt;
-  }
-
   const auto it = configs_.find(name);
   return it != configs_.end() ? std::optional<bool>{it->second.disabled_} : std::nullopt;
 }

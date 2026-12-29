@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "envoy/common/matchers.h"
 #include "envoy/extensions/filters/http/header_mutation/v3/header_mutation.pb.h"
 #include "envoy/http/query_params.h"
 
@@ -95,7 +96,13 @@ public:
                              const StreamInfo::StreamInfo& stream_info) const;
 
 private:
+  void mutateRequestCookies(Http::RequestHeaderMap& headers) const;
+  bool removesAnyCookie(const Http::HeaderMap::GetResult& cookie_headers) const;
+  bool shouldKeepCookie(absl::string_view cookie) const;
+
   std::unique_ptr<HeaderMutations> request_mutations_;
+  std::vector<Matchers::StringMatcherPtr> allowed_cookies_;
+  std::vector<Matchers::StringMatcherPtr> disallowed_cookies_;
   std::vector<QueryParameterMutationPtr> query_query_parameter_mutations_;
   std::unique_ptr<HeaderMutations> response_mutations_;
 

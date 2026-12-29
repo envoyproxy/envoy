@@ -280,6 +280,7 @@ public:
   const std::string LOCAL_CONNECTION_FAILURE_NAME = "local connection failure";
   const std::string REMOTE_CONNECTION_FAILURE_NAME = "remote connection failure";
   const std::string TIMEOUT_NAME = "timeout";
+  const std::string PENDING_TIMEOUT_NAME = "pending request timeout";
 
   const std::string& fromReason(ConnectionPool::PoolFailureReason reason) const {
     switch (reason) {
@@ -289,6 +290,8 @@ public:
       return REMOTE_CONNECTION_FAILURE_NAME;
     case ConnectionPool::PoolFailureReason::Timeout:
       return TIMEOUT_NAME;
+    case ConnectionPool::PoolFailureReason::PendingTimeout:
+      return PENDING_TIMEOUT_NAME;
     case ConnectionPool::PoolFailureReason::Overflow:
       return OVERFLOW_NAME;
     }

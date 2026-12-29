@@ -31,6 +31,7 @@ namespace Mcp {
   COUNTER(invalid_json)                                                                            \
   COUNTER(body_too_large)                                                                          \
   COUNTER(duplicate_keys_rejected)                                                                 \
+  COUNTER(duplicate_keys_passthrough)                                                              \
   COUNTER(header_mismatch)
 
 /**

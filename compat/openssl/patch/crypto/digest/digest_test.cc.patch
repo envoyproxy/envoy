@@ -1,6 +1,6 @@
---- a/crypto/digest/digest_test.cc	2026-04-07 10:45:08.181789615 -0400
-+++ b/crypto/digest/digest_test.cc	2026-04-07 10:46:09.648173587 -0400
-@@ -27,7 +27,7 @@
+--- a/crypto/digest/digest_test.cc
++++ b/crypto/digest/digest_test.cc
+@@ -30,7 +30,7 @@
  #include <openssl/crypto.h>
  #include <openssl/digest.h>
  #include <openssl/err.h>
@@ -9,17 +9,17 @@
  #include <openssl/md5.h>
  #include <openssl/nid.h>
  #include <openssl/obj.h>
-@@ -50,7 +50,7 @@
-   uint8_t *(*one_shot_func)(const uint8_t *, size_t, uint8_t *);
+@@ -55,7 +55,7 @@
+   bool is_xof = false;
  };
  
--static const MD md4 = {"MD4", &EVP_md4, nullptr};
-+// static const MD md4 = {"MD4", &EVP_md4, nullptr};  // OpenSSL does not support MD4
- static const MD md5 = {"MD5", &EVP_md5, &MD5};
- static const MD sha1 = {"SHA1", &EVP_sha1, &SHA1};
- static const MD sha224 = {"SHA224", &EVP_sha224, &SHA224};
-@@ -75,14 +75,14 @@
- static const DigestTestVector kTestVectors[] = {
+-const MD md4 = {"MD4", &EVP_md4, nullptr};
++// const MD md4 = {"MD4", &EVP_md4, nullptr};  // OpenSSL does not support MD4
+ const MD md5 = {"MD5", &EVP_md5, &MD5};
+ const MD sha1 = {"SHA1", &EVP_sha1, &SHA1};
+ const MD sha224 = {"SHA224", &EVP_sha224, &SHA224};
+@@ -89,14 +89,14 @@
+ const DigestTestVector kTestVectors[] = {
      // MD4 tests, from RFC 1320. (crypto/md4 does not provide a
      // one-shot MD4 function.)
 -    {md4, "", 1, "31d6cfe0d16ae931b73c59d7e0c089c0"},
@@ -41,3 +41,67 @@
  
      // MD5 tests, from RFC 1321.
      {md5, "", 1, "d41d8cd98f00b204e9800998ecf8427e"},
+@@ -314,11 +314,15 @@
+     if (!test_xof) {
+       return EVP_DigestFinal_ex(ctx, out, out_len);
+     }
++#ifndef BSSL_COMPAT
+     if (!EVP_DigestFinalXOF(ctx, out, md_size)) {
+       return 0;
+     }
+     *out_len = static_cast<unsigned>(md_size);
+     return 1;
++#else
++    return 0;  // OpenSSL has no EVP_DigestFinalXOF here
++#endif
+   };
+ 
+   ScopedEVP_MD_CTX ctx;
+@@ -352,6 +356,7 @@
+     EXPECT_EQ(expected_hex, EncodeHex(Span(digest.get(), digest_len)));
+   }
+ 
++#ifndef BSSL_COMPAT
+   if (test_xof) {
+     // Squeeze the output one character at a time.
+     auto digest = std::make_unique<uint8_t[]>(md_size);
+@@ -366,6 +371,7 @@
+     }
+     EXPECT_EQ(expected_hex, EncodeHex(Span(digest.get(), md_size)));
+   }
++#endif
+ 
+   // Test with unaligned input.
+   {
+@@ -419,6 +425,7 @@
+   }
+ 
+   // Make a copy of the digest with half the output squeezed.
++#ifndef BSSL_COMPAT
+   if (test_xof) {
+     auto digest = std::make_unique<uint8_t[]>(md_size);
+     ASSERT_TRUE(EVP_DigestInit_ex(ctx.get(), test->md.func(), nullptr));
+@@ -435,6 +442,7 @@
+                                   md_size - half_out));
+     EXPECT_EQ(expected_hex, EncodeHex(Span(digest.get(), md_size)));
+   }
++#endif
+ 
+   // Move the digest from the initial state.
+   {
+@@ -469,6 +477,7 @@
+   }
+ 
+   // Move the digest with half the output squeezed.
++#ifndef BSSL_COMPAT
+   if (test_xof) {
+     auto digest = std::make_unique<uint8_t[]>(md_size);
+     ASSERT_TRUE(EVP_DigestInit_ex(ctx.get(), test->md.func(), nullptr));
+@@ -484,6 +493,7 @@
+                                   md_size - half_out));
+     EXPECT_EQ(expected_hex, EncodeHex(Span(digest.get(), md_size)));
+   }
++#endif
+ 
+   // Test the one-shot function.
+   if (test->md.one_shot_func && test->repeat == 1 && !test_xof) {

@@ -45,6 +45,7 @@ envoy_cc_library(
 envoy_cc_test(
     name = "assertion_filter_test",
     srcs = ["assertion_filter_test.cc"],
+    coverage = False,
     deps = [
         ":config",
         ":filter_cc_proto",

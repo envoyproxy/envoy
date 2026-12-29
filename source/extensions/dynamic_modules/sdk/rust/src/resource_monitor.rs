@@ -15,8 +15,16 @@ use crate::{
 };
 #[cfg(any(test, feature = "mock"))]
 use mockall::*;
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+thread_local! {
+  // Set on the thread that creates the monitors, which is Envoy's main thread. Has no destructor,
+  // so that reading it never registers one.
+  static ON_MONITOR_CONFIG_THREAD: Cell<bool> = const { Cell::new(false) };
+}
 
 /// The outcome of [`ResourceMonitor::update_resource_usage`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -65,6 +73,10 @@ pub trait ResourceMonitor: Send + Sync {
 pub trait SynchronousFeedbackResourceMonitor: Send + Sync {
   /// Returns the pressure of the resource, which is the ratio of its usage to its limit. Envoy
   /// treats a negative or NaN pressure as 0, and a pressure above 1 as 1.
+  ///
+  /// When this method panics, Envoy gets the pressure that the most recent call on Envoy's main
+  /// thread returned, which Envoy makes at each refresh of the overload manager, or 0 before such
+  /// a call returns. That pressure stays in effect until a call returns again.
   fn resource_usage(&self) -> f64;
 
   /// Called when a load shed point with a trigger on the resource decides not to shed load, with
@@ -75,7 +87,24 @@ pub trait SynchronousFeedbackResourceMonitor: Send + Sync {
 /// The resource monitor that a module configuration holds.
 pub(crate) enum ModuleResourceMonitor {
   Refresh(Box<dyn ResourceMonitor>),
-  SynchronousFeedback(Box<dyn SynchronousFeedbackResourceMonitor>),
+  SynchronousFeedback {
+    monitor: Box<dyn SynchronousFeedbackResourceMonitor>,
+    /// The bits of the `f64` pressure that `monitor` last returned on the main thread, which a
+    /// panic reports again.
+    last_resource_pressure_bits: AtomicU64,
+  },
+}
+
+impl ModuleResourceMonitor {
+  pub(crate) fn new_synchronous_feedback(
+    monitor: Box<dyn SynchronousFeedbackResourceMonitor>,
+  ) -> Self {
+    ON_MONITOR_CONFIG_THREAD.with(|on_config_thread| on_config_thread.set(true));
+    Self::SynchronousFeedback {
+      monitor,
+      last_resource_pressure_bits: AtomicU64::new(0.0f64.to_bits()),
+    }
+  }
 }
 
 /// The Envoy-side resource monitor configuration handle backed by an opaque Envoy pointer.
@@ -238,7 +267,7 @@ pub fn envoy_dynamic_module_on_resource_monitor_config_new_impl(
     if !envoy_config.enable_synchronous_feedback() {
       return ptr::null();
     }
-    return crate::wrap_into_c_void_ptr!(ModuleResourceMonitor::SynchronousFeedback(monitor));
+    return crate::wrap_into_c_void_ptr!(ModuleResourceMonitor::new_synchronous_feedback(monitor));
   }
   match new_fn.and_then(|factory| factory(name, config, envoy_config)) {
     Some(monitor) => crate::wrap_into_c_void_ptr!(ModuleResourceMonitor::Refresh(monitor)),
@@ -299,11 +328,31 @@ ffi_export! {
   ) -> f64 {
     // Envoy only calls this hook for a monitor with synchronous feedback.
     match &*(config_ptr as *const ModuleResourceMonitor) {
-      ModuleResourceMonitor::SynchronousFeedback(monitor) => monitor.resource_usage(),
+      ModuleResourceMonitor::SynchronousFeedback {
+        monitor,
+        last_resource_pressure_bits,
+      } => {
+        let resource_pressure = monitor.resource_usage();
+        // Every worker calls this on each load shed decision, so only the main thread, which calls
+        // it at each refresh, writes the shared value.
+        if ON_MONITOR_CONFIG_THREAD.with(Cell::get) {
+          last_resource_pressure_bits.store(resource_pressure.to_bits(), Ordering::Relaxed);
+        }
+        resource_pressure
+      },
       ModuleResourceMonitor::Refresh(_) => 0.0,
     }
   }
-  on_panic = 0.0
+  // Envoy reads 0 as no pressure, which would release every trigger and overload action on the
+  // resource, so a panic keeps the last pressure, as a failed refresh does, though Envoy cannot
+  // count it as a failed update.
+  on_panic = match &*(config_ptr as *const ModuleResourceMonitor) {
+    ModuleResourceMonitor::SynchronousFeedback {
+      last_resource_pressure_bits,
+      ..
+    } => f64::from_bits(last_resource_pressure_bits.load(Ordering::Relaxed)),
+    ModuleResourceMonitor::Refresh(_) => 0.0,
+  }
 }
 
 ffi_export! {
@@ -316,7 +365,7 @@ ffi_export! {
     load_shed_point_name: abi::envoy_dynamic_module_type_envoy_buffer,
   ) {
     // Envoy only calls this hook for a monitor with synchronous feedback.
-    if let ModuleResourceMonitor::SynchronousFeedback(monitor) =
+    if let ModuleResourceMonitor::SynchronousFeedback { monitor, .. } =
       &*(config_ptr as *const ModuleResourceMonitor)
     {
       monitor.on_load_accepted(EnvoyBuffer::new_from_raw(

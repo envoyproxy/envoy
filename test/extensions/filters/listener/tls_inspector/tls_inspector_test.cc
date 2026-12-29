@@ -15,6 +15,7 @@
 #include "test/mocks/api/mocks.h"
 #include "test/mocks/network/mocks.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 
 #include "absl/strings/str_format.h"
@@ -178,7 +179,7 @@ public:
 
   void mockSysCallForPeek(std::vector<uint8_t>& client_hello, bool windows_recv = false) {
 #ifdef WIN32
-    // In some cases the syscall used for windows is recv, not readv.
+    // Single-slice reads in IoSocketHandleImpl::readv dispatch to os_sys_calls_.recv.
     if (windows_recv) {
       EXPECT_CALL(os_sys_calls_, recv(_, _, _, _))
           .WillOnce([=, &client_hello](os_fd_t, void* buffer, size_t length,
@@ -188,14 +189,14 @@ public:
             return Api::SysCallSizeResult{ssize_t(amount_to_copy), 0};
           });
     } else {
-      EXPECT_CALL(os_sys_calls_, readv(_, _, _))
+      EXPECT_CALL(os_sys_calls_, recv(_, _, _, _))
           .WillOnce(
-              [&client_hello](os_fd_t fd, const iovec* iov, int iovcnt) -> Api::SysCallSizeResult {
-                const size_t amount_to_copy = std::min(iov->iov_len, client_hello.size());
-                memcpy(iov->iov_base, client_hello.data(), amount_to_copy);
+              [&client_hello](os_fd_t, void* buffer, size_t length, int) -> Api::SysCallSizeResult {
+                const size_t amount_to_copy = std::min(length, client_hello.size());
+                memcpy(buffer, client_hello.data(), amount_to_copy);
                 return Api::SysCallSizeResult{ssize_t(amount_to_copy), 0};
               })
-          .WillOnce(Return(Api::SysCallSizeResult{ssize_t(-1), SOCKET_ERROR_AGAIN}));
+          .WillRepeatedly(Return(Api::SysCallSizeResult{ssize_t(-1), SOCKET_ERROR_AGAIN}));
     }
 #else
     (void)windows_recv;
@@ -313,14 +314,14 @@ TEST_P(TlsInspectorTest, MultipleReads) {
 #ifdef WIN32
   {
     InSequence s;
-    EXPECT_CALL(os_sys_calls_, readv(_, _, _))
+    EXPECT_CALL(os_sys_calls_, recv(_, _, _, _))
         .WillOnce(Return(Api::SysCallSizeResult{ssize_t(-1), SOCKET_ERROR_AGAIN}));
     for (size_t i = 0; i < client_hello.size(); i++) {
-      EXPECT_CALL(os_sys_calls_, readv(_, _, _))
-          .WillOnce([&client_hello, i](os_fd_t fd, const iovec* iov,
-                                       int iovcnt) -> Api::SysCallSizeResult {
-            ASSERT(iov->iov_len >= client_hello.size());
-            memcpy(iov->iov_base, client_hello.data() + i, 1);
+      EXPECT_CALL(os_sys_calls_, recv(_, _, _, _))
+          .WillOnce([&client_hello, i](os_fd_t, void* buffer, size_t length,
+                                       int) -> Api::SysCallSizeResult {
+            ASSERT(length >= client_hello.size());
+            memcpy(buffer, client_hello.data() + i, 1);
             return Api::SysCallSizeResult{ssize_t(1), 0};
           })
           .WillOnce(Return(Api::SysCallSizeResult{ssize_t(-1), SOCKET_ERROR_AGAIN}));
@@ -551,6 +552,48 @@ TEST_P(TlsInspectorTest, ConnectionJA3HashGREASE) {
   std::string hash = Envoy::Hex::encode(absl::Span<const uint8_t>(buf, MD5_DIGEST_LENGTH));
 
   testJA3(fingerprint_with_grease, true, hash);
+}
+
+// Returns the `JA3` fingerprint of a curl ClientHello with GREASE values in its cipher suites,
+// extensions and supported groups, and sets `expected_hash` to the hash of the same fingerprint
+// without the GREASE groups if `filter_grease_groups` is true, or with them otherwise.
+std::string ja3FingerprintWithGreaseGroups(bool filter_grease_groups, std::string& expected_hash) {
+  const std::string version("771");
+  const std::string ciphers("49200-49196-49192-49188-49172-49162-159-107-57-52393-52392-52394-"
+                            "49199-49195-49191-49187-49171-49161-158-103-51-255");
+  const std::string extensions("0-11-10-13-16");
+  const std::string groups("29-23-24");
+  const std::string ec_formats("0");
+  // 0x0a0a and 0xfafa are GREASE values.
+  const std::string grease("2570-64250");
+  const std::string fingerprint_with_grease =
+      absl::StrCat(version, ",", grease, "-", ciphers, ",", grease, "-", extensions, ",", grease,
+                   "-", groups, ",", ec_formats);
+  const std::string expected =
+      absl::StrCat(version, ",", ciphers, ",", extensions, ",",
+                   filter_grease_groups ? "" : grease + "-", groups, ",", ec_formats);
+  uint8_t buf[MD5_DIGEST_LENGTH];
+  MD5(reinterpret_cast<const uint8_t*>(expected.data()), expected.size(), buf);
+  expected_hash = Envoy::Hex::encode(absl::Span<const uint8_t>(buf, MD5_DIGEST_LENGTH));
+  return fingerprint_with_grease;
+}
+
+// Test that GREASE values in the supported groups are left out of the `JA3` hash.
+TEST_P(TlsInspectorTest, ConnectionJA3HashGreaseSupportedGroups) {
+  std::string hash;
+  const std::string fingerprint = ja3FingerprintWithGreaseGroups(true, hash);
+  testJA3(fingerprint, true, hash);
+}
+
+// Test that GREASE values in the supported groups are kept in the `JA3` hash when
+// `envoy.reloadable_features.ja3_filter_grease_supported_groups` is false.
+TEST_P(TlsInspectorTest, ConnectionJA3HashGreaseSupportedGroupsLegacy) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.ja3_filter_grease_supported_groups", "false"}});
+  std::string hash;
+  const std::string fingerprint = ja3FingerprintWithGreaseGroups(false, hash);
+  testJA3(fingerprint, true, hash);
 }
 
 // Test that the filter sets the correct `JA3` hash with no elliptic curves or elliptic curve point

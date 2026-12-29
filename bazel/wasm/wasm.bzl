@@ -83,7 +83,7 @@ def envoy_wasm_cc_binary(name, additional_linker_inputs = [], linkopts = [], tag
             "--js-library=$(location %s)" % str(api_js),
         ],
         tags = tags + ["manual"],
-        **kwargs
+        **kwargs,
     )
 
     wasm_kwargs = {
@@ -107,7 +107,7 @@ def wasm_rust_binary(name, tags = [], wasi = False, precompile = False, **kwargs
         name = wasm_name,
         edition = "2018",
         tags = ["manual"],
-        **kwargs
+        **kwargs,
     )
 
     bin_rule = wasm_rust_binary_rule

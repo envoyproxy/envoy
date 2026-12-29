@@ -61,9 +61,9 @@ public:
   const Network::ConnectionSocket& getSocket() const { return *owned_socket_; }
 
   /**
-   * Key the parent IOHandle uses to track this tunnel (the local address of the outbound TCP
-   * socket at handoff time). Passed to the parent on drain/close so it can drop the tunnel from
-   * tracking and dial a replacement.
+   * Key the parent IOHandle uses to track this tunnel (the per-connection reverse tunnel UUID).
+   * Passed to the parent on drain/close so it can drop the tunnel from tracking and dial a
+   * replacement.
    */
   const std::string& connectionKey() const { return connection_key_; }
 
@@ -99,6 +99,14 @@ public:
    * /reverse_tunnel/tunnels admin key. Safe to call after detachParent().
    */
   std::string connectionInfo() const;
+
+  /**
+   * Propagate the reverse tunnel's connection key into the accepted listener socket's filter
+   * state so downstream filters and access logs can correlate the accepted connection with the
+   * initiator's reverse connection ID.
+   */
+  void mergeStateInto(envoy::config::core::v3::Metadata& metadata,
+                      StreamInfo::FilterState& filter_state) override;
 
 private:
   // The socket that this IOHandle owns and manages lifetime for.

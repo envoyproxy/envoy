@@ -97,6 +97,7 @@ envoy_cc_test(
         "//source/common/buffer:buffer_lib",
         "//source/common/event:dispatcher_lib",
         "//source/common/http:codec_client_lib",
+        "//source/common/http:conn_pool_base_lib",
         "//source/common/http/http1:conn_pool_lib",
         "//source/common/network:utility_lib",
         "//source/common/upstream:upstream_includes",

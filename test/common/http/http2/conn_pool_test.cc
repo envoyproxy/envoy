@@ -680,6 +680,55 @@ TEST_F(Http2ConnPoolImplTest, MaxConcurrentRequestsPerStream) {
   EXPECT_EQ(2U, cluster_->traffic_stats_->upstream_cx_total_.value());
 }
 
+// Test that a request waiting for a stream on an established connection at its concurrent stream
+// limit fails with PendingTimeout once the cluster's pending request timeout passes, and that the
+// connection stays up and serves the next request once its stream frees.
+TEST_F(Http2ConnPoolImplTest, PendingRequestTimeoutWaitingForStream) {
+  // One connection with one stream, so that a second request waits for that stream.
+  cluster_->resetResourceManager(1, 1024, 1024, 1, 1);
+  cluster_->http2_options_.mutable_max_concurrent_streams()->set_value(1);
+  ON_CALL(*cluster_, pendingRqTimeout()).WillByDefault(Return(std::chrono::milliseconds(100)));
+  // Rebuild the pool, which reads the timeout when it is built.
+  upstream_ready_cb_ = new NiceMock<Event::MockSchedulableCallback>(&dispatcher_);
+  pool_ = std::make_unique<TestConnPoolImpl>(dispatcher_, random_, host_,
+                                             Upstream::ResourcePriority::Default, nullptr, nullptr,
+                                             state_, overload_manager_);
+
+  // The pool arms a request's timer as it queues the request, before it starts a connection, so
+  // each timer is set up after the connect timer and its newer expectation is taken first.
+  expectClientCreate();
+  bool r1_timer_destroyed = false;
+  auto* r1_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+  r1_timer->timer_destroyed_ = &r1_timer_destroyed;
+  ActiveTestRequest r1(*this, 0, false);
+  expectClientConnect(0, r1);
+  EXPECT_TRUE(r1_timer_destroyed);
+  CHECK_STATE(1 /*active*/, 0 /*pending*/, 0 /*capacity*/);
+
+  auto* r2_timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*r2_timer, enableTimer(std::chrono::milliseconds(100), _));
+  ActiveTestRequest r2(*this, 0, false);
+  CHECK_STATE(1 /*active*/, 1 /*pending*/, 0 /*capacity*/);
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_total_.value());
+
+  expectStreamReset(r2);
+  r2_timer->invokeCallback();
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::PendingTimeout, r2.callbacks_.reason_);
+  EXPECT_EQ("pending request timeout", r2.callbacks_.transport_failure_reason_);
+  EXPECT_EQ(host_, r2.callbacks_.host_);
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_rq_pending_timeout_.value());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_cx_destroy_.value());
+  CHECK_STATE(1 /*active*/, 0 /*pending*/, 0 /*capacity*/);
+
+  // Once the first request completes, the same connection serves the next one at once.
+  completeRequest(r1);
+  ActiveTestRequest r3(*this, 0, true);
+  completeRequest(r3);
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_cx_total_.value());
+
+  closeAllClients();
+}
+
 // Verifies that requests are queued up in the conn pool until the connection becomes ready.
 TEST_F(Http2ConnPoolImplTest, PendingStreams) {
   InSequence s;

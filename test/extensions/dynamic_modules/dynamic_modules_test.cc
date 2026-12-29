@@ -9,6 +9,7 @@
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
 #include "source/extensions/dynamic_modules/dynamic_modules.h"
+#include "source/extensions/dynamic_modules/worker_runtime.h"
 
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/init/mocks.h"
@@ -284,6 +285,25 @@ TEST(CreateDynamicModulesByName, DlopenDefaultSearchPath) {
 TEST(StaticModule, LoadSuccess) {
   absl::StatusOr<DynamicModulePtr> result = newStaticModule("matcher_no_op_static");
   EXPECT_OK(result);
+}
+
+// The runtime getters on a worker read the runtime a load registers, so a static module and a
+// shared object both register the serving server's runtime.
+TEST(WorkerRuntime, EveryLoadRegistersTheServerRuntime) {
+  {
+    testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+    ScopedThreadLocalServerContextSetter setter(context);
+    EXPECT_OK(newStaticModule("matcher_no_op_static"));
+    EXPECT_EQ(&context.runtime_loader_, workerRuntime());
+  }
+  EXPECT_EQ(nullptr, workerRuntime());
+  {
+    testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+    ScopedThreadLocalServerContextSetter setter(context);
+    EXPECT_OK(newDynamicModule(testSharedObjectPath("no_op", "c"), false));
+    EXPECT_EQ(&context.runtime_loader_, workerRuntime());
+  }
+  EXPECT_EQ(nullptr, workerRuntime());
 }
 
 TEST(StaticModule, SymbolNotFound) {

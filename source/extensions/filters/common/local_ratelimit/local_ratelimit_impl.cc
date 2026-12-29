@@ -23,7 +23,13 @@ public:
   double getTokensShareFactor() const override { return share_factor_.load(); }
   double onLocalClusterUpdate(const Upstream::Cluster& cluster) override {
     ASSERT_IS_MAIN_OR_TEST_THREAD();
-    const auto num = cluster.info()->endpointStats().membership_total_.value();
+    // Count the hosts from the priority set instead of reading the membership_total gauge: the
+    // gauge is a stat, so a stats matcher that excludes it would leave it at 0 and silently
+    // disable the share.
+    uint32_t num = 0;
+    for (const auto& host_set : cluster.prioritySet().hostSetsPerPriority()) {
+      num += host_set->hostCounts().hosts;
+    }
     const double new_share_factor = num == 0 ? 1.0 : 1.0 / num;
     share_factor_.store(new_share_factor);
     return new_share_factor;

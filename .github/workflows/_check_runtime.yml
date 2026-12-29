@@ -34,7 +34,8 @@ jobs:
       bazel-extra: '--config=rbe'
       cache-build-image: ${{ fromJSON(inputs.request).request.build-image.default }}
       concurrency-suffix: -${{ matrix.target }}
-      docker-cpus: ${{ matrix.docker-cpus }}
+      docker-bpf: ${{ matrix.docker-bpf || false }}
+      docker-cpus: ${{ matrix.docker-cpus || 0 }}
       error-match: |
         ERROR
         error:
@@ -42,6 +43,7 @@ jobs:
         FAILED
         FAIL:
       request: ${{ inputs.request }}
+      skip: ${{ matrix.skip || false }}
       target: ${{ matrix.target }}
       timeout-minutes: 180
       trusted: ${{ inputs.trusted }}
@@ -52,3 +54,8 @@ jobs:
         - target: cpu-detection
           name: CPU detection
           docker-cpus: 2
+          skip: ${{ ! fromJSON(inputs.request).run.check-runtime }}
+        - target: bpf
+          name: BPF
+          docker-bpf: true
+          skip: ${{ ! fromJSON(inputs.request).run.check-runtime-bpf }}
