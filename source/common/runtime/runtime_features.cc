@@ -79,6 +79,10 @@ RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_rtld_now);
 // changes nothing, so it never turns a header-only request or response into one with an empty body.
 // Disable to restore the previous behavior, in which such an append created an empty buffered body.
 RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_skip_empty_buffered_append);
+// When enabled, which is the default, a UDP listener dynamic module's send_datagram returns false
+// when the listener's packet writer reports a failed or blocked send. Disable to restore the
+// previous behavior, in which it returned true once the datagram reached the writer.
+RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_udp_send_datagram_result);
 // When enabled, the filter factory of an ECDS HTTP filter uses the stats prefix of its parent
 // (e.g. "http.<stat_prefix>.") rather than "extension_config_discovery.<type>.<name>.".
 RUNTIME_GUARD(envoy_reloadable_features_ecds_filter_use_parent_stats_prefix);

@@ -8735,7 +8735,12 @@ bool envoy_dynamic_module_callback_udp_listener_filter_get_local_address(
  * envoy_dynamic_module_callback_udp_listener_filter_send_datagram is called by the module to
  * send a datagram.
  *
- * @return true if the datagram was sent, false otherwise.
+ * @return true if the listener's packet writer accepted the datagram. It returns false when the
+ * peer address cannot be parsed, when no peer or local address is known, or when the writer
+ * reports a failed or blocked send, which drops the datagram. After a blocked send the writer stays
+ * blocked until the socket is writable again, so the module should not send any datagram at
+ * once. A writer that batches datagrams reports success for one it only queued, so true does not
+ * prove the datagram was sent.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_udp_listener_filter_send_datagram(

@@ -1,6 +1,8 @@
+#include <functional>
 #include <vector>
 
 #include "source/common/network/address_impl.h"
+#include "source/common/network/io_socket_error_impl.h"
 #include "source/common/network/utility.h"
 #include "source/common/stats/isolated_store_impl.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
@@ -10,6 +12,7 @@
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/server/overload_manager.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -576,6 +579,66 @@ TEST_F(DynamicModuleUdpListenerFilterAbiCallbackTest, SendDatagramIpv6) {
                                                                               peer_addr_buf, 9999));
 
   filter_->setCurrentDataForTest(nullptr);
+}
+
+namespace {
+
+// Sends one datagram to the current peer through a listener whose packet writer returns
+// send_result, and returns what send_datagram reported.
+bool sendDatagramWithResult(DynamicModuleUdpListenerFilter& filter,
+                            NiceMock<Network::MockUdpReadFilterCallbacks>& callbacks,
+                            std::function<Api::IoCallUint64Result()> send_result) {
+  Network::UdpRecvData data;
+  data.buffer_ = std::make_unique<Buffer::OwnedImpl>("request");
+  data.addresses_.peer_ = Network::Utility::parseInternetAddressAndPortNoThrow("1.2.3.4:1234");
+  data.addresses_.local_ = Network::Utility::parseInternetAddressAndPortNoThrow("10.0.0.1:5000");
+
+  NiceMock<Network::MockUdpListener> listener;
+  EXPECT_CALL(callbacks, udpListener()).WillRepeatedly(testing::ReturnRef(listener));
+  EXPECT_CALL(listener, send(testing::_))
+      .WillOnce([&send_result](const Network::UdpSendData& send_data) {
+        EXPECT_EQ("reply", send_data.buffer_.toString());
+        EXPECT_EQ("1.2.3.4", send_data.peer_address_.ip()->addressAsString());
+        return send_result();
+      });
+
+  filter.setCurrentDataForTest(&data);
+  const char* reply = "reply";
+  const bool sent = envoy_dynamic_module_callback_udp_listener_filter_send_datagram(
+      static_cast<void*>(&filter), {reply, 5}, {nullptr, 0}, 0);
+  filter.setCurrentDataForTest(nullptr);
+  // The callbacks outlive this listener, so drop the action that returns it.
+  testing::Mock::VerifyAndClearExpectations(&callbacks);
+  return sent;
+}
+
+} // namespace
+
+// A send that the socket would block, so the writer drops the datagram, reports false.
+TEST_F(DynamicModuleUdpListenerFilterAbiCallbackTest, SendDatagramBlockedSendReturnsFalse) {
+  EXPECT_FALSE(sendDatagramWithResult(*filter_, callbacks_, [] {
+    return Api::IoCallUint64Result(0, Network::IoSocketError::getIoSocketEagainError());
+  }));
+}
+
+// A send that the socket fails reports false.
+TEST_F(DynamicModuleUdpListenerFilterAbiCallbackTest, SendDatagramFailedSendReturnsFalse) {
+  EXPECT_FALSE(sendDatagramWithResult(*filter_, callbacks_, [] {
+    return Api::IoCallUint64Result(0, Network::IoSocketError::create(EMSGSIZE));
+  }));
+}
+
+// With the runtime guard off, a blocked or failed send still reports true, as before the guard.
+TEST_F(DynamicModuleUdpListenerFilterAbiCallbackTest, SendDatagramFailedSendWithTheGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.dynamic_modules_udp_send_datagram_result", "false"}});
+  EXPECT_TRUE(sendDatagramWithResult(*filter_, callbacks_, [] {
+    return Api::IoCallUint64Result(0, Network::IoSocketError::getIoSocketEagainError());
+  }));
+  EXPECT_TRUE(sendDatagramWithResult(*filter_, callbacks_, [] {
+    return Api::IoCallUint64Result(0, Network::IoSocketError::create(EMSGSIZE));
+  }));
 }
 
 TEST_F(DynamicModuleUdpListenerFilterAbiCallbackTest, GetWorkerIndex) {
