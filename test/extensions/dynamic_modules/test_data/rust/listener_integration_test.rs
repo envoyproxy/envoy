@@ -31,6 +31,7 @@ fn new_listener_filter_config_fn<EC: EnvoyListenerFilterConfig, ELF: EnvoyListen
       load_shed_point: envoy_filter_config
         .get_load_shed_point(std::str::from_utf8(config).unwrap()),
     })),
+    "max_read_bytes_panic" => Some(Box::new(MaxReadBytesPanicFilterConfig)),
     _ => panic!("unknown filter name: {name}"),
   }
 }
@@ -458,5 +459,35 @@ impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for LoadShedPointFilter {
     }
     envoy_filter.close_socket(Some("load_shed"));
     abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration
+  }
+}
+
+// =============================================================================
+// Max Read Bytes Panic Test Filter
+// =============================================================================
+
+// Stops iteration on accept and panics when Envoy asks for the read limit to set up the read. No
+// other hook is running then, so only the close that CatchUnwind schedules can reject the
+// connection, and the filter must be wrapped in it.
+struct MaxReadBytesPanicFilterConfig;
+
+impl<ELF: EnvoyListenerFilter> ListenerFilterConfig<ELF> for MaxReadBytesPanicFilterConfig {
+  fn new_listener_filter(&self, _envoy: &mut ELF) -> Box<dyn ListenerFilter<ELF>> {
+    Box::new(CatchUnwind::new(MaxReadBytesPanicFilter))
+  }
+}
+
+struct MaxReadBytesPanicFilter;
+
+impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for MaxReadBytesPanicFilter {
+  fn on_accept(
+    &self,
+    _envoy_filter: &mut ELF,
+  ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
+    abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration
+  }
+
+  fn max_read_bytes(&self, _envoy_filter: &mut ELF) -> usize {
+    panic!("max_read_bytes panic")
   }
 }

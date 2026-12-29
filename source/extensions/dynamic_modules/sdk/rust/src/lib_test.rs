@@ -9093,16 +9093,21 @@ fn test_catch_unwind_listener_on_data_panic() {
 
 // Expects `closes` rejections: the socket closes first, then the filter chain ends.
 fn expect_listener_rejections(envoy: &mut listener::MockEnvoyListenerFilter, closes: usize) {
-  envoy
-    .expect_close_socket()
-    .withf(|details| *details == Some("filter panic"))
-    .times(closes)
-    .return_const(());
-  envoy
-    .expect_continue_filter_chain()
-    .with(mockall::predicate::eq(false))
-    .times(closes)
-    .return_const(());
+  let mut seq = mockall::Sequence::new();
+  for _ in 0 .. closes {
+    envoy
+      .expect_close_socket()
+      .withf(|details| *details == Some("filter panic"))
+      .times(1)
+      .in_sequence(&mut seq)
+      .return_const(());
+    envoy
+      .expect_continue_filter_chain()
+      .with(mockall::predicate::eq(false))
+      .times(1)
+      .in_sequence(&mut seq)
+      .return_const(());
+  }
 }
 
 // Expects `commits` scheduled closes.

@@ -659,7 +659,8 @@ impl<ENF: EnvoyNetworkFilter, F: NetworkFilter<ENF>> NetworkFilter<ENF> for Catc
 use crate::listener::{EnvoyListenerFilter, EnvoyListenerFilterScheduler, ListenerFilter};
 
 impl<F> CatchUnwind<F> {
-  /// Closes the socket and ends the filter chain, once, since closing it twice is an error.
+  /// Closes the socket and ends the filter chain, once. The filter may have closed the socket
+  /// itself before it failed, which the wrapper cannot see, and Envoy skips a second close.
   /// Outside of `on_accept` and `on_data`, closing the socket alone would leave the connection to
   /// the listener filter timeout. Inside them, ending the chain replaces a successful continue that
   /// the hook asked for before it failed, which Envoy applies once the hook returns.

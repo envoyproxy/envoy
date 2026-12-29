@@ -175,6 +175,25 @@ TEST_P(DynamicModulesListenerSdkIntegrationTest, FilterStateTyped) {
   tcp_client->close();
 }
 
+// A filter wrapped in the Rust SDK's CatchUnwind stops on accept and then panics in max_read_bytes,
+// which Envoy calls to set up the read once the accept hook has returned. The wrapper answers with
+// a limit of zero, so Envoy calls no other hook of the filter, and only the close that the wrapper
+// schedules can reject the connection. The listener filter timeout is far longer than the client
+// waits, so the disconnect cannot come from it. Rust-only because CatchUnwind is in the Rust SDK.
+TEST_P(DynamicModulesListenerSdkIntegrationTest, MaxReadBytesPanicRejectsBeforeTimeout) {
+  if (GetParam() != "rust") {
+    GTEST_SKIP() << "the max_read_bytes_panic filter is only in the rust test module";
+  }
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+    listener->mutable_listener_filters_timeout()->set_seconds(3600);
+  });
+  initializeFilter("max_read_bytes_panic");
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+  tcp_client->waitForDisconnect();
+}
+
 class DynamicModulesListenerLoadShedPointIntegrationTest
     : public BaseOverloadIntegrationTest,
       public DynamicModulesListenerSdkIntegrationTest {
