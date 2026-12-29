@@ -465,6 +465,7 @@ void MultiConnectionBaseImpl::dumpState(std::ostream& os, int indent_level) cons
 }
 
 ClientConnectionPtr MultiConnectionBaseImpl::createNextConnection() {
+  ASSERT(connection_provider_->hasNextConnection());
   ClientConnectionPtr connection;
   while (connection_provider_->hasNextConnection() && connection == nullptr) {
     connection = connection_provider_->createNextConnection(id_);
