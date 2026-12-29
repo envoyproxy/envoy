@@ -195,9 +195,11 @@ void WebTransportSessionBridge::OnSessionClosed(webtransport::SessionErrorCode e
 void WebTransportSessionBridge::bridgeIncomingStream(webtransport::Stream* local_stream,
                                                      webtransport::Stream* peer_stream) {
   if (!local_stream || !peer_stream) {
-    ENVOY_LOG(warn, "WebTransport bridge: failed to create stream pair");
+    ENVOY_LOG(debug, "WebTransport bridge: failed to create stream pair");
     if (local_stream) {
+      // Abort both directions so the peer neither waits for data nor keeps sending.
       local_stream->ResetWithUserCode(0);
+      local_stream->SendStopSending(0);
     }
     return;
   }
@@ -212,13 +214,17 @@ void WebTransportSessionBridge::bridgeIncomingStream(webtransport::Stream* local
   bridge->start();
 }
 
-void WebTransportSessionBridge::OnIncomingBidirectionalStreamAvailable() {
-  if (!session_state_->downstreamAlive() || !session_state_->upstreamAlive() || closed_) {
-    ENVOY_LOG(debug, "WebTransport session bridge: ignoring incoming stream because peer is dead");
-    return;
-  }
+bool WebTransportSessionBridge::canForward() const {
+  return session_state_->downstreamAlive() && session_state_->upstreamAlive() && !closed_;
+}
 
+void WebTransportSessionBridge::OnIncomingBidirectionalStreamAvailable() {
+  // Checked per stream: bridging one stream can synchronously close either session.
   while (true) {
+    if (!canForward()) {
+      ENVOY_LOG(debug, "WebTransport session bridge: ignoring incoming stream, peer is dead");
+      return;
+    }
     webtransport::Stream* local_stream = localSession()->AcceptIncomingBidirectionalStream();
     if (!local_stream) {
       break;
@@ -229,12 +235,12 @@ void WebTransportSessionBridge::OnIncomingBidirectionalStreamAvailable() {
 }
 
 void WebTransportSessionBridge::OnIncomingUnidirectionalStreamAvailable() {
-  if (!session_state_->downstreamAlive() || !session_state_->upstreamAlive() || closed_) {
-    ENVOY_LOG(debug, "WebTransport session bridge: ignoring incoming stream because peer is dead");
-    return;
-  }
-
+  // Checked per stream: bridging one stream can synchronously close either session.
   while (true) {
+    if (!canForward()) {
+      ENVOY_LOG(debug, "WebTransport session bridge: ignoring incoming stream, peer is dead");
+      return;
+    }
     webtransport::Stream* local_stream = localSession()->AcceptIncomingUnidirectionalStream();
     if (!local_stream) {
       break;
@@ -245,7 +251,7 @@ void WebTransportSessionBridge::OnIncomingUnidirectionalStreamAvailable() {
 }
 
 void WebTransportSessionBridge::OnDatagramReceived(absl::string_view datagram) {
-  if (!session_state_->downstreamAlive() || !session_state_->upstreamAlive() || closed_) {
+  if (!canForward()) {
     ENVOY_LOG(debug,
               "WebTransport session bridge: ignoring incoming datagram because peer is dead");
     return;
@@ -272,10 +278,85 @@ void WebTransportSessionBridge::installBridge(Http::WebTransportSession& downstr
 
   auto ds_bridge = std::make_unique<WebTransportSessionBridge>(session_state, true);
   auto us_bridge = std::make_unique<WebTransportSessionBridge>(session_state, false);
+  WebTransportSessionBridge* ds_bridge_ptr = ds_bridge.get();
+  WebTransportSessionBridge* us_bridge_ptr = us_bridge.get();
   // Transfer ownership to the sessions via setWebTransportVisitor (which wraps the concrete
   // WebTransportHttp3::SetVisitor; the interface decouples installBridge from the concrete type).
+  // Installed first, so a close that a drain write causes reaches the bridge and stops the drain.
   downstream_session.setWebTransportVisitor(std::move(ds_bridge));
   upstream_session.setWebTransportVisitor(std::move(us_bridge));
+
+  // A peer may open streams before the bridge exists, e.g. an upstream stream that overtakes the
+  // 2xx response. QUICHE queued them and notified its no-op visitor, and SetVisitor() does not
+  // replay that, so drain both sides now. If either session dropped the visitor (e.g. a mock),
+  // its destructor cleared that side of session_state.
+  if (!session_state->downstreamAlive() || !session_state->upstreamAlive()) {
+    return;
+  }
+  ds_bridge_ptr->OnIncomingBidirectionalStreamAvailable();
+  ds_bridge_ptr->OnIncomingUnidirectionalStreamAvailable();
+  us_bridge_ptr->OnIncomingBidirectionalStreamAvailable();
+  us_bridge_ptr->OnIncomingUnidirectionalStreamAvailable();
+}
+
+namespace {
+
+// Installed on an upstream WebTransport session that has no downstream session to bridge to:
+// refuses every stream the server opens instead of leaving it queued until the CONNECT closes.
+class RejectingSessionVisitor : public webtransport::SessionVisitor,
+                                protected Logger::Loggable<Logger::Id::quic_stream> {
+public:
+  explicit RejectingSessionVisitor(webtransport::Session& session) : session_(session) {}
+
+  void OnSessionReady() override {}
+  void OnSessionClosed(webtransport::SessionErrorCode /*error_code*/,
+                       const std::string& /*error_message*/) override {
+    session_.reset();
+  }
+  void OnIncomingBidirectionalStreamAvailable() override {
+    while (session_.has_value()) {
+      webtransport::Stream* stream = session_->AcceptIncomingBidirectionalStream();
+      if (stream == nullptr) {
+        return;
+      }
+      ENVOY_LOG(debug, "WebTransport: rejecting bidirectional stream without downstream session");
+      stream->ResetWithUserCode(0);
+      stream->SendStopSending(0);
+    }
+  }
+  void OnIncomingUnidirectionalStreamAvailable() override {
+    while (session_.has_value()) {
+      webtransport::Stream* stream = session_->AcceptIncomingUnidirectionalStream();
+      if (stream == nullptr) {
+        return;
+      }
+      ENVOY_LOG(debug, "WebTransport: rejecting unidirectional stream without downstream session");
+      // Read-only for us, so there is no write side to reset.
+      stream->SendStopSending(0);
+    }
+  }
+  void OnDatagramReceived(absl::string_view /*datagram*/) override {}
+  void OnCanCreateNewOutgoingBidirectionalStream() override {}
+  void OnCanCreateNewOutgoingUnidirectionalStream() override {}
+
+private:
+  OptRef<webtransport::Session> session_;
+};
+
+} // namespace
+
+// static
+void WebTransportSessionBridge::installRejectingVisitor(Http::WebTransportSession& session) {
+  webtransport::Session* raw = session.rawWebTransportSession();
+  if (raw == nullptr) {
+    return;
+  }
+  // Drain streams queued before this point first, while the visitor is still owned here: the
+  // session owns it afterwards and may not keep it (e.g. a mock).
+  auto visitor = std::make_unique<RejectingSessionVisitor>(*raw);
+  visitor->OnIncomingBidirectionalStreamAvailable();
+  visitor->OnIncomingUnidirectionalStreamAvailable();
+  session.setWebTransportVisitor(std::move(visitor));
 }
 
 } // namespace Quic

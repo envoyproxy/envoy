@@ -186,6 +186,19 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   ///
   /// This must return [`abi::envoy_dynamic_module_type_on_network_filter_data_status`] to
   /// indicate the status of the new connection processing.
+  ///
+  /// `StopIteration` keeps the later filters waiting. They start when the module calls
+  /// [`EnvoyNetworkFilter::continue_reading`] or [`EnvoyNetworkFilter::inject_read_data`], or
+  /// returns `Continue`, the default, from [`NetworkFilter::on_read`]. They also start when an
+  /// earlier filter continues with an empty buffer, for example after it consumed all the data,
+  /// since `on_read` is not called for an empty buffer before the end of the stream.
+  ///
+  /// A module that waits for a decision returns `StopIteration` from `on_read` until it has the
+  /// decision. When the decision arrives outside `on_read`, the module then calls
+  /// `continue_reading`, since Envoy does not call `on_read` when the decision arrives. Such a
+  /// module is placed first in the chain. A later filter such as the TCP proxy can keep reads
+  /// disabled at least until it starts, so `on_read` may not be called while the later filters
+  /// wait, and a decision that needs data from the connection may never come.
   fn on_new_connection(
     &self,
     _envoy_filter: &mut ENF,
@@ -200,6 +213,15 @@ pub trait NetworkFilter<ENF: EnvoyNetworkFilter> {
   ///
   /// This must return [`abi::envoy_dynamic_module_type_on_network_filter_data_status`] to
   /// indicate the status of the read data processing.
+  ///
+  /// `Continue`, the default, invokes the later filters, also when
+  /// [`NetworkFilter::on_new_connection`] returned `StopIteration`. After `StopIteration`, data
+  /// from the connection that the module leaves in the buffer stays there, and the next call sees
+  /// it again, but there is no next call until more data or the end of the stream arrives, reads
+  /// are enabled again, or an earlier filter continues or injects data. Outside this hook,
+  /// [`EnvoyNetworkFilter::continue_reading`] passes the data on without waiting. Envoy does not
+  /// keep data that an earlier filter injected, so the module copies what it needs of it before it
+  /// returns `StopIteration`.
   fn on_read(
     &self,
     _envoy_filter: &mut ENF,
@@ -374,13 +396,15 @@ pub trait EnvoyNetworkFilter {
   /// Write data directly to the connection (downstream).
   fn write(&mut self, data: &[u8], end_stream: bool);
 
-  /// Inject data into the read filter chain (after this filter).
+  /// Inject data into the read filter chain (after this filter). This starts the later filters if
+  /// they have not started yet.
   fn inject_read_data(&mut self, data: &[u8], end_stream: bool);
 
   /// Inject data into the write filter chain (after this filter).
   fn inject_write_data(&mut self, data: &[u8], end_stream: bool);
 
-  /// Continue reading after returning StopIteration.
+  /// Continue reading after returning StopIteration from [`NetworkFilter::on_new_connection`] or
+  /// [`NetworkFilter::on_read`].
   fn continue_reading(&mut self);
 
   /// Close the connection.
