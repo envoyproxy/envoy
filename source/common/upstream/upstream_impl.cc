@@ -2774,12 +2774,8 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
       current_priority_hosts.size());
   // Keep track of hosts we're adding (or replacing)
   absl::flat_hash_set<std::string> new_hosts_for_current_priority(new_hosts.size());
-  // Keep track of hosts for which locality is changed.
-  absl::flat_hash_set<std::string> hosts_with_updated_locality_for_current_priority(
-      current_priority_hosts.size());
-  // Keep track of hosts for which active health check flag is changed.
-  absl::flat_hash_set<std::string> hosts_with_active_health_check_flag_changed(
-      current_priority_hosts.size());
+  // Keep track of replaced hosts that should be removed immediately.
+  absl::flat_hash_set<std::string> hosts_to_remove_immediately;
   HostVector final_hosts;
   final_hosts.reserve(new_hosts.size() + current_priority_hosts.size());
   for (const HostSharedPtr& host : new_hosts) {
@@ -2810,15 +2806,12 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
     bool locality_changed = false;
     locality_changed =
         (existing_host_found && (!LocalityEqualTo()(host->locality(), existing_host->locality())));
-    if (locality_changed) {
-      hosts_with_updated_locality_for_current_priority.emplace(host_address_string);
-    }
-
     const bool active_health_check_flag_changed =
         (health_checker_ != nullptr && existing_host_found &&
          existing_host->disableActiveHealthCheck() != host->disableActiveHealthCheck());
-    if (active_health_check_flag_changed) {
-      hosts_with_active_health_check_flag_changed.emplace(host_address_string);
+    if (locality_changed || active_health_check_flag_changed ||
+        (health_check_address_list_changed && !health_check_address_changed)) {
+      hosts_to_remove_immediately.emplace(host_address_string);
     }
     const bool endpoint_hostname_changed =
         (existing_host_found && host->hostname() != existing_host->hostname());
@@ -2956,17 +2949,10 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
       health_checker_ != nullptr && !info()->drainConnectionsOnHostRemoval();
   if (!current_priority_hosts.empty() && dont_remove_healthy_hosts) {
     std::erase_if(current_priority_hosts, [&all_new_hosts, &new_hosts_for_current_priority,
-                                           &hosts_with_updated_locality_for_current_priority,
-                                           &hosts_with_active_health_check_flag_changed,
-                                           &final_hosts, &max_host_weight](const HostSharedPtr& p) {
+                                           &hosts_to_remove_immediately, &final_hosts,
+                                           &max_host_weight](const HostSharedPtr& p) {
       const auto address_string = addressToString(p->address());
-      // This host has already been added as a new host in the
-      // new_hosts_for_current_priority. Return false here to make sure that host
-      // reference with older locality gets cleaned up from the priority.
-      if (hosts_with_updated_locality_for_current_priority.contains(address_string)) {
-        return false;
-      }
-      if (hosts_with_active_health_check_flag_changed.contains(address_string)) {
+      if (hosts_to_remove_immediately.contains(address_string)) {
         return false;
       }
 

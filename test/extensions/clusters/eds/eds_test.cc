@@ -4901,16 +4901,47 @@ TEST_F(EdsWithHealthCheckUpdateTest, AdditionalAddressUpdatesHealthCheckAddressL
                                  ->mutable_socket_address();
   additional_address->set_address("::1");
   additional_address->set_port_value(80);
+  HostSharedPtr first_replacement;
+  for (int i = 0; i < 2; ++i) {
+    doOnConfigUpdateVerifyNoThrow(cluster_load_assignment_);
+
+    auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_EQ(hosts.size(), 2);
+    if (first_replacement == nullptr) {
+      first_replacement = hosts[0];
+    } else {
+      EXPECT_EQ(hosts[0], first_replacement);
+    }
+    EXPECT_THAT(hosts[0]->sortedHealthCheckAddressListOrNull(),
+                testing::Pointee(testing::ElementsAre(AddressStringIs("1.2.3.4:80"),
+                                                      AddressStringIs("[::1]:80"))));
+    EXPECT_FALSE(hosts[0]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+  }
+}
+
+TEST_F(EdsWithHealthCheckUpdateTest, ModifiedAdditionalAddressUpdatesHealthCheckAddressList) {
+  addEndpoint(80);
+  auto* additional_address = cluster_load_assignment_.mutable_endpoints(0)
+                                 ->mutable_lb_endpoints(0)
+                                 ->mutable_endpoint()
+                                 ->add_additional_addresses()
+                                 ->mutable_address()
+                                 ->mutable_socket_address();
+  additional_address->set_address("::1");
+  additional_address->set_port_value(80);
+  initializeCluster({81}, false);
+  const HostSharedPtr initial_host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+
+  additional_address->set_address("::2");
   doOnConfigUpdateVerifyNoThrow(cluster_load_assignment_);
 
   auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
-  // The replacement host is added; the old host stays until it is removed.
-  ASSERT_EQ(hosts.size(), 3);
+  ASSERT_EQ(hosts.size(), 2);
+  EXPECT_NE(hosts[0], initial_host);
   EXPECT_THAT(hosts[0]->sortedHealthCheckAddressListOrNull(),
               testing::Pointee(testing::ElementsAre(AddressStringIs("1.2.3.4:80"),
-                                                    AddressStringIs("[::1]:80"))));
+                                                    AddressStringIs("[::2]:80"))));
   EXPECT_FALSE(hosts[0]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
-  EXPECT_EQ(hosts[2]->sortedHealthCheckAddressListOrNull(), nullptr);
 }
 
 // Adding an explicit health check address equal to the primary address replaces the host so that
@@ -4930,15 +4961,44 @@ TEST_F(EdsWithHealthCheckUpdateTest, ExplicitHealthCheckAddressDisablesHealthChe
   }
 
   *endpoint->mutable_health_check_config()->mutable_address() = endpoint->address();
-  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment_);
+  HostSharedPtr first_replacement;
+  for (int i = 0; i < 2; ++i) {
+    doOnConfigUpdateVerifyNoThrow(cluster_load_assignment_);
 
+    auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_EQ(hosts.size(), 2);
+    if (first_replacement == nullptr) {
+      first_replacement = hosts[0];
+    } else {
+      EXPECT_EQ(hosts[0], first_replacement);
+    }
+    EXPECT_EQ(hosts[0]->healthCheckAddress()->asString(), "1.2.3.4:80");
+    EXPECT_EQ(hosts[0]->sortedHealthCheckAddressListOrNull(), nullptr);
+    EXPECT_FALSE(hosts[0]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+  }
+}
+
+TEST_F(EdsWithHealthCheckUpdateTest, HealthCheckPortChangeOnMultiAddressHostKeepsOldHost) {
+  addEndpoint(80);
+  auto* endpoint =
+      cluster_load_assignment_.mutable_endpoints(0)->mutable_lb_endpoints(0)->mutable_endpoint();
+  auto* additional_address =
+      endpoint->add_additional_addresses()->mutable_address()->mutable_socket_address();
+  additional_address->set_address("::1");
+  additional_address->set_port_value(80);
+  initializeCluster({81}, false);
+
+  updateEndpointHealthCheckPortAtIndex(0, 8000);
   auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
-  // The replacement host is added; the old host stays until it is removed.
   ASSERT_EQ(hosts.size(), 3);
-  EXPECT_EQ(hosts[0]->healthCheckAddress()->asString(), "1.2.3.4:80");
-  EXPECT_EQ(hosts[0]->sortedHealthCheckAddressListOrNull(), nullptr);
-  EXPECT_FALSE(hosts[0]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
-  EXPECT_NE(hosts[2]->sortedHealthCheckAddressListOrNull(), nullptr);
+  EXPECT_EQ(8000, hosts[0]->healthCheckAddress()->ip()->port());
+  EXPECT_THAT(hosts[0]->sortedHealthCheckAddressListOrNull(),
+              testing::Pointee(testing::ElementsAre(AddressStringIs("1.2.3.4:8000"),
+                                                    AddressStringIs("[::1]:8000"))));
+  EXPECT_TRUE(hosts[0]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+  EXPECT_EQ(80, hosts[2]->healthCheckAddress()->ip()->port());
+  EXPECT_FALSE(hosts[2]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+  EXPECT_TRUE(hosts[2]->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL));
 }
 
 TEST_F(EdsWithHealthCheckUpdateTest, EndpointUpdateHealthCheckConfigWithDrainConnectionsOnRemoval) {
