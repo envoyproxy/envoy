@@ -61,7 +61,7 @@ public:
   Network::Address::InstanceConstSharedPtr orcaReportingAddress() const override;
 
   // The address list health checks use for happy eyeballs, or nullptr if health checks connect to
-  // healthCheckAddress() alone. Exposed so that tests can verify it follows address refreshes.
+  // healthCheckAddress() alone.
   SharedConstAddressVector sortedHealthCheckAddressListOrNull() const override;
 
   // Upstream::HostImplBase
