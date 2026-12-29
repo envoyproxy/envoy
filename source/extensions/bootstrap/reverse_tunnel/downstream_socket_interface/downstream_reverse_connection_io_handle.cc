@@ -79,6 +79,26 @@ Api::IoCallUint64Result DownstreamReverseConnectionIOHandle::readv(uint64_t max_
   return RpingInterceptor::readv(max_length, slices, num_slice);
 }
 
+void DownstreamReverseConnectionIOHandle::initializeFileEvent(Event::Dispatcher& dispatcher,
+                                                              Event::FileReadyCb cb,
+                                                              Event::FileTriggerType trigger,
+                                                              uint32_t events) {
+  RpingInterceptor::initializeFileEvent(dispatcher, std::move(cb), trigger, events);
+  activateReadForResidual(events);
+}
+
+void DownstreamReverseConnectionIOHandle::enableFileEvents(uint32_t events) {
+  // This cancels a read event that is still pending.
+  RpingInterceptor::enableFileEvents(events);
+  activateReadForResidual(events);
+}
+
+void DownstreamReverseConnectionIOHandle::activateReadForResidual(uint32_t events) {
+  if (residual_bytes_ != nullptr && (events & Event::FileReadyType::Read)) {
+    activateFileEvents(Event::FileReadyType::Read);
+  }
+}
+
 // DownstreamReverseConnectionIOHandle destructor implementation
 DownstreamReverseConnectionIOHandle::~DownstreamReverseConnectionIOHandle() {
   ENVOY_LOG(

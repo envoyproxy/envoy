@@ -48,6 +48,10 @@ public:
                                std::optional<uint64_t> max_length) override;
   Api::IoCallUint64Result readv(uint64_t max_length, Buffer::RawSlice* slices,
                                 uint64_t num_slice) override;
+  // Residual bytes do not make the socket readable, so signal them to the reader as a read event.
+  void initializeFileEvent(Event::Dispatcher& dispatcher, Event::FileReadyCb cb,
+                           Event::FileTriggerType trigger, uint32_t events) override;
+  void enableFileEvents(uint32_t events) override;
   Api::IoCallUint64Result close() override;
   Api::SysCallIntResult shutdown(int how) override;
 
@@ -109,6 +113,8 @@ public:
                       StreamInfo::FilterState& filter_state) override;
 
 private:
+  void activateReadForResidual(uint32_t events);
+
   // The socket that this IOHandle owns and manages lifetime for.
   Network::ConnectionSocketPtr owned_socket_;
   // Pointer to parent ReverseConnectionIOHandle for connection lifecycle management.

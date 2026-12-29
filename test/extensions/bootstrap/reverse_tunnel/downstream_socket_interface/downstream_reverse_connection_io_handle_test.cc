@@ -29,6 +29,7 @@
 #include "test/mocks/upstream/mocks.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
+#include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -475,6 +476,49 @@ TEST_F(DownstreamReverseConnectionIOHandleTest, ResidualBytesServedBeforeSocketR
   EXPECT_EQ(result2.err_, nullptr);
   EXPECT_EQ(buffer2.toString(), socket_data);
 
+  close(fds[1]);
+}
+
+// Residual bytes raise a read event although the socket itself has nothing to read, each time read
+// events are enabled and until the bytes are consumed.
+TEST_F(DownstreamReverseConnectionIOHandleTest, ResidualBytesRaiseReadEvent) {
+  int fds[2];
+  ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+  auto socket = std::make_unique<Network::ConnectionSocketImpl>(
+      std::make_unique<Network::IoSocketHandleImpl>(fds[0]), nullptr, nullptr);
+  auto handle = std::make_unique<DownstreamReverseConnectionIOHandle>(
+      std::move(socket), io_handle_.get(), "test_key", /*connection_id=*/1,
+      std::make_unique<Buffer::OwnedImpl>("residual"));
+
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_thread");
+  uint32_t read_events = 0;
+  handle->initializeFileEvent(
+      *dispatcher,
+      [&read_events](uint32_t events) {
+        read_events += (events & Event::FileReadyType::Read) ? 1 : 0;
+        return absl::OkStatus();
+      },
+      Event::PlatformDefaultTriggerType, Event::FileReadyType::Read);
+  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(read_events, 1);
+
+  handle->enableFileEvents(Event::FileReadyType::Write);
+  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(read_events, 1);
+
+  handle->enableFileEvents(Event::FileReadyType::Read);
+  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(read_events, 2);
+
+  Buffer::OwnedImpl buffer;
+  EXPECT_TRUE(handle->read(buffer, std::nullopt).ok());
+  EXPECT_EQ(buffer.toString(), "residual");
+  handle->enableFileEvents(Event::FileReadyType::Read);
+  dispatcher->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(read_events, 2);
+
+  handle.reset();
   close(fds[1]);
 }
 
