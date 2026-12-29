@@ -13174,7 +13174,7 @@ fn test_cluster_callout_done_with_null_buffers_yields_none() {
 
   struct TestCluster;
   impl Cluster for TestCluster {
-    fn on_init(&mut self, _envoy_cluster: &dyn EnvoyCluster) {}
+    fn on_init(&self, _envoy_cluster: &dyn EnvoyCluster) {}
     fn new_load_balancer(
       &self,
       _envoy_lb: &dyn EnvoyClusterLoadBalancer,
@@ -13183,7 +13183,7 @@ fn test_cluster_callout_done_with_null_buffers_yields_none() {
     }
 
     fn on_http_callout_done(
-      &mut self,
+      &self,
       _envoy_cluster: &dyn EnvoyCluster,
       _callout_id: u64,
       _result: abi::envoy_dynamic_module_type_http_callout_result,
@@ -13225,6 +13225,222 @@ fn test_cluster_callout_done_with_null_buffers_yields_none() {
 
   assert!(GOT_NONE_HEADERS.load(std::sync::atomic::Ordering::SeqCst));
   assert!(GOT_NONE_BODY.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+// Envoy runs `on_worker_event` and `new_load_balancer` on worker threads while a main thread hook
+// of the same cluster is running, so two threads then hold a reference to the module cluster at
+// once. The main thread hooks therefore take a shared reference, and the cluster keeps what they
+// change behind a lock. The trait signature is what keeps this sound, so a hook that takes
+// `&mut self` again fails to compile here. Miri's default aliasing model reports undefined behavior
+// for the same overlap on the original `&mut self` signature, and none here.
+fn test_cluster_main_thread_hooks_overlap_worker_hooks() {
+  use cluster::{Cluster, ClusterLb, EnvoyCluster, EnvoyClusterLoadBalancer};
+
+  // The hooks below get a null Envoy pointer, so the cluster must never call back into Envoy.
+  struct OverlapCluster {
+    // The main thread hook and the worker meet here once when the hook is running and once when
+    // the worker's hooks returned.
+    overlap: std::sync::Arc<std::sync::Barrier>,
+    calls: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+  }
+  impl OverlapCluster {
+    fn record(&self, call: &'static str) {
+      self.calls.lock().unwrap().push(call);
+    }
+
+    fn run_main_thread_hook(&self, start: &'static str, end: &'static str) {
+      self.record(start);
+      self.overlap.wait();
+      self.overlap.wait();
+      self.record(end);
+    }
+  }
+  impl Cluster for OverlapCluster {
+    fn on_init(&self, _envoy_cluster: &dyn EnvoyCluster) {
+      self.run_main_thread_hook("on_init start", "on_init end");
+    }
+
+    fn new_load_balancer(
+      &self,
+      _envoy_lb: &dyn EnvoyClusterLoadBalancer,
+    ) -> Option<Box<dyn ClusterLb>> {
+      self.record("new_load_balancer");
+      None
+    }
+
+    fn on_worker_event(&self, _envoy_cluster: &dyn EnvoyCluster, _event_id: u64) {
+      self.record("on_worker_event");
+    }
+
+    fn on_drain_started(&self, _envoy_cluster: &dyn EnvoyCluster) {
+      self.run_main_thread_hook("on_drain_started start", "on_drain_started end");
+    }
+
+    fn on_shutdown(&self, _envoy_cluster: &dyn EnvoyCluster, completion: CompletionCallback) {
+      self.run_main_thread_hook("on_shutdown start", "on_shutdown end");
+      completion.done();
+    }
+
+    fn on_http_callout_done(
+      &self,
+      _envoy_cluster: &dyn EnvoyCluster,
+      _callout_id: u64,
+      _result: abi::envoy_dynamic_module_type_http_callout_result,
+      _response_headers: Option<&[(EnvoyBuffer, EnvoyBuffer)]>,
+      _response_body: Option<&[EnvoyBuffer]>,
+    ) {
+      self.run_main_thread_hook("on_http_callout_done start", "on_http_callout_done end");
+    }
+  }
+
+  const MAIN_THREAD_HOOKS: usize = 4;
+  let overlap = std::sync::Arc::new(std::sync::Barrier::new(2));
+  let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+  let overlap_cluster: Box<dyn Cluster> = Box::new(OverlapCluster {
+    overlap: overlap.clone(),
+    calls: calls.clone(),
+  });
+  let cluster_ptr =
+    Box::into_raw(Box::new(overlap_cluster)) as abi::envoy_dynamic_module_type_cluster_module_ptr;
+
+  let worker_cluster_ptr = cluster_ptr as usize;
+  let worker = std::thread::spawn(move || {
+    let cluster_ptr = worker_cluster_ptr as abi::envoy_dynamic_module_type_cluster_module_ptr;
+    // An assertion that failed here would leave the main thread hook waiting for this thread, so
+    // the test checks the results after it joined.
+    let mut no_load_balancer = Vec::new();
+    for _ in 0 .. MAIN_THREAD_HOOKS {
+      overlap.wait();
+      unsafe {
+        cluster::envoy_dynamic_module_on_cluster_worker_event(std::ptr::null_mut(), cluster_ptr, 1);
+        no_load_balancer.push(
+          cluster::envoy_dynamic_module_on_cluster_lb_new(cluster_ptr, std::ptr::null_mut())
+            .is_null(),
+        );
+      }
+      overlap.wait();
+    }
+    no_load_balancer
+  });
+
+  unsafe {
+    cluster::envoy_dynamic_module_on_cluster_init(std::ptr::null_mut(), cluster_ptr);
+    cluster::envoy_dynamic_module_on_cluster_http_callout_done(
+      std::ptr::null_mut(),
+      cluster_ptr,
+      1,
+      abi::envoy_dynamic_module_type_http_callout_result::Success,
+      std::ptr::null(),
+      0,
+      std::ptr::null(),
+      0,
+    );
+    cluster::envoy_dynamic_module_on_cluster_drain_started(std::ptr::null_mut(), cluster_ptr);
+    cluster::envoy_dynamic_module_on_cluster_shutdown(
+      std::ptr::null_mut(),
+      cluster_ptr,
+      None,
+      std::ptr::null_mut(),
+    );
+  }
+  let no_load_balancer = worker.join().unwrap();
+  unsafe {
+    cluster::envoy_dynamic_module_on_cluster_destroy(cluster_ptr);
+  }
+
+  assert_eq!(no_load_balancer, [true; MAIN_THREAD_HOOKS]);
+
+  assert_eq!(
+    *calls.lock().unwrap(),
+    [
+      "on_init start",
+      "on_worker_event",
+      "new_load_balancer",
+      "on_init end",
+      "on_http_callout_done start",
+      "on_worker_event",
+      "new_load_balancer",
+      "on_http_callout_done end",
+      "on_drain_started start",
+      "on_worker_event",
+      "new_load_balancer",
+      "on_drain_started end",
+      "on_shutdown start",
+      "on_worker_event",
+      "new_load_balancer",
+      "on_shutdown end",
+    ]
+  );
+}
+
+#[test]
+// Envoy calls `new_load_balancer` on a cluster from inside its `on_server_initialized` hook when
+// the module removes the last hosts that wait for their first health check, since that finishes
+// warming the cluster. Both trampolines then hold a reference to the same module cluster at once,
+// so the hook takes a shared reference. Miri's default aliasing model reports undefined behavior
+// for the same nesting on the original `&mut self` signature, and none here.
+fn test_cluster_load_balancer_created_from_server_initialized_hook() {
+  use cluster::{Cluster, ClusterLb, EnvoyCluster, EnvoyClusterLoadBalancer};
+
+  thread_local! {
+    static CLUSTER_PTR: std::cell::Cell<abi::envoy_dynamic_module_type_cluster_module_ptr> =
+      const { std::cell::Cell::new(std::ptr::null()) };
+  }
+
+  // The hooks below get a null Envoy pointer, so the cluster must never call back into Envoy.
+  struct NestedCluster {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
+  }
+  impl Cluster for NestedCluster {
+    fn on_init(&self, _envoy_cluster: &dyn EnvoyCluster) {}
+
+    fn new_load_balancer(
+      &self,
+      _envoy_lb: &dyn EnvoyClusterLoadBalancer,
+    ) -> Option<Box<dyn ClusterLb>> {
+      self.calls.lock().unwrap().push("new_load_balancer");
+      None
+    }
+
+    fn on_server_initialized(&self, _envoy_cluster: &dyn EnvoyCluster) {
+      self
+        .calls
+        .lock()
+        .unwrap()
+        .push("on_server_initialized start");
+      // Envoy's re-entry, as `remove_hosts` triggers it through the health checker.
+      unsafe {
+        cluster::envoy_dynamic_module_on_cluster_lb_new(
+          CLUSTER_PTR.with(std::cell::Cell::get),
+          std::ptr::null_mut(),
+        );
+      }
+      self.calls.lock().unwrap().push("on_server_initialized end");
+    }
+  }
+
+  let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+  let nested_cluster: Box<dyn Cluster> = Box::new(NestedCluster {
+    calls: calls.clone(),
+  });
+  let cluster_ptr =
+    Box::into_raw(Box::new(nested_cluster)) as abi::envoy_dynamic_module_type_cluster_module_ptr;
+  CLUSTER_PTR.with(|ptr| ptr.set(cluster_ptr));
+
+  unsafe {
+    cluster::envoy_dynamic_module_on_cluster_server_initialized(std::ptr::null_mut(), cluster_ptr);
+    cluster::envoy_dynamic_module_on_cluster_destroy(cluster_ptr);
+  }
+
+  assert_eq!(
+    *calls.lock().unwrap(),
+    [
+      "on_server_initialized start",
+      "new_load_balancer",
+      "on_server_initialized end",
+    ]
+  );
 }
 
 // =============================================================================
