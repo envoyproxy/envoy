@@ -1262,6 +1262,47 @@ TEST_F(TimerImplTest, TimerChainDelete) {
   dispatcher_->run(Dispatcher::RunType::NonBlock);
 }
 
+// libevent caches the time when the event loop wakes up. A timer enabled after a callback that
+// blocked the loop counts its duration from the time it is enabled, not from that cached time.
+TEST_F(TimerImplTest, TimerEnabledAfterBlockingCallbackWaitsFullDuration) {
+  MockFunction<void()> callback1, callback2;
+  Event::TimerPtr timer1 = dispatcher_->createTimer(callback1.AsStdFunction());
+  Event::TimerPtr timer2 = dispatcher_->createTimer(callback2.AsStdFunction());
+
+  // The loop runs a second iteration because the timers are pending. That iteration reads the
+  // current time, and neither timer is due yet.
+  EXPECT_CALL(prepare_callback_, Call).Times(2);
+  EXPECT_CALL(callback1, Call).Times(0);
+  EXPECT_CALL(callback2, Call).Times(0);
+  runInEventLoop([&]() {
+    // Block the loop for longer than the timers' durations. Real time is needed: simulated time
+    // does not use libevent's cached time.
+    absl::SleepFor(absl::Milliseconds(150));
+    timer1->enableTimer(std::chrono::milliseconds(100));
+    timer2->enableHRTimer(std::chrono::microseconds(100000));
+  });
+  EXPECT_TRUE(timer1->enabled());
+  EXPECT_TRUE(timer2->enabled());
+}
+
+// With the runtime guard off, the timer counts from the cached time and fires on the second
+// iteration.
+TEST_F(TimerImplTest, TimerEnabledAfterBlockingCallbackWithoutRefresh) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.timer_refresh_cached_time", "false"}});
+  MockFunction<void()> callback;
+  Event::TimerPtr timer = dispatcher_->createTimer(callback.AsStdFunction());
+
+  InSequence s;
+  EXPECT_CALL(prepare_callback_, Call).Times(2);
+  EXPECT_CALL(callback, Call);
+  runInEventLoop([&]() {
+    absl::SleepFor(absl::Milliseconds(150));
+    timer->enableTimer(std::chrono::milliseconds(100));
+  });
+  EXPECT_FALSE(timer->enabled());
+}
+
 class TimerImplTimingTest : public testing::Test {
 public:
   std::chrono::nanoseconds getTimerTiming(Event::SimulatedTimeSystem& time_system,
