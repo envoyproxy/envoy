@@ -98,9 +98,12 @@ message Endpoint {
   // sorted by preference order of the addresses. This will only be supported
   // for STATIC and EDS clusters.
   //
-  // Active health checks (other than UDP health checks) also use Happy Eyeballs over this list,
-  // unless an explicit health check :ref:`address
-  // <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.address>` is configured.
+  // Active health checks (other than UDP health checks) use
+  // :ref:`Happy Eyeballs <arch_overview_happy_eyeballs>` over this list, unless an explicit health
+  // check :ref:`address <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.address>`
+  // is configured. If the health check :ref:`port_value
+  // <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.port_value>` is set, it
+  // replaces the port of every IP address in the list.
   repeated AdditionalAddress additional_addresses = 4;
 
   // Optional alternative stat name for this endpoint. If not specified, the main address will be used
