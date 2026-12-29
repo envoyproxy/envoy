@@ -40,6 +40,10 @@
 // the ALTS handshaker service through Envoy's async gRPC client, so a worker thread never waits for
 // the handshaker service. Disable to restore the previous blocking gRPC calls.
 RUNTIME_GUARD(envoy_reloadable_features_alts_async_handshaker);
+// When enabled, which is the default, an async client stream holds the request data and trailers
+// it is sent while its load balancer selects a host asynchronously, and sends them once the host
+// is selected. Disable to reset such a stream as soon as it is sent request data.
+RUNTIME_GUARD(envoy_reloadable_features_async_client_buffer_until_host_selected);
 RUNTIME_GUARD(envoy_reloadable_features_async_host_selection);
 RUNTIME_GUARD(envoy_reloadable_features_cache_parsed_tls_certificates);
 RUNTIME_GUARD(envoy_reloadable_features_cares_dual_resolution_preserve_failure);

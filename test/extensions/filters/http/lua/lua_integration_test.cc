@@ -127,10 +127,6 @@ public:
               ->insert(Protobuf::MapPair<std::string, Protobuf::Struct>(key, value));
         });
 
-    // This filter is not compatible with the async load balancer, as httpCall with data will
-    // always hit the `router_.awaitingHost()` check in `AsyncStreamImpl::sendData`.
-    async_lb_ = false;
-
     initialize();
   }
 
@@ -222,8 +218,6 @@ public:
               initial_route_config)},
           "1");
     };
-    // async lb doesn't seem to work for xds.
-    async_lb_ = false;
     initialize();
     registerTestServerPorts({"http"});
   }
@@ -825,6 +819,7 @@ typed_config:
   ASSERT_TRUE(fake_upstreams_[1]->waitForHttpConnection(*dispatcher_, fake_lua_connection_));
   ASSERT_TRUE(fake_lua_connection_->waitForNewStream(*dispatcher_, lua_request_));
   ASSERT_TRUE(lua_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ("hello world", lua_request_->body().toString());
   Http::TestResponseHeaderMapImpl response_headers{{":status", "200"}, {"foo", "bar"}};
   lua_request_->encodeHeaders(response_headers, false);
   Buffer::OwnedImpl response_data1("good");

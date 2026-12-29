@@ -243,7 +243,11 @@ void AsyncStreamImpl::sendHeaders(RequestHeaderMap& headers, bool end_stream) {
     Utility::appendXff(headers, *parent_.config_->factory_context_.localInfo().address());
   }
 
-  router_.decodeHeaders(headers, end_stream);
+  const FilterHeadersStatus status = router_.decodeHeaders(headers, end_stream);
+  // The router stops all iteration while it awaits an asynchronous host selection, and calls
+  // continueDecoding() once the host is selected.
+  router_stopped_on_headers_ =
+      buffer_until_host_selected_ && status == FilterHeadersStatus::StopAllIterationAndWatermark;
   closeLocal(end_stream);
 }
 
@@ -257,7 +261,36 @@ void AsyncStreamImpl::sendData(Buffer::Instance& data, bool end_stream) {
     return;
   }
 
-  if (router_.awaitingHost()) {
+  if (router_stopped_on_headers_) {
+    ENVOY_LOG(debug, "async client stream holds request data until its host is selected");
+    if (&data == decodingBuffer()) {
+      ASSERT(pending_request_data_ == nullptr);
+      pending_request_data_ = &data;
+    } else {
+      ASSERT(pending_request_data_ == nullptr ||
+             pending_request_data_ == pending_request_body_.get());
+      const uint64_t limit = bufferLimit();
+      const uint64_t pending_length =
+          pending_request_body_ != nullptr ? pending_request_body_->length() : 0;
+      // A limit of 0 means no limit, as the router reads it for its retry buffer.
+      if (limit != 0 && pending_length + data.length() > limit) {
+        ENVOY_LOG_EVERY_POW_2(warn, "the buffer limit for the async client has been exceeded "
+                                    "due to async host selection");
+        reset();
+        return;
+      }
+      if (pending_request_body_ == nullptr) {
+        pending_request_body_ = std::make_unique<Buffer::OwnedImpl>(account_);
+      }
+      pending_request_body_->move(data);
+      pending_request_data_ = pending_request_body_.get();
+    }
+    pending_request_end_stream_ = end_stream;
+    closeLocal(end_stream);
+    return;
+  }
+
+  if (!buffer_until_host_selected_ && router_.awaitingHost()) {
     ENVOY_LOG_EVERY_POW_2(warn, "the buffer limit for the async client has been exceeded "
                                 "due to async host selection");
     reset();
@@ -277,8 +310,39 @@ void AsyncStreamImpl::sendTrailers(RequestTrailerMap& trailers) {
     return;
   }
 
+  if (router_stopped_on_headers_) {
+    pending_request_trailers_ = true;
+    closeLocal(true);
+    return;
+  }
+
   router_.decodeTrailers(trailers);
   closeLocal(true);
+}
+
+void AsyncStreamImpl::continueDecoding() {
+  if (!router_stopped_on_headers_) {
+    return;
+  }
+  router_stopped_on_headers_ = false;
+  // The router calls this once the host is selected and it has sent the headers upstream, and
+  // Router::Filter::continueDecodeHeaders() returns false instead when a response or a local reply
+  // to the headers completed the stream.
+  ASSERT(!router_destroyed_ && !remote_closed_);
+  if (pending_request_data_ != nullptr) {
+    Buffer::InstancePtr body = std::move(pending_request_body_);
+    Buffer::Instance& data = *pending_request_data_;
+    pending_request_data_ = nullptr;
+    router_.decodeData(data, pending_request_end_stream_);
+  }
+  if (pending_request_trailers_) {
+    pending_request_trailers_ = false;
+    // A response to the replayed data, or a local reply, can complete the stream.
+    if (router_destroyed_ || remote_closed_) {
+      return;
+    }
+    router_.decodeTrailers(*request_trailers_);
+  }
 }
 
 void AsyncStreamImpl::closeLocal(bool end_stream) {
