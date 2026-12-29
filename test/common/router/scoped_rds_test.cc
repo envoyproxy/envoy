@@ -2276,7 +2276,8 @@ key:
   ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
       TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-bar-key"}});
   EXPECT_CALL(event_dispatcher_, post(_));
-  std::function<void(bool)> route_config_updated_cb = [](bool) {};
+  Http::RouteConfigUpdatedCallback route_config_updated_cb =
+      [](Envoy::Config::OnDemandDiscoveryStatus) {};
   getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
                                             std::move(route_config_updated_cb));
   // After on demand request, push rds update, both scopes should find the route configuration.
@@ -2354,7 +2355,8 @@ key:
       TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-bar-key"}});
   EXPECT_CALL(server_factory_context_.dispatcher_, post(_));
   EXPECT_CALL(event_dispatcher_, post(_));
-  std::function<void(bool)> route_config_updated_cb = [](bool) {};
+  Http::RouteConfigUpdatedCallback route_config_updated_cb =
+      [](Envoy::Config::OnDemandDiscoveryStatus) {};
   getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
                                             std::move(route_config_updated_cb));
   EXPECT_EQ(getScopedRdsProvider()
@@ -2488,7 +2490,8 @@ key:
   for (int i = 0; i < 5; i++) {
     ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
-    std::function<void(bool)> route_config_updated_cb = [](bool) {};
+    Http::RouteConfigUpdatedCallback route_config_updated_cb =
+        [](Envoy::Config::OnDemandDiscoveryStatus) {};
     getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
                                               std::move(route_config_updated_cb));
   }
@@ -2500,7 +2503,8 @@ key:
     EXPECT_CALL(event_dispatcher_, post(_));
     ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
-    std::function<void(bool)> route_config_updated_cb = [](bool) {};
+    Http::RouteConfigUpdatedCallback route_config_updated_cb =
+        [](Envoy::Config::OnDemandDiscoveryStatus) {};
     getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
                                               std::move(route_config_updated_cb));
   }
@@ -2546,7 +2550,8 @@ key:
   {
     ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-bar-key"}});
-    getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_, [](bool) {});
+    getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
+                                              [](Envoy::Config::OnDemandDiscoveryStatus) {});
   }
   EXPECT_CALL(event_dispatcher_, post(_));
   pushRdsConfig({"foo_routes", "bar_routes"}, "111");
@@ -2594,7 +2599,9 @@ key:
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-bar-key"}});
     getScopedRdsProvider()->onDemandRdsUpdate(
         std::move(scope_key), event_dispatcher_,
-        [&resumed](bool scope_exist) { resumed = scope_exist; });
+        [&resumed](Envoy::Config::OnDemandDiscoveryStatus status) {
+          resumed = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+        });
   }
   EXPECT_FALSE(resumed);
   EXPECT_CALL(event_dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
@@ -2626,16 +2633,16 @@ key:
 )EOF";
   srdsUpdateWithYaml({lazy_resource}, "1");
 
-  bool resumed = false;
+  std::optional<Envoy::Config::OnDemandDiscoveryStatus> resumed;
   {
     ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
     getScopedRdsProvider()->onDemandRdsUpdate(
         std::move(scope_key), event_dispatcher_,
-        [&resumed](bool scope_exist) { resumed = scope_exist; });
+        [&resumed](Envoy::Config::OnDemandDiscoveryStatus status) { resumed = status; });
   }
   EXPECT_EQ(1UL, active_scopes_.value());
-  EXPECT_FALSE(resumed);
+  EXPECT_FALSE(resumed.has_value());
 
   Protobuf::RepeatedPtrField<std::string> removed;
   *removed.Add() = "foo_routes";
@@ -2643,9 +2650,58 @@ key:
   EXPECT_CALL(event_dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
   EXPECT_OK(rds_subscription_by_name_["foo_routes"]->onConfigUpdate({}, removed, "2"));
   server_factory_context_.dispatcher_.clearDeferredDeleteList();
-  EXPECT_TRUE(resumed);
+  EXPECT_EQ(Envoy::Config::OnDemandDiscoveryStatus::Missing, resumed);
   EXPECT_EQ(0UL, active_scopes_.value());
   EXPECT_EQ(1UL, on_demand_scopes_.value());
+}
+
+// With the missing route table remembered, the subscription is kept and later requests, including
+// those of another scope sharing the table, are answered without waiting.
+TEST_F(ScopedRdsTest, OnDemandMissingRouteConfigIsRemembered) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.srds_missing_route_config_cache", "true"}});
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const auto lazy_scope = [](const std::string& name, const std::string& key) {
+    return absl::StrCat("name: ", name, "\nroute_configuration_name: foo_routes\non_demand: true\n",
+                        "key:\n  fragments:\n    - string_key: ", key, "\n");
+  };
+  srdsUpdateWithYaml({lazy_scope("foo_scope", "x-foo-key"), lazy_scope("bar_scope", "x-bar-key")},
+                     "1");
+  ON_CALL(event_dispatcher_, post(_)).WillByDefault([](Event::PostCb cb) { cb(); });
+
+  std::vector<Envoy::Config::OnDemandDiscoveryStatus> results;
+  const auto request = [&](const std::string& key) {
+    getScopedRdsProvider()->onDemandRdsUpdate(
+        scope_key_builder_->computeScopeKey(
+            TestRequestHeaderMapImpl{{"Addr", absl::StrCat("x-foo-key;", key)}}),
+        event_dispatcher_,
+        [&results](Envoy::Config::OnDemandDiscoveryStatus status) { results.push_back(status); });
+  };
+
+  request("x-foo-key");
+  EXPECT_TRUE(results.empty());
+
+  Protobuf::RepeatedPtrField<std::string> removed;
+  *removed.Add() = "foo_routes";
+  ASSERT_TRUE(rds_subscription_by_name_.contains("foo_routes"));
+  EXPECT_OK(rds_subscription_by_name_["foo_routes"]->onConfigUpdate({}, removed, "2"));
+  EXPECT_THAT(results, testing::ElementsAre(Envoy::Config::OnDemandDiscoveryStatus::Missing));
+  EXPECT_EQ(1UL, active_scopes_.value());
+
+  request("x-foo-key");
+  request("x-bar-key");
+  EXPECT_THAT(results, testing::ElementsAre(Envoy::Config::OnDemandDiscoveryStatus::Missing,
+                                            Envoy::Config::OnDemandDiscoveryStatus::Missing,
+                                            Envoy::Config::OnDemandDiscoveryStatus::Missing));
+
+  // The table is created later and pushed on the subscription that was kept.
+  pushRdsConfig({"foo_routes"}, "3");
+  results.clear();
+  request("x-foo-key");
+  EXPECT_THAT(results, testing::ElementsAre(Envoy::Config::OnDemandDiscoveryStatus::Available));
 }
 
 // A scope updated (same name, different bytes) while a request is paused on it
@@ -2672,7 +2728,9 @@ key:
       TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
   getScopedRdsProvider()->onDemandRdsUpdate(
       std::move(scope_key), event_dispatcher_,
-      [&resumed](bool scope_exist) { resumed = scope_exist; });
+      [&resumed](Envoy::Config::OnDemandDiscoveryStatus status) {
+        resumed = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+      });
   EXPECT_FALSE(resumed);
 
   // The scope is updated before the route table arrives (here: a metadata-free
@@ -2719,7 +2777,9 @@ key:
       TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
   getScopedRdsProvider()->onDemandRdsUpdate(
       std::move(scope_key), event_dispatcher_,
-      [&resumed](bool scope_exist) { resumed = scope_exist; });
+      [&resumed](Envoy::Config::OnDemandDiscoveryStatus status) {
+        resumed = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+      });
 
   const std::string eager_resource = R"EOF(
 name: foo_scope
@@ -2758,7 +2818,9 @@ key:
       TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
   getScopedRdsProvider()->onDemandRdsUpdate(
       std::move(scope_key), event_dispatcher_,
-      [&resumed](bool scope_exist) { resumed = scope_exist; });
+      [&resumed](Envoy::Config::OnDemandDiscoveryStatus status) {
+        resumed = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+      });
   EXPECT_FALSE(resumed);
 
   // Removing the scope destroys its helper, which resumes the request instead
@@ -2799,11 +2861,15 @@ key:
   getScopedRdsProvider()->onDemandRdsUpdate(
       scope_key_builder_->computeScopeKey(
           TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-eager-key"}}),
-      *worker_dispatcher, [&resumed](bool scope_exist) { resumed = scope_exist; });
+      *worker_dispatcher, [&resumed](Envoy::Config::OnDemandDiscoveryStatus status) {
+        resumed = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+      });
   getScopedRdsProvider()->onDemandRdsUpdate(
       scope_key_builder_->computeScopeKey(
           TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-lazy-key"}}),
-      *worker_dispatcher, [&resumed](bool scope_exist) { resumed = scope_exist; });
+      *worker_dispatcher, [&resumed](Envoy::Config::OnDemandDiscoveryStatus status) {
+        resumed = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+      });
   EXPECT_FALSE(resumed);
 
   // Simulate ListenerManagerImpl teardown order: worker dispatchers are
@@ -2836,7 +2902,9 @@ key:
   getScopedRdsProvider()->onDemandRdsUpdate(
       scope_key_builder_->computeScopeKey(
           TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}),
-      *worker_dispatcher, [&resumed](bool scope_exist) { resumed = scope_exist; });
+      *worker_dispatcher, [&resumed](Envoy::Config::OnDemandDiscoveryStatus status) {
+        resumed = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+      });
   EXPECT_FALSE(resumed);
 
   server_factory_context_.thread_local_.shutdownGlobalThreading();
@@ -2847,7 +2915,9 @@ key:
   getScopedRdsProvider()->onDemandRdsUpdate(
       scope_key_builder_->computeScopeKey(
           TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}),
-      event_dispatcher_, [&resumed](bool scope_exist) { resumed = scope_exist; });
+      event_dispatcher_, [&resumed](Envoy::Config::OnDemandDiscoveryStatus status) {
+        resumed = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+      });
   EXPECT_OK(srds_subscription_->onConfigUpdate({}, "2"));
   EXPECT_EQ(0UL, all_scopes_.value());
   EXPECT_FALSE(resumed);
@@ -2874,7 +2944,9 @@ key:
   getScopedRdsProvider()->onDemandRdsUpdate(
       scope_key_builder_->computeScopeKey(
           TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}),
-      *worker_dispatcher, [&resumed](bool scope_exist) { resumed = scope_exist; });
+      *worker_dispatcher, [&resumed](Envoy::Config::OnDemandDiscoveryStatus status) {
+        resumed = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+      });
   EXPECT_FALSE(resumed);
 
   server_factory_context_.thread_local_.shutdownGlobalThreading();
@@ -2889,7 +2961,8 @@ key:
 
 TEST_F(ScopedRdsTest, DanglingSubscriptionOnDemandUpdate) {
   setup();
-  std::function<void(bool)> route_config_updated_cb = [](bool) {};
+  Http::RouteConfigUpdatedCallback route_config_updated_cb =
+      [](Envoy::Config::OnDemandDiscoveryStatus) {};
   Event::PostCb temp_post_cb;
   EXPECT_CALL(server_factory_context_.dispatcher_, post(_))
       .WillOnce([&temp_post_cb](Event::PostCb cb) { temp_post_cb = std::move(cb); });
@@ -2925,9 +2998,11 @@ key:
   {
     ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
         TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
-    std::function<void(bool)> route_config_updated_cb = [](bool scope_exist) {
-      EXPECT_TRUE(scope_exist);
-    };
+    Http::RouteConfigUpdatedCallback route_config_updated_cb =
+        [](Envoy::Config::OnDemandDiscoveryStatus status) {
+          const bool scope_exist = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+          EXPECT_TRUE(scope_exist);
+        };
     getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
                                               std::move(route_config_updated_cb));
   }
@@ -2942,9 +3017,11 @@ key:
   EXPECT_EQ(0UL, all_scopes_.value());
   EXPECT_CALL(event_dispatcher_, post(_));
   // Scope no longer exists after srds update.
-  std::function<void(bool)> route_config_updated_cb = [](bool scope_exist) {
-    EXPECT_FALSE(scope_exist);
-  };
+  Http::RouteConfigUpdatedCallback route_config_updated_cb =
+      [](Envoy::Config::OnDemandDiscoveryStatus status) {
+        const bool scope_exist = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+        EXPECT_FALSE(scope_exist);
+      };
   getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
                                             std::move(route_config_updated_cb));
 }
@@ -3050,10 +3127,12 @@ key:
 
   bool callback_called = false;
   bool callback_value = true; // Initialize to true to verify it gets set to false.
-  std::function<void(bool)> route_config_updated_cb = [&](bool result) {
-    callback_called = true;
-    callback_value = result;
-  };
+  Http::RouteConfigUpdatedCallback route_config_updated_cb =
+      [&](Envoy::Config::OnDemandDiscoveryStatus status) {
+        const bool result = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+        callback_called = true;
+        callback_value = result;
+      };
 
   getScopedRdsProvider()->onDemandRdsUpdate(std::move(scope_key), event_dispatcher_,
                                             std::move(route_config_updated_cb));

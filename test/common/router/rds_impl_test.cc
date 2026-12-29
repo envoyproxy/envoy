@@ -1040,7 +1040,7 @@ rds:
 
   Event::PostCb post_cb;
   testing::NiceMock<Event::MockDispatcher> local_thread_dispatcher;
-  testing::MockFunction<void(bool)> mock_callback;
+  testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> mock_callback;
   {
     auto rds =
         create(parseHttpConnectionManagerFromYaml(rds_config), server_factory_context_,
@@ -1586,7 +1586,7 @@ public:
   }
 
   testing::NiceMock<Event::MockDispatcher> local_thread_dispatcher_;
-  testing::MockFunction<void(bool)> mock_callback_;
+  testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> mock_callback_;
   std::shared_ptr<Http::RouteConfigUpdatedCallback> callback_holder_{
       std::make_shared<Http::RouteConfigUpdatedCallback>(mock_callback_.AsStdFunction())};
 };
@@ -1612,7 +1612,7 @@ TEST_F(RdsVhdsOnDemandTest, AnsweredAliasIsAnsweredLocally) {
 
   // The server resolves the alias of 'bar.com' to the virtual host 'vhost_bar', which answers
   // the queued request.
-  EXPECT_CALL(mock_callback_, Call(true));
+  EXPECT_CALL(mock_callback_, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
   const auto decoded_vhds_resources =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
           aliasedVhdsResources("vhost_bar", "bar.com"));
@@ -1623,7 +1623,7 @@ TEST_F(RdsVhdsOnDemandTest, AnsweredAliasIsAnsweredLocally) {
   // the existence of the virtual host in the published configuration. Both dispatcher mocks run
   // their posted callbacks inline.
   EXPECT_CALL(vhdsSubscription(), requestOnDemandUpdate(_)).Times(0);
-  EXPECT_CALL(mock_callback_, Call(true));
+  EXPECT_CALL(mock_callback_, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
   rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
 }
 
@@ -1672,14 +1672,14 @@ TEST_F(RdsVhdsOnDemandTest, AnsweredEmptyAliasIsAnsweredLocally) {
   const auto decoded_empty_resource =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
           emptyVhdsResource("unknown.com"));
-  EXPECT_CALL(mock_callback_, Call(false));
+  EXPECT_CALL(mock_callback_, Call(Envoy::Config::OnDemandDiscoveryStatus::Missing));
   EXPECT_OK(vhds_callbacks->onConfigUpdate(decoded_empty_resource.refvec_, {}, "2"));
   ::testing::Mock::VerifyAndClearExpectations(&mock_callback_);
 
   // A repeated request for the same domain is answered locally with 'false', without going back
   // to the server.
   EXPECT_CALL(vhdsSubscription(), requestOnDemandUpdate(_)).Times(0);
-  EXPECT_CALL(mock_callback_, Call(false));
+  EXPECT_CALL(mock_callback_, Call(Envoy::Config::OnDemandDiscoveryStatus::Missing));
   rds_->requestVirtualHostsUpdate("unknown.com", local_thread_dispatcher_, callback_holder_);
 }
 
@@ -1703,7 +1703,7 @@ TEST_F(RdsVhdsOnDemandTest, QueuedCallbackForAnsweredAliasResolvesOnNextPublish)
   EXPECT_CALL(vhdsSubscription(),
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}));
   rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
-  EXPECT_CALL(mock_callback_, Call(true));
+  EXPECT_CALL(mock_callback_, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
   const auto decoded_vhds_resources =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
           aliasedVhdsResources("vhost_bar", "bar.com"));
@@ -1721,7 +1721,7 @@ TEST_F(RdsVhdsOnDemandTest, QueuedCallbackForAnsweredAliasResolvesOnNextPublish)
   // With the cache enabled again, the next publish resolves the queued callback, although the
   // update carries only an unrelated virtual host.
   scoped_runtime.mergeValues({{"envoy.reloadable_features.vhds_answered_alias_cache", "true"}});
-  EXPECT_CALL(mock_callback_, Call(true));
+  EXPECT_CALL(mock_callback_, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
   const auto decoded_other_resources =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
           vhdsResources("vhost_baz", "baz.com"));
@@ -1764,7 +1764,7 @@ TEST_F(RdsVhdsOnDemandTest, RemovedAnsweredVirtualHostIsAnsweredLocallyWithFalse
   EXPECT_CALL(vhdsSubscription(),
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo_route_config/bar.com"}));
   rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
-  EXPECT_CALL(mock_callback_, Call(true));
+  EXPECT_CALL(mock_callback_, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
   const auto decoded_vhds_resources =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
           aliasedVhdsResources("vhost_bar", "bar.com"));
@@ -1782,7 +1782,7 @@ TEST_F(RdsVhdsOnDemandTest, RemovedAnsweredVirtualHostIsAnsweredLocallyWithFalse
   // A repeated request for 'bar.com' is answered locally with 'false': the subscription to the
   // alias stays, so the server pushes an update on its own if the virtual host comes back.
   EXPECT_CALL(vhdsSubscription(), requestOnDemandUpdate(_)).Times(0);
-  EXPECT_CALL(mock_callback_, Call(false));
+  EXPECT_CALL(mock_callback_, Call(Envoy::Config::OnDemandDiscoveryStatus::Missing));
   rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
 }
 

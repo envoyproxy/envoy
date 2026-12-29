@@ -85,10 +85,12 @@ virtual_hosts:
 
   // Test requestVirtualHostsUpdate without VHDS should return immediately with false.
   bool called = false;
-  auto cb = std::make_shared<Http::RouteConfigUpdatedCallback>([&called](bool exists) {
-    called = true;
-    EXPECT_FALSE(exists);
-  });
+  auto cb = std::make_shared<Http::RouteConfigUpdatedCallback>(
+      [&called](Envoy::Config::OnDemandDiscoveryStatus status) {
+        const bool exists = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+        called = true;
+        EXPECT_FALSE(exists);
+      });
   EXPECT_CALL(server_factory_context_.dispatcher_, post(_))
       .WillOnce([](absl::AnyInvocable<void()> callback) { callback(); });
   provider.requestVirtualHostsUpdate("example.com", server_factory_context_.dispatcher_, cb);
@@ -145,10 +147,12 @@ vhds:
 
   // Test requestVirtualHostsUpdate.
   bool cb_called = false;
-  auto cb = std::make_shared<Http::RouteConfigUpdatedCallback>([&cb_called](bool exists) {
-    cb_called = true;
-    EXPECT_TRUE(exists);
-  });
+  auto cb = std::make_shared<Http::RouteConfigUpdatedCallback>(
+      [&cb_called](Envoy::Config::OnDemandDiscoveryStatus status) {
+        const bool exists = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+        cb_called = true;
+        EXPECT_TRUE(exists);
+      });
 
   EXPECT_CALL(*subscription_ptr, requestOnDemandUpdate(_));
   // First post to main thread.
@@ -304,10 +308,12 @@ vhds:
 
   // Request for example1.com.
   bool cb1_called = false;
-  auto cb1 = std::make_shared<Http::RouteConfigUpdatedCallback>([&cb1_called](bool exists) {
-    cb1_called = true;
-    EXPECT_TRUE(exists);
-  });
+  auto cb1 = std::make_shared<Http::RouteConfigUpdatedCallback>(
+      [&cb1_called](Envoy::Config::OnDemandDiscoveryStatus status) {
+        const bool exists = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+        cb1_called = true;
+        EXPECT_TRUE(exists);
+      });
 
   EXPECT_CALL(*subscription_ptr,
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo/example1.com"}));
@@ -317,10 +323,12 @@ vhds:
 
   // Request for example2.com.
   bool cb2_called = false;
-  auto cb2 = std::make_shared<Http::RouteConfigUpdatedCallback>([&cb2_called](bool exists) {
-    cb2_called = true;
-    EXPECT_TRUE(exists);
-  });
+  auto cb2 = std::make_shared<Http::RouteConfigUpdatedCallback>(
+      [&cb2_called](Envoy::Config::OnDemandDiscoveryStatus status) {
+        const bool exists = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+        cb2_called = true;
+        EXPECT_TRUE(exists);
+      });
 
   EXPECT_CALL(*subscription_ptr,
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo/example2.com"}));
@@ -437,7 +445,7 @@ vhds:
   Envoy::Config::MockSubscription* subscription_{};
   Envoy::Config::SubscriptionCallbacks* vhds_callbacks_{};
   std::unique_ptr<StaticRouteConfigProviderImpl> provider_;
-  testing::MockFunction<void(bool)> mock_callback_;
+  testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> mock_callback_;
   std::shared_ptr<Http::RouteConfigUpdatedCallback> callback_holder_{
       std::make_shared<Http::RouteConfigUpdatedCallback>(mock_callback_.AsStdFunction())};
 };
@@ -458,7 +466,7 @@ TEST_F(StaticVhdsOnDemandTest, OnDemandRequestForAnsweredAliasIsAnsweredLocally)
 
   // The server resolves the alias, which publishes the route configuration and answers the
   // queued request.
-  EXPECT_CALL(mock_callback_, Call(true));
+  EXPECT_CALL(mock_callback_, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
   const auto answer = TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
       vhdsResource("example_vhost", "example.com"), "name");
   EXPECT_OK(vhds_callbacks_->onConfigUpdate(answer.refvec_, {}, "1"));
@@ -467,7 +475,7 @@ TEST_F(StaticVhdsOnDemandTest, OnDemandRequestForAnsweredAliasIsAnsweredLocally)
   // A repeated request for the answered alias doesn't go back to the server and is answered with
   // the existence of the virtual host in the published configuration.
   EXPECT_CALL(*subscription_, requestOnDemandUpdate(_)).Times(0);
-  EXPECT_CALL(mock_callback_, Call(true));
+  EXPECT_CALL(mock_callback_, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
   provider_->requestVirtualHostsUpdate("example.com", server_factory_context_.dispatcher_,
                                        callback_holder_);
 }
@@ -482,7 +490,7 @@ TEST_F(StaticVhdsOnDemandTest, QueuedCallbackForAnsweredAliasResolvesOnNextPubli
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"foo/example.com"}));
   provider_->requestVirtualHostsUpdate("example.com", server_factory_context_.dispatcher_,
                                        callback_holder_);
-  EXPECT_CALL(mock_callback_, Call(true));
+  EXPECT_CALL(mock_callback_, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
   const auto answer = TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
       vhdsResource("example_vhost", "example.com"), "name");
   EXPECT_OK(vhds_callbacks_->onConfigUpdate(answer.refvec_, {}, "1"));
@@ -512,7 +520,7 @@ TEST_F(StaticVhdsOnDemandTest, QueuedCallbackForAnsweredAliasResolvesOnNextPubli
   // update carries only an unrelated virtual host. The answer is 'false', because the virtual
   // host of 'example.com' was removed above.
   scoped_runtime.mergeValues({{"envoy.reloadable_features.vhds_answered_alias_cache", "true"}});
-  EXPECT_CALL(mock_callback_, Call(false));
+  EXPECT_CALL(mock_callback_, Call(Envoy::Config::OnDemandDiscoveryStatus::Missing));
   const auto other = TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(
       vhdsResource("other_vhost", "other.com"), "name");
   EXPECT_OK(vhds_callbacks_->onConfigUpdate(other.refvec_, {}, "3"));

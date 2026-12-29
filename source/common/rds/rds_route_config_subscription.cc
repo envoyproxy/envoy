@@ -240,6 +240,7 @@ absl::Status RdsRouteConfigSubscription::onConfigUpdate(
       }
     }
     if (removes_this) {
+      removed_by_server_ = true;
       ENVOY_LOG(debug, "Server sent a delta {} update removing route config '{}'", rds_type_,
                 route_config_name_);
       if (const absl::Status status = removal_callback_manager_.runCallbacks(); !status.ok()) {
@@ -254,6 +255,7 @@ absl::Status RdsRouteConfigSubscription::onConfigUpdate(
     }
   }
   if (!added_resources.empty()) {
+    removed_by_server_ = false;
     return onConfigUpdate(added_resources, added_resources[0].get().version());
   }
   return absl::OkStatus();

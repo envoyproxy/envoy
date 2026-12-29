@@ -318,9 +318,11 @@ void RouteConfigUpdateReceiverImpl::notifyCallback(
     const ConfigImpl& config, const std::string& alias, Event::Dispatcher& thread_local_dispatcher,
     std::weak_ptr<Http::RouteConfigUpdatedCallback> cb) {
   const bool host_exists = config.virtualHostExists(VhdsSubscription::aliasToDomainName(alias));
-  thread_local_dispatcher.post([cb, host_exists] {
+  const auto status = host_exists ? Envoy::Config::OnDemandDiscoveryStatus::Available
+                                  : Envoy::Config::OnDemandDiscoveryStatus::Missing;
+  thread_local_dispatcher.post([cb, status] {
     if (auto callback = cb.lock()) {
-      (*callback)(host_exists);
+      (*callback)(status);
     }
   });
 }
@@ -340,7 +342,7 @@ void RouteConfigUpdateReceiverImpl::onVhdsFailure() {
       } else {
         it->thread_local_dispatcher_.post([cb = it->cb_] {
           if (auto callback = cb.lock()) {
-            (*callback)(false);
+            (*callback)(Envoy::Config::OnDemandDiscoveryStatus::Missing);
           }
         });
       }

@@ -77,6 +77,9 @@ public:
     return removal_callback_manager_.add(callback);
   }
 
+  // Whether the last delta update for this route configuration was its removal.
+  bool removedByServer() const { return removed_by_server_; }
+
 protected:
   RdsRouteConfigSubscription(RouteConfigUpdatePtr&& config_update,
                              Envoy::Config::OpaqueResourceDecoderSharedPtr&& resource_decoder,
@@ -130,6 +133,7 @@ protected:
   Init::WatcherImpl local_init_watcher_;
   // Target which starts the RDS subscription.
   Init::TargetImpl local_init_target_;
+  bool removed_by_server_{false};
   Init::ManagerImpl local_init_manager_;
   const std::string stat_prefix_;
   const std::string rds_type_;

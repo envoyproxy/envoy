@@ -19,6 +19,7 @@ envoy_cc_library(
         "//envoy/access_log:access_log_interface",
         "//envoy/common:random_generator_interface",
         "//envoy/config:grpc_mux_interface",
+        "//envoy/config:on_demand_discovery_interface",
         "//envoy/config:subscription_factory_interface",
         "//envoy/grpc:async_client_manager_interface",
         "//envoy/http:async_client_interface",

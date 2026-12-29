@@ -1339,10 +1339,10 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseWildcardWakesMatchedAndFallsThroughUnmatc
   auto setup = makeWaitForWarmOnInitFalseReceiver();
 
   EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(_)).Times(0);
-  testing::MockFunction<void(bool)> matched_cb_fn;
+  testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> matched_cb_fn;
   auto matched_cb =
       std::make_shared<Http::RouteConfigUpdatedCallback>(matched_cb_fn.AsStdFunction());
-  testing::MockFunction<void(bool)> missing_cb_fn;
+  testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> missing_cb_fn;
   auto missing_cb =
       std::make_shared<Http::RouteConfigUpdatedCallback>(missing_cb_fn.AsStdFunction());
 
@@ -1357,7 +1357,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseWildcardWakesMatchedAndFallsThroughUnmatc
 
   // Initial wildcard response wakes exact.example.com immediately while missing.com falls through
   // to a single per-domain requestOnDemandUpdate().
-  EXPECT_CALL(matched_cb_fn, Call(true));
+  EXPECT_CALL(matched_cb_fn, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
   EXPECT_CALL(missing_cb_fn, Call(_)).Times(0);
   EXPECT_CALL(*setup.subscription,
               requestOnDemandUpdate(absl::flat_hash_set<std::string>{"my_route/missing.com"}));
@@ -1374,7 +1374,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseWildcardWakesMatchedAndFallsThroughUnmatc
   missing_resources.Mutable(0)->add_aliases("my_route/missing.com");
   const auto missing_decoded =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(missing_resources);
-  EXPECT_CALL(missing_cb_fn, Call(true));
+  EXPECT_CALL(missing_cb_fn, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
   EXPECT_OK(setup.callbacks->onConfigUpdate(missing_decoded.refvec_, {}, "2"));
 }
 
@@ -1382,13 +1382,13 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseEmptyInitialResponseFallsThroughToOnDeman
   auto setup = makeWaitForWarmOnInitFalseReceiver();
 
   EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(_)).Times(0);
-  testing::MockFunction<void(bool)> missing_cb1_fn;
+  testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> missing_cb1_fn;
   auto missing_cb1 =
       std::make_shared<Http::RouteConfigUpdatedCallback>(missing_cb1_fn.AsStdFunction());
-  testing::MockFunction<void(bool)> missing_cb2_fn;
+  testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> missing_cb2_fn;
   auto missing_cb2 =
       std::make_shared<Http::RouteConfigUpdatedCallback>(missing_cb2_fn.AsStdFunction());
-  testing::MockFunction<void(bool)> unresolved_cb_fn;
+  testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> unresolved_cb_fn;
   auto unresolved_cb =
       std::make_shared<Http::RouteConfigUpdatedCallback>(unresolved_cb_fn.AsStdFunction());
 
@@ -1417,8 +1417,8 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseEmptyInitialResponseFallsThroughToOnDeman
   missing_resources.Mutable(0)->add_aliases("my_route/missing.com");
   const auto missing_decoded =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(missing_resources);
-  EXPECT_CALL(missing_cb1_fn, Call(true));
-  EXPECT_CALL(missing_cb2_fn, Call(true));
+  EXPECT_CALL(missing_cb1_fn, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
+  EXPECT_CALL(missing_cb2_fn, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
   EXPECT_CALL(unresolved_cb_fn, Call(_)).Times(0);
   EXPECT_OK(setup.callbacks->onConfigUpdate(missing_decoded.refvec_, {}, "2"));
 
@@ -1426,7 +1426,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseEmptyInitialResponseFallsThroughToOnDeman
   empty_alias_resource.Add()->set_name("my_route/unresolved.com");
   const auto empty_alias_decoded =
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(empty_alias_resource);
-  EXPECT_CALL(unresolved_cb_fn, Call(false));
+  EXPECT_CALL(unresolved_cb_fn, Call(Envoy::Config::OnDemandDiscoveryStatus::Missing));
   EXPECT_OK(setup.callbacks->onConfigUpdate(empty_alias_decoded.refvec_, {}, "3"));
 }
 
@@ -1435,7 +1435,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseFailureWakesLatchedRequests) {
   {
     auto setup = makeWaitForWarmOnInitFalseReceiver();
     EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(_)).Times(0);
-    testing::MockFunction<void(bool)> timeout_cb_fn;
+    testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> timeout_cb_fn;
     auto timeout_cb =
         std::make_shared<Http::RouteConfigUpdatedCallback>(timeout_cb_fn.AsStdFunction());
     NiceMock<Event::MockDispatcher> worker_dispatcher;
@@ -1443,14 +1443,14 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseFailureWakesLatchedRequests) {
     ::testing::Mock::VerifyAndClearExpectations(setup.subscription);
 
     EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(_)).Times(0);
-    EXPECT_CALL(timeout_cb_fn, Call(false));
+    EXPECT_CALL(timeout_cb_fn, Call(Envoy::Config::OnDemandDiscoveryStatus::Missing));
     setup.callbacks->onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::FetchTimedout,
                                           nullptr);
     ::testing::Mock::VerifyAndClearExpectations(setup.subscription);
 
     EXPECT_CALL(*setup.subscription,
                 requestOnDemandUpdate(absl::flat_hash_set<std::string>{"my_route/after.com"}));
-    testing::MockFunction<void(bool)> after_cb_fn;
+    testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> after_cb_fn;
     auto after_cb = std::make_shared<Http::RouteConfigUpdatedCallback>(after_cb_fn.AsStdFunction());
     setup.receiver->requestVirtualHostsUpdate("after.com", worker_dispatcher, after_cb);
   }
@@ -1459,7 +1459,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseFailureWakesLatchedRequests) {
   {
     auto setup = makeWaitForWarmOnInitFalseReceiver();
     EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(_)).Times(0);
-    testing::MockFunction<void(bool)> rejected_cb_fn;
+    testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> rejected_cb_fn;
     auto rejected_cb =
         std::make_shared<Http::RouteConfigUpdatedCallback>(rejected_cb_fn.AsStdFunction());
     NiceMock<Event::MockDispatcher> worker_dispatcher;
@@ -1486,7 +1486,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseFailureWakesLatchedRequests) {
                  EnvoyException);
 
     EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(_)).Times(0);
-    EXPECT_CALL(rejected_cb_fn, Call(false));
+    EXPECT_CALL(rejected_cb_fn, Call(Envoy::Config::OnDemandDiscoveryStatus::Missing));
     EnvoyException exception("invalid regex");
     setup.callbacks->onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason::UpdateRejected,
                                           &exception);
@@ -1510,9 +1510,9 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseResolvesInFlightWorkerRequestsPostedBefor
   {
     auto setup = makeWaitForWarmOnInitFalseReceiver();
     NiceMock<Event::MockDispatcher> worker_dispatcher;
-    testing::MockFunction<void(bool)> exact_cb_fn;
+    testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> exact_cb_fn;
     auto exact_cb = std::make_shared<Http::RouteConfigUpdatedCallback>(exact_cb_fn.AsStdFunction());
-    testing::MockFunction<void(bool)> missing_cb_fn;
+    testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> missing_cb_fn;
     auto missing_cb =
         std::make_shared<Http::RouteConfigUpdatedCallback>(missing_cb_fn.AsStdFunction());
 
@@ -1530,7 +1530,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseResolvesInFlightWorkerRequestsPostedBefor
     EXPECT_OK(setup.callbacks->onConfigUpdate(exact_decoded.refvec_, {}, "1"));
     ::testing::Mock::VerifyAndClearExpectations(setup.subscription);
 
-    EXPECT_CALL(exact_cb_fn, Call(true));
+    EXPECT_CALL(exact_cb_fn, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
     EXPECT_CALL(missing_cb_fn, Call(_)).Times(0);
     EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(absl::flat_hash_set<std::string>{
                                          "my_route/pre-missing.com"}));
@@ -1544,7 +1544,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseResolvesInFlightWorkerRequestsPostedBefor
   {
     auto setup = makeWaitForWarmOnInitFalseReceiver();
     NiceMock<Event::MockDispatcher> worker_dispatcher;
-    testing::MockFunction<void(bool)> wildcard_cb_fn;
+    testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> wildcard_cb_fn;
     auto wildcard_cb =
         std::make_shared<Http::RouteConfigUpdatedCallback>(wildcard_cb_fn.AsStdFunction());
 
@@ -1561,7 +1561,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseResolvesInFlightWorkerRequestsPostedBefor
         TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(wildcard_resources);
     EXPECT_OK(setup.callbacks->onConfigUpdate(wildcard_decoded.refvec_, {}, "1"));
 
-    EXPECT_CALL(wildcard_cb_fn, Call(true));
+    EXPECT_CALL(wildcard_cb_fn, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
     for (auto& post : buffered_posts) {
       post();
     }
@@ -1640,10 +1640,10 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseLatchesDuringInitialWarmingButNotSubseque
                                         nullptr);
 
   EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(_)).Times(0);
-  testing::MockFunction<void(bool)> initial_warmed_cb_fn;
+  testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> initial_warmed_cb_fn;
   auto initial_warmed_cb =
       std::make_shared<Http::RouteConfigUpdatedCallback>(initial_warmed_cb_fn.AsStdFunction());
-  testing::MockFunction<void(bool)> initial_missing_cb_fn;
+  testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> initial_missing_cb_fn;
   auto initial_missing_cb =
       std::make_shared<Http::RouteConfigUpdatedCallback>(initial_missing_cb_fn.AsStdFunction());
   EXPECT_CALL(initial_warmed_cb_fn, Call(_)).Times(0);
@@ -1661,7 +1661,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseLatchesDuringInitialWarmingButNotSubseque
   EXPECT_CALL(*setup.observer, onConfigWarmed()).WillOnce([&]() {
     setup.receiver->onVhdsConfigPublished();
   });
-  EXPECT_CALL(initial_warmed_cb_fn, Call(true));
+  EXPECT_CALL(initial_warmed_cb_fn, Call(Envoy::Config::OnDemandDiscoveryStatus::Available));
   EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(absl::flat_hash_set<std::string>{
                                        "my_route/missing-during-initial.com"}));
   EXPECT_CALL(initial_missing_cb_fn, Call(_)).Times(0);
@@ -1681,7 +1681,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseLatchesDuringInitialWarmingButNotSubseque
   EXPECT_CALL(*setup.observer, onConfigWarmed()).WillOnce([&]() {
     setup.receiver->onVhdsConfigPublished();
   });
-  EXPECT_CALL(initial_missing_cb_fn, Call(false));
+  EXPECT_CALL(initial_missing_cb_fn, Call(Envoy::Config::OnDemandDiscoveryStatus::Missing));
   EXPECT_OK(setup.callbacks->onConfigUpdate(empty_alias_decoded.refvec_, {}, "2"));
   ::testing::Mock::VerifyAndClearExpectations(setup.observer.get());
 
@@ -1698,7 +1698,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseLatchesDuringInitialWarmingButNotSubseque
   ASSERT_TRUE(setup.receiver->configWarming());
   ::testing::Mock::VerifyAndClearExpectations(setup.observer.get());
 
-  testing::MockFunction<void(bool)> new_missing_cb_fn;
+  testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> new_missing_cb_fn;
   auto new_missing_cb =
       std::make_shared<Http::RouteConfigUpdatedCallback>(new_missing_cb_fn.AsStdFunction());
   EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(absl::flat_hash_set<std::string>{
@@ -1708,7 +1708,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseLatchesDuringInitialWarmingButNotSubseque
 
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.vhds_answered_alias_cache", "false"}});
-  testing::MockFunction<void(bool)> repeat_missing_cb_fn;
+  testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> repeat_missing_cb_fn;
   auto repeat_missing_cb =
       std::make_shared<Http::RouteConfigUpdatedCallback>(repeat_missing_cb_fn.AsStdFunction());
   EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(absl::flat_hash_set<std::string>{
@@ -1720,7 +1720,7 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseLatchesDuringInitialWarmingButNotSubseque
     setup.receiver->onVhdsConfigPublished();
   });
   EXPECT_CALL(new_missing_cb_fn, Call(_)).Times(0);
-  EXPECT_CALL(repeat_missing_cb_fn, Call(false));
+  EXPECT_CALL(repeat_missing_cb_fn, Call(Envoy::Config::OnDemandDiscoveryStatus::Missing));
   warming_filter_factory.setWarming(false);
   warming_filter_factory.markAllReady();
   ASSERT_FALSE(setup.receiver->configWarming());

@@ -158,14 +158,17 @@ private:
       // removed, or replaced by one with an inline route configuration) resumes
       // them: they re-resolve the scope and either route with the new
       // configuration or get the response for a missing scope.
-      runOnDemandUpdateCallback();
+      runOnDemandUpdateCallback(Envoy::Config::OnDemandDiscoveryStatus::Available);
     }
     ConfigConstSharedPtr routeConfig() { return route_provider_->configCast(); }
 
-    void addOnDemandUpdateCallback(std::function<void()> callback);
+    void addOnDemandUpdateCallback(Http::RouteConfigUpdatedCallback callback);
 
     // Runs all the callback from worker thread to continue filter chain.
-    void runOnDemandUpdateCallback();
+    void runOnDemandUpdateCallback(Envoy::Config::OnDemandDiscoveryStatus status);
+
+    // Whether a route table the server reports as missing is remembered.
+    static bool cacheMissingRouteConfig();
 
     // Drops any queued callbacks without invoking them. Used when the owning
     // subscription is destroyed (at which point no active streams remain and
@@ -202,7 +205,7 @@ private:
     // destructs, the handle is deleted as well.
     Common::CallbackHandlePtr rds_update_callback_handle_;
     Common::CallbackHandlePtr rds_removal_callback_handle_;
-    std::vector<std::function<void()>> on_demand_update_callbacks_;
+    std::vector<Http::RouteConfigUpdatedCallback> on_demand_update_callbacks_;
   };
 
   using RdsRouteConfigProviderHelperPtr = std::unique_ptr<RdsRouteConfigProviderHelper>;

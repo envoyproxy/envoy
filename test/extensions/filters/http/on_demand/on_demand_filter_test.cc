@@ -121,8 +121,9 @@ TEST_F(OnDemandFilterTest, TestDecodeHeadersRouteConfigUpdateCompletesSynchronou
   // Invoke the route config update callback synchronously, before requestRouteConfigUpdate()
   // returns, i.e. while decode_headers_active_ is still true.
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_))
-      .WillOnce(
-          [](Http::RouteConfigUpdatedCallbackSharedPtr callback) -> void { (*callback)(true); });
+      .WillOnce([](Http::RouteConfigUpdatedCallbackSharedPtr callback) -> void {
+        (*callback)(Envoy::Config::OnDemandDiscoveryStatus::Available);
+      });
   // continueDecoding() must not be called from within decodeHeaders().
   EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
   filter_->decodeHeaders(headers, true);
@@ -550,7 +551,7 @@ TEST_F(OnDemandFilterStatsTest, RouteDiscoveryFound) {
   setupWithStats(false);
   auto callback = startRouteDiscovery();
   EXPECT_CALL(decoder_callbacks_, continueDecoding());
-  (*callback)(true);
+  (*callback)(Envoy::Config::OnDemandDiscoveryStatus::Available);
   EXPECT_EQ(1UL, counter("route_discovery_found"));
   EXPECT_EQ(0UL, counter("route_discovery_not_found"));
   EXPECT_EQ(0UL, counter("route_discovery_cancelled"));
@@ -567,7 +568,7 @@ TEST_F(OnDemandFilterStatsTest, RouteDiscoveryNotFound) {
   setupWithStats(false);
   auto callback = startRouteDiscovery();
   EXPECT_CALL(decoder_callbacks_, continueDecoding());
-  (*callback)(false);
+  (*callback)(Envoy::Config::OnDemandDiscoveryStatus::Missing);
   EXPECT_EQ(0UL, counter("route_discovery_found"));
   EXPECT_EQ(1UL, counter("route_discovery_not_found"));
   EXPECT_EQ(0UL, pending("route_discovery_pending"));
@@ -584,8 +585,9 @@ TEST_F(OnDemandFilterStatsTest, SynchronousRouteUpdateCompletionIsNotADiscovery)
   Http::TestRequestHeaderMapImpl headers;
   EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(OptRef<const Router::Route>{}));
   EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, requestRouteConfigUpdate(_))
-      .WillOnce(Invoke(
-          [](Http::RouteConfigUpdatedCallbackSharedPtr callback) -> void { (*callback)(false); }));
+      .WillOnce(Invoke([](Http::RouteConfigUpdatedCallbackSharedPtr callback) -> void {
+        (*callback)(Envoy::Config::OnDemandDiscoveryStatus::Missing);
+      }));
   filter_->decodeHeaders(headers, true);
   EXPECT_EQ(0UL, counter("route_discovery_requested"));
   EXPECT_EQ(0UL, counter("route_discovery_found"));
@@ -627,7 +629,7 @@ TEST_F(OnDemandFilterStatsTest, RouteDiscoveryNotCancelledAfterCompletion) {
   setupWithStats(false);
   auto callback = startRouteDiscovery();
   EXPECT_CALL(decoder_callbacks_, continueDecoding());
-  (*callback)(true);
+  (*callback)(Envoy::Config::OnDemandDiscoveryStatus::Available);
   // The logs run in between and see the outcome.
   filter_->onStreamComplete();
   EXPECT_EQ(0UL, counter("route_discovery_cancelled"));
@@ -652,7 +654,7 @@ TEST_F(OnDemandFilterStatsTest, RouteDiscoveryRecordsVirtualHost) {
   EXPECT_CALL(decoder_callbacks_, route()).WillRepeatedly(Return(makeOptRef(route)));
 
   EXPECT_CALL(decoder_callbacks_, continueDecoding());
-  (*callback)(true);
+  (*callback)(Envoy::Config::OnDemandDiscoveryStatus::Available);
   expectField("vhost", "foo_routes/foo.example.com");
   expectField("host", "foo.example.com");
 }

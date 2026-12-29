@@ -138,6 +138,7 @@ envoy_cc_library(
         ":header_map_interface",
         "//envoy/access_log:access_log_interface",
         "//envoy/common:scope_tracker_interface",
+        "//envoy/config:on_demand_discovery_interface",
         "//envoy/event:dispatcher_interface",
         "//envoy/grpc:status",
         "//envoy/matcher:matcher_interface",
