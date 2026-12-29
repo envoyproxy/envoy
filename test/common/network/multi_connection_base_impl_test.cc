@@ -91,6 +91,14 @@ public:
         });
   }
 
+  void expectConnectionCreationFailure(size_t id) {
+    EXPECT_CALL(*connection_provider_, createNextConnection(_))
+        .WillOnce([this, id](uint64_t conn_id) -> auto {
+          EXPECT_EQ(connection_provider_->nextConnection(), id);
+          return connection_provider_->failNextConnection(conn_id);
+        });
+  }
+
   void setupMultiConnectionImpl(size_t connections) {
     auto connection_provider = std::make_unique<MockConnectionProvider>(connections);
     connection_provider_ = connection_provider.get();
@@ -179,6 +187,34 @@ TEST_F(MultiConnectionBaseImplTest, ConnectTimeoutSkipsFailedConnectionCreation)
   failover_timer_->invokeCallback();
 
   EXPECT_EQ(2, createdConnections().size());
+}
+
+TEST_F(MultiConnectionBaseImplTest, ConnectTimeoutLastConnectionCreationFails) {
+  setupMultiConnectionImpl(2);
+  startConnect();
+
+  expectConnectionCreationFailure(1);
+  failover_timer_->invokeCallback();
+  EXPECT_EQ(1, createdConnections().size());
+
+  EXPECT_CALL(*failover_timer_, disableTimer());
+  EXPECT_CALL(*createdConnections()[0], removeConnectionCallbacks(_));
+  connectionCallbacks()[0]->onEvent(ConnectionEvent::Connected);
+}
+
+TEST_F(MultiConnectionBaseImplTest, ConnectFailedLastConnectionCreationFails) {
+  setupMultiConnectionImpl(2);
+  StrictMock<MockConnectionCallbacks> callbacks;
+  impl_->addConnectionCallbacks(callbacks);
+  startConnect();
+
+  expectConnectionCreationFailure(1);
+  EXPECT_CALL(*failover_timer_, disableTimer()).Times(2);
+  EXPECT_CALL(*createdConnections()[0], removeConnectionCallbacks(_));
+  EXPECT_CALL(*createdConnections()[0], addConnectionCallbacks(_))
+      .WillOnce([&](ConnectionCallbacks& c) -> void { EXPECT_EQ(&c, &callbacks); });
+  connectionCallbacks()[0]->onEvent(ConnectionEvent::RemoteClose);
+  EXPECT_EQ(1, createdConnections().size());
 }
 
 TEST_F(MultiConnectionBaseImplTest, ConnectFailed) {
