@@ -5,6 +5,7 @@ package envoy.extensions.filters.http.ext_authz.v3;
 import "envoy/config/common/mutation_rules/v3/mutation_rules.proto";
 import "envoy/config/core/v3/base.proto";
 import "envoy/config/core/v3/config_source.proto";
+import "envoy/config/core/v3/extension.proto";
 import "envoy/config/core/v3/grpc_service.proto";
 import "envoy/config/core/v3/http_uri.proto";
 import "envoy/type/matcher/v3/metadata.proto";
@@ -13,6 +14,8 @@ import "envoy/type/v3/http_status.proto";
 
 import "google/protobuf/struct.proto";
 import "google/protobuf/wrappers.proto";
+
+import "xds/annotations/v3/status.proto";
 
 import "envoy/annotations/deprecation.proto";
 import "udpa/annotations/sensitive.proto";
@@ -30,7 +33,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // External Authorization :ref:`configuration overview <config_http_filters_ext_authz>`.
 // [#extension: envoy.filters.http.ext_authz]
 
-// [#next-free-field: 36]
+// [#next-free-field: 37]
 message ExtAuthz {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.filter.http.ext_authz.v3.ExtAuthz";
@@ -457,6 +460,17 @@ message ExtAuthz {
   //
   // If unset, defaults to ``true``.
   google.protobuf.BoolValue emit_client_span = 33;
+
+  // Cache of authorization decisions. When set, the filter looks up the decision in the cache
+  // before calling the authorization server, and stores the decisions it applies. On a cache miss,
+  // the cache builds the check request, so that the authorization server only receives the data the
+  // cache key is built from. It can't be used with
+  // :ref:`with_request_body <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.with_request_body>`.
+  // See :ref:`caching <config_http_filters_ext_authz_cache>`.
+  //
+  // [#extension-category: envoy.http.ext_authz.cache]
+  config.core.v3.TypedExtensionConfig cache = 36
+      [(xds.annotations.v3.field_status).work_in_progress = true];
 }
 
 // Serialized form of the shadow-mode authorization decision written to FilterState

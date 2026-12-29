@@ -464,6 +464,40 @@ TEST_F(ExtAuthzHttpClientTest, AuthorizationOk) {
   client_->onSuccess(async_request_, std::move(check_response));
 }
 
+// The response keeps all the headers of the authorization server response, for the decision cache,
+// including the ones the header matchers do not forward.
+TEST_F(ExtAuthzHttpClientTest, AuthorizationOkKeepsAuthzResponseHeaders) {
+  envoy::service::auth::v3::CheckRequest request;
+  client_->check(request_callbacks_, request, parent_span_, stream_info_);
+
+  EXPECT_CALL(request_callbacks_, onComplete_(_)).WillOnce([](ResponsePtr& response) {
+    EXPECT_EQ(response->status, CheckStatus::OK);
+    EXPECT_TRUE(response->headers_to_set.empty());
+    ASSERT_NE(response->authz_response_headers, nullptr);
+    EXPECT_EQ(response->authz_response_headers->get(Http::LowerCaseString("cache-control"))[0]
+                  ->value()
+                  .getStringView(),
+              "max-age=30");
+  });
+  client_->onSuccess(async_request_,
+                     TestCommon::makeMessageResponse(TestCommon::makeHeaderValueOption(
+                         {{":status", "200", false}, {"cache-control", "max-age=30", false}})));
+}
+
+TEST_F(ExtAuthzHttpClientTest, AuthorizationDeniedKeepsAuthzResponseHeaders) {
+  envoy::service::auth::v3::CheckRequest request;
+  client_->check(request_callbacks_, request, parent_span_, stream_info_);
+
+  EXPECT_CALL(request_callbacks_, onComplete_(_)).WillOnce([](ResponsePtr& response) {
+    EXPECT_EQ(response->status, CheckStatus::Denied);
+    ASSERT_NE(response->authz_response_headers, nullptr);
+    EXPECT_EQ(response->authz_response_headers->getStatusValue(), "403");
+  });
+  client_->onSuccess(async_request_,
+                     TestCommon::makeMessageResponse(TestCommon::makeHeaderValueOption(
+                         {{":status", "403", false}, {"cache-control", "no-store", false}})));
+}
+
 using HeaderValuePair = std::pair<const Http::LowerCaseString, const std::string>;
 
 // Verify client response headers when authorization_headers_to_add is configured.

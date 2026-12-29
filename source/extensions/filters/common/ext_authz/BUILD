@@ -13,6 +13,7 @@ envoy_cc_library(
     hdrs = ["ext_authz.h"],
     deps = [
         "//envoy/http:codes_interface",
+        "//envoy/http:header_map_interface",
         "//envoy/stream_info:stream_info_interface",
         "//source/common/http:headers_lib",
         "//source/common/tracing:http_tracer_lib",

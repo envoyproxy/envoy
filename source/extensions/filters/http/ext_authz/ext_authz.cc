@@ -6,17 +6,21 @@
 #include <vector>
 
 #include "envoy/config/core/v3/base.pb.h"
+#include "envoy/registry/registry.h"
 
 #include "source/common/common/assert.h"
 #include "source/common/common/enum_to_int.h"
 #include "source/common/common/macros.h"
 #include "source/common/common/matchers.h"
+#include "source/common/config/utility.h"
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/router/config_impl.h"
 #include "source/extensions/filters/common/processing_effect/processing_effect.h"
 
 #include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "utf8_validity.h"
 
 namespace Envoy {
@@ -170,6 +174,65 @@ absl::StatusOr<std::optional<Http::Utility::QueryParamsMulti>> modifyQueryParame
   return std::optional<Http::Utility::QueryParamsMulti>(std::move(modified_query_parameters));
 }
 
+// The HTTP authorization client builds its request from the headers of the check request, so it
+// needs :method, :path and :authority. On a cache miss, the check request only holds what the cache
+// put in it: the fields of the cache key and, depending on the cache, literal values. The
+// pseudo-headers that are still missing get default values, which carry no data from the
+// downstream request: GET, "/" (so that path_prefix and path_override still apply) and the host of
+// the authorization service.
+void addFixedHttpServiceHeaders(envoy::service::auth::v3::CheckRequest& request,
+                                absl::string_view authority, bool headers_as_bytes) {
+  auto& http = *request.mutable_attributes()->mutable_request()->mutable_http();
+  const auto add = [&](const Http::LowerCaseString& name, absl::string_view value) {
+    if (headers_as_bytes) {
+      for (const auto& header : http.header_map().headers()) {
+        if (header.key() == name.get()) {
+          return false;
+        }
+      }
+      auto& header = *http.mutable_header_map()->add_headers();
+      header.set_key(name.get());
+      header.set_raw_value(value);
+    } else if (!http.mutable_headers()->try_emplace(name.get(), std::string(value)).second) {
+      return false;
+    }
+    return true;
+  };
+  if (add(Http::Headers::get().Method, Http::Headers::get().MethodValues.Get)) {
+    http.set_method(Http::Headers::get().MethodValues.Get);
+  }
+  if (add(Http::Headers::get().Path, "/")) {
+    http.set_path("/");
+  }
+  if (add(Http::Headers::get().Host, authority)) {
+    http.set_host(authority);
+  }
+}
+
+// The headers the clients add to every check request are evaluated against the downstream request,
+// on a cache miss too. With a substitution such as %REQ(...)%, the authorization server could then
+// decide on data that is not part of the cache key, so only literal values are allowed.
+absl::Status
+validateCacheHeaderValues(const envoy::extensions::filters::http::ext_authz::v3::ExtAuthz& config) {
+  const auto check =
+      [](const Protobuf::RepeatedPtrField<envoy::config::core::v3::HeaderValue>& headers,
+         absl::string_view field) {
+        for (const auto& header : headers) {
+          if (absl::StrContains(header.value(), '%') ||
+              absl::StrContains(header.raw_value(), '%')) {
+            return absl::InvalidArgumentError(
+                absl::StrCat("ext_authz: with a cache, the values in ", field,
+                             " must be literal, but ", header.key(), " contains '%'."));
+          }
+        }
+        return absl::OkStatus();
+      };
+  RETURN_IF_NOT_OK(
+      check(config.grpc_service().initial_metadata(), "grpc_service.initial_metadata"));
+  return check(config.http_service().authorization_request().headers_to_add(),
+               "http_service.authorization_request.headers_to_add");
+}
+
 } // namespace
 
 FilterConfig::FilterConfig(const envoy::extensions::filters::http::ext_authz::v3::ExtAuthz& config,
@@ -278,6 +341,48 @@ FilterConfig::FilterConfig(const envoy::extensions::filters::http::ext_authz::v3
   if (config.has_disallowed_headers()) {
     disallowed_headers_matcher_ = Filters::Common::ExtAuthz::CheckRequestUtils::toRequestMatchers(
         config.disallowed_headers(), false, factory_context);
+  }
+
+  if (config.has_cache()) {
+    // The body is not part of the key and is not sent on a miss, so buffering it would only delay
+    // requests.
+    if (config.has_with_request_body()) {
+      creation_status = absl::InvalidArgumentError(
+          "ext_authz: cache can't be used with with_request_body, since the request body is not "
+          "part of the cache key.");
+      return;
+    }
+    SET_AND_RETURN_IF_NOT_OK(validateCacheHeaderValues(config), creation_status);
+    absl::StatusOr<std::string> type =
+        Config::Utility::getFactoryTypeOrStatus(config.cache().typed_config());
+    SET_AND_RETURN_IF_NOT_OK(type.status(), creation_status);
+    AuthCacheFactory* factory =
+        Registry::FactoryRegistry<AuthCacheFactory>::getFactoryByType(*type);
+    if (factory == nullptr) {
+      creation_status = absl::InvalidArgumentError(
+          fmt::format("ext_authz: didn't find a registered cache implementation for '{}' with "
+                      "type URL: '{}'",
+                      config.cache().name(), *type));
+      return;
+    }
+    const ProtobufTypes::MessagePtr cache_config = factory->createEmptyConfigProto();
+    SET_AND_RETURN_IF_NOT_OK(Config::Utility::translateOpaqueConfig(
+                                 config.cache().typed_config(),
+                                 factory_context.messageValidationVisitor(), *cache_config),
+                             creation_status);
+    auto cache_or_error = factory->createAuthCache(
+        *cache_config,
+        absl::StrCat(stats_prefix, "ext_authz.",
+                     config.stat_prefix().empty() ? "" : absl::StrCat(config.stat_prefix(), "."),
+                     "cache."),
+        stats_scope, factory_context);
+    SET_AND_RETURN_IF_NOT_OK(cache_or_error.status(), creation_status);
+    auth_cache_ = std::move(cache_or_error.value());
+    if (config.has_http_service()) {
+      absl::string_view host, path;
+      Http::Utility::extractHostPathFromUri(config.http_service().server_uri().uri(), host, path);
+      cache_http_service_authority_ = std::string(host);
+    }
   }
 }
 
@@ -484,12 +589,27 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
                         config_->routeTypedMetadataContextNamespaces(), route_metadata_context);
   }
 
-  Filters::Common::ExtAuthz::CheckRequestUtils::createHttpCheck(
-      decoder_callbacks_, headers, std::move(context_extensions), std::move(metadata_context),
-      std::move(route_metadata_context), check_request_, max_request_bytes_, config_->packAsBytes(),
-      config_->headersAsBytes(), config_->includePeerCertificate(), config_->includeTLSSession(),
-      config_->destinationLabels(), config_->allowedHeadersMatcher(),
-      config_->disallowedHeadersMatcher());
+  // A route that overrides the authorization service gets decisions from another server, which the
+  // cache, shared by all routes, must not mix up with the decisions of the configured server. A
+  // route that sends the request body gets decisions that may depend on it, and the body is not
+  // part of the key.
+  const bool overrides_service = most_specific_per_route_config != nullptr &&
+                                 (most_specific_per_route_config->grpcService().has_value() ||
+                                  most_specific_per_route_config->httpService().has_value());
+  if (!overrides_service && !route_with_request_body_ &&
+      lookupCache(headers, context_extensions, metadata_context, route_metadata_context)) {
+    return;
+  }
+
+  // On a cache miss, the cache built the check request.
+  if (cache_check_request_ == nullptr) {
+    Filters::Common::ExtAuthz::CheckRequestUtils::createHttpCheck(
+        decoder_callbacks_, headers, std::move(context_extensions), std::move(metadata_context),
+        std::move(route_metadata_context), check_request_, max_request_bytes_,
+        config_->packAsBytes(), config_->headersAsBytes(), config_->includePeerCertificate(),
+        config_->includeTLSSession(), config_->destinationLabels(),
+        config_->allowedHeadersMatcher(), config_->disallowedHeadersMatcher());
+  }
 
   ENVOY_STREAM_LOG(trace, "ext_authz filter calling authorization server.", *decoder_callbacks_);
   // Store start time of ext_authz filter call
@@ -503,9 +623,61 @@ void Filter::initiateCall(const Http::RequestHeaderMap& headers) {
   cluster_ = decoder_callbacks_->clusterInfoSharedPtr();
   active_client_ = client_to_use;
   initiating_call_ = true;
-  client_to_use->check(*this, check_request_, decoder_callbacks_->activeSpan(),
+  const envoy::service::auth::v3::CheckRequest& request =
+      cache_check_request_ != nullptr ? *cache_check_request_ : *check_request_;
+  client_to_use->check(*this, request, decoder_callbacks_->activeSpan(),
                        decoder_callbacks_->streamInfo());
   initiating_call_ = false;
+}
+
+bool Filter::lookupCache(const Http::RequestHeaderMap& headers,
+                         const Protobuf::Map<std::string, std::string>& context_extensions,
+                         const envoy::config::core::v3::Metadata& metadata_context,
+                         const envoy::config::core::v3::Metadata& route_metadata_context) {
+  if (config_->authCache() == nullptr) {
+    return false;
+  }
+
+  AuthCacheSessionPtr session = config_->authCache()->createSession();
+  LookupResult result = session->lookup(
+      RequestAttributes{headers, context_extensions, metadata_context, route_metadata_context},
+      *config_, *decoder_callbacks_);
+  if (result.cached_response != nullptr) {
+    ENVOY_STREAM_LOG(trace, "ext_authz filter found the decision in the cache.",
+                     *decoder_callbacks_);
+    // Apply the cached decision like a response of the authorization server that completes
+    // synchronously. cluster_ stays unset, so no cluster stats are charged for a decision the
+    // authorization server did not make.
+    state_ = State::Calling;
+    filter_return_ = FilterReturn::StopDecoding;
+    initiating_call_ = true;
+    onComplete(std::make_unique<Filters::Common::ExtAuthz::Response>(*result.cached_response));
+    initiating_call_ = false;
+    return true;
+  }
+
+  if (result.request_to_send != nullptr) {
+    // The labels are the same for every request of this Envoy, so they don't need to be part of
+    // the key.
+    *result.request_to_send->mutable_attributes()->mutable_destination()->mutable_labels() =
+        config_->destinationLabels();
+    if (config_->cacheHttpServiceAuthority().has_value()) {
+      addFixedHttpServiceHeaders(*result.request_to_send, *config_->cacheHttpServiceAuthority(),
+                                 config_->headersAsBytes());
+    }
+    cache_session_ = std::move(session);
+    cache_check_request_ = std::move(result.request_to_send);
+  }
+  return false;
+}
+
+void Filter::insertIntoCache() {
+  if (cache_session_ != nullptr && cache_candidate_ != nullptr) {
+    cache_session_->insert(std::move(cache_candidate_), cache_authz_response_headers_.get());
+  }
+  cache_session_.reset();
+  cache_candidate_.reset();
+  cache_authz_response_headers_.reset();
 }
 
 Http::FilterHeadersStatus Filter::decodeHeaders(Http::RequestHeaderMap& headers, bool end_stream) {
@@ -547,6 +719,7 @@ Http::FilterHeadersStatus Filter::decodeHeaders(Http::RequestHeaderMap& headers,
 
   request_headers_ = &headers;
   const auto& check_settings = per_route_flags.check_settings_;
+  route_with_request_body_ = check_settings.has_with_request_body();
   buffer_data_ = (config_->withRequestBody() || check_settings.has_with_request_body()) &&
                  !check_settings.disable_request_body_buffering() &&
                  !(end_stream || Http::Utility::isWebSocketUpgradeRequest(headers) ||
@@ -771,6 +944,20 @@ void Filter::onComplete(Filters::Common::ExtAuthz::ResponsePtr&& response) {
 
   updateLoggingInfo(response->grpc_status);
   active_client_ = nullptr;
+
+  // Keep the decision of a cache miss as the authorization server returned it, since the code below
+  // modifies the response. It is stored once the filter has accepted it. The headers of the
+  // authorization server response are kept apart, so that the cache does not store them with the
+  // decision. The body of a denial is stored already truncated, as it is sent.
+  if (cache_session_ != nullptr && response->status != CheckStatus::Error) {
+    cache_authz_response_headers_ = std::move(response->authz_response_headers);
+    auto candidate = std::make_shared<Filters::Common::ExtAuthz::Response>(*response);
+    if (config_->maxDeniedResponseBodyBytes() > 0 &&
+        candidate->body.length() > config_->maxDeniedResponseBodyBytes()) {
+      candidate->body.resize(config_->maxDeniedResponseBodyBytes());
+    }
+    cache_candidate_ = std::move(candidate);
+  }
 
   if (response->saw_invalid_append_actions) {
     if (config_->validateMutations()) {
@@ -1070,6 +1257,7 @@ void Filter::onComplete(Filters::Common::ExtAuthz::ResponsePtr&& response) {
       setShadowFilterState(*response);
     }
     stats_.ok_.inc();
+    insertIntoCache();
     continueDecoding();
     break;
   }
@@ -1100,6 +1288,7 @@ void Filter::onComplete(Filters::Common::ExtAuthz::ResponsePtr&& response) {
     // In shadow mode, set the dynamic metadata and continue without sending a local reply.
     if (config_->shadowMode()) {
       setShadowFilterState(*response);
+      insertIntoCache();
       continueDecoding();
       break;
     }
@@ -1124,6 +1313,8 @@ void Filter::onComplete(Filters::Common::ExtAuthz::ResponsePtr&& response) {
           *decoder_callbacks_, response->body.length(), config_->maxDeniedResponseBodyBytes());
       response->body.resize(config_->maxDeniedResponseBodyBytes());
     }
+
+    insertIntoCache();
 
     // setResponseFlag must be called before sendLocalReply
     decoder_callbacks_->streamInfo().setResponseFlag(

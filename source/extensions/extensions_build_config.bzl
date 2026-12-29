@@ -509,6 +509,11 @@ EXTENSIONS = {
     "envoy.http.ext_proc.processing_request_modifiers.mapped_attribute_builder":         "//source/extensions/http/ext_proc/processing_request_modifiers/mapped_attribute_builder:mapped_attribute_builder_lib",
 
     #
+    # External Authorization caches
+    #
+    "envoy.http.ext_authz.cache.local":                 "//source/extensions/http/ext_authz/cache/local:config",
+
+    #
     # External Processing Response Processors
     #
     "envoy.http.ext_proc.response_processors.save_processing_response":         "//source/extensions/http/ext_proc/response_processors/save_processing_response:save_processing_response_lib",

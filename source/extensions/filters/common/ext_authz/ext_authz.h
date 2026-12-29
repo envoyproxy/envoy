@@ -7,6 +7,7 @@
 
 #include "envoy/common/pure.h"
 #include "envoy/http/codes.h"
+#include "envoy/http/header_map.h"
 #include "envoy/service/auth/v3/external_auth.pb.h"
 #include "envoy/stream_info/stream_info.h"
 #include "envoy/tracing/tracer.h"
@@ -133,6 +134,10 @@ struct Response {
   // The gRPC status returned by the authorization server when it is making a
   // gRPC call.
   std::optional<Grpc::Status::GrpcStatus> grpc_status{std::nullopt};
+
+  // The headers of the authorization server response, before any filtering, for the decision
+  // cache of the ext_authz HTTP filter. Only set by the HTTP client, on OK and Denied responses.
+  Http::ResponseHeaderMapConstSharedPtr authz_response_headers;
 };
 
 using ResponsePtr = std::unique_ptr<Response>;

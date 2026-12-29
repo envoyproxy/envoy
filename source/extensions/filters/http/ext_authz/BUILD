@@ -13,11 +13,31 @@ licenses(["notice"])  # Apache 2
 envoy_extension_package()
 
 envoy_cc_library(
+    name = "auth_cache_interface",
+    hdrs = ["auth_cache.h"],
+    deps = [
+        "//envoy/common:pure_lib",
+        "//envoy/config:typed_config_interface",
+        "//envoy/http:filter_interface",
+        "//envoy/http:header_map_interface",
+        "//envoy/server:factory_context_interface",
+        "//envoy/stats:stats_interface",
+        "//source/common/protobuf",
+        "//source/extensions/filters/common/ext_authz:ext_authz_interface",
+        "@abseil-cpp//absl/status:statusor",
+        "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+        "@envoy_api//envoy/service/auth/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_library(
     name = "ext_authz",
     srcs = ["ext_authz.cc"],
     hdrs = ["ext_authz.h"],
     deps = [
+        ":auth_cache_interface",
         "//envoy/http:codes_interface",
+        "//envoy/registry",
         "//envoy/stats:stats_macros",
         "//source/common/buffer:buffer_lib",
         "//source/common/common:assert_lib",
@@ -25,6 +45,7 @@ envoy_cc_library(
         "//source/common/common:enum_to_int",
         "//source/common/common:matchers_lib",
         "//source/common/common:minimal_logger_lib",
+        "//source/common/config:utility_lib",
         "//source/common/config:well_known_names",
         "//source/common/http:codes_lib",
         "//source/common/http:utility_lib",

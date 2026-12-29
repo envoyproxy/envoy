@@ -31,6 +31,7 @@ Extensions
   http/early_header_mutation
   http/cache_v2
   http/custom_response
+  http/ext_authz
   http/ext_proc
   http/header_formatters
   http/header_validators

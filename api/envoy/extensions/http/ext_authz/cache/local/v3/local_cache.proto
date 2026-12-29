@@ -1,0 +1,161 @@
+syntax = "proto3";
+
+package envoy.extensions.http.ext_authz.cache.local.v3;
+
+import "google/protobuf/duration.proto";
+import "google/protobuf/wrappers.proto";
+
+import "xds/annotations/v3/status.proto";
+
+import "udpa/annotations/status.proto";
+import "validate/validate.proto";
+
+option java_package = "io.envoyproxy.envoy.extensions.http.ext_authz.cache.local.v3";
+option java_outer_classname = "LocalCacheProto";
+option java_multiple_files = true;
+option go_package = "github.com/envoyproxy/go-control-plane/envoy/extensions/http/ext_authz/cache/local/v3;localv3";
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+option (xds.annotations.v3.file_status).work_in_progress = true;
+
+// [#protodoc-title: External authorization local cache]
+// [#extension: envoy.http.ext_authz.cache.local]
+
+// In-memory cache of external authorization decisions, used through the
+// :ref:`cache <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.cache>` field of
+// the ext_authz filter.
+//
+// One cache is created per ext_authz filter configuration and shared by all worker threads. It is
+// lost when the filter configuration is updated.
+//
+// The cache key is a SHA-256 digest of the configured :ref:`key_headers
+// <envoy_v3_api_field_extensions.http.ext_authz.cache.local.v3.LocalCache.key_headers>` and
+// :ref:`key_query_params
+// <envoy_v3_api_field_extensions.http.ext_authz.cache.local.v3.LocalCache.key_query_params>`, the
+// context extensions, the metadata contexts and, when
+// :ref:`include_peer_certificate
+// <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.include_peer_certificate>` is
+// set, the SHA-256 fingerprint of the downstream peer certificate. Raw header and query parameter
+// values are never stored.
+//
+// On a cache miss, the check request sent to the authorization server only contains the data the
+// key is built from, so a cached decision can never depend on data that is not part of the key. The
+// request headers, path, method and body that are not part of the key are not sent: if the
+// authorization server decides on them, add them to the key. The addresses, principals and TLS
+// session of the connection are not sent either, even with
+// :ref:`include_tls_session
+// <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.include_tls_session>`: to
+// decide on the client identity, use ``include_peer_certificate``, which adds the certificate to
+// the key. The destination labels are sent, since they are the same for every request. Key headers
+// are sent only if
+// :ref:`allowed_headers <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.allowed_headers>`
+// and
+// :ref:`disallowed_headers <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.disallowed_headers>`
+// allow them, as without a cache, but they are always part of the key. Headers the server needs but
+// does not decide on can be sent with literal values with :ref:`miss_request_headers
+// <envoy_v3_api_field_extensions.http.ext_authz.cache.local.v3.LocalCache.miss_request_headers>`.
+// The values the clients add to every check request
+// (``http_service.authorization_request.headers_to_add`` and ``grpc_service.initial_metadata``)
+// must be literal: substitutions such as ``%REQ(...)%`` are rejected.
+// With the
+// :ref:`http_service <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.http_service>`,
+// the filter sends the ``:method``, ``:path`` and ``:authority`` headers that are still missing
+// with default values: ``GET``, ``/`` (with the configured path prefix or path override applied)
+// and the host of the service's ``server_uri``. Unless ``:path`` is a key header, the key query
+// parameters are added to the query of the ``:path`` that is sent. A
+// :ref:`path_override <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.HttpService.path_override>`
+// replaces the whole path, so the key query parameters are then not sent to the HTTP service.
+//
+// The request body is not part of the key, so the cache can't be used with
+// :ref:`with_request_body <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.with_request_body>`,
+// and routes that set ``with_request_body`` in their check settings bypass it.
+//
+// The cache is bypassed (the filter sends its usual check request and nothing is cached) when none
+// of the key headers or key query parameters is present with a non-empty value, when a key query
+// parameter appears more than once, when the route overrides the authorization service, or when
+// the route sets ``with_request_body``.
+//
+// Only decisions the filter applies are cached: errors and responses that the filter rejects (for
+// example because of invalid header mutations) are never cached. With the ``http_service``, any
+// status other than 200 or 5xx is a denial, so a ``429`` is cached like a ``403``. Use
+// ``ALLOW_ONLY`` if the server can deny requests only temporarily.
+// [#next-free-field: 8]
+message LocalCache {
+  // Which authorization decisions are cached.
+  enum CacheDecisions {
+    // Cache both allowed and denied decisions.
+    ALLOW_AND_DENY = 0;
+
+    // Only cache allowed decisions.
+    ALLOW_ONLY = 1;
+
+    // Only cache denied decisions.
+    DENY_ONLY = 2;
+  }
+
+  // A header added to the check request on a cache miss.
+  message MissRequestHeader {
+    // Header name, case-insensitive. Pseudo-headers other than ``:method``, ``:path`` and
+    // ``:authority`` are not allowed.
+    string key = 1
+        [(validate.rules).string = {min_len: 1 well_known_regex: HTTP_HEADER_NAME strict: false}];
+
+    // Header value. It is sent as is: no substitution is done, so no request data is added to the
+    // check request.
+    string value = 2
+        [(validate.rules).string = {well_known_regex: HTTP_HEADER_VALUE strict: false}];
+  }
+
+  // How long a cached decision is used. Must be at least 1ms.
+  google.protobuf.Duration ttl = 1 [(validate.rules).duration = {
+    required: true
+    gte {nanos: 1000000}
+  }];
+
+  // Maximum number of cached decisions. When the cache is full, the least recently used decision is
+  // evicted. The limit is split evenly across shards, so a shard may evict before the cache holds
+  // ``max_entries`` decisions.
+  uint32 max_entries = 2 [(validate.rules).uint32 = {gt: 0}];
+
+  // Request headers the cache key is built from. Header names are case-insensitive, ``host`` is the
+  // same header as ``:authority``, and each header can only be listed once. When a header has
+  // several values, they are joined with a comma, in the key and in the check request, also with
+  // :ref:`encode_raw_headers
+  // <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.encode_raw_headers>`. At least
+  // one of ``key_headers`` and ``key_query_params`` must be set.
+  repeated string key_headers = 3 [(validate.rules).repeated = {
+    items {string {min_len: 1 well_known_regex: HTTP_HEADER_NAME strict: false}}
+  }];
+
+  // URL query parameters the cache key is built from. Names are matched URL-decoded, and values are
+  // added to the key as they appear in the URL, without decoding: ``a+b`` and ``a%20b`` are
+  // different values, since upstreams may decode them differently. When a key parameter appears
+  // more than once, the cache is bypassed, since the upstream may use any of its values. On a miss,
+  // they are sent in the ``query`` field of the check request and, unless ``:path`` is a key header,
+  // in the query of its ``:path``.
+  repeated string key_query_params = 4 [(validate.rules).repeated = {items {string {min_len: 1}}}];
+
+  // Which decisions are cached. Defaults to ``ALLOW_AND_DENY``.
+  CacheDecisions cache_decisions = 5 [(validate.rules).enum = {defined_only: true}];
+
+  // Number of independently locked shards. More shards reduce lock contention between worker
+  // threads. Defaults to 16.
+  google.protobuf.UInt32Value num_shards = 6 [(validate.rules).uint32 = {lte: 256 gt: 0}];
+
+  // Fixed headers added to every check request sent on a cache miss. On a miss the check request
+  // only carries the key data, so use this for headers the authorization server needs but does not
+  // base its decision on. Each value is sent exactly as configured: nothing is copied from the
+  // downstream request. The values are the same for every request, so they are not part of the key.
+  //
+  // With the
+  // :ref:`http_service <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.http_service>`,
+  // they replace the defaults the filter sends on a miss (``GET``, ``/`` and the host of the
+  // ``server_uri``). For example, ``:method: POST`` for a server that only accepts ``POST``, or
+  // ``:path: /authz`` (the configured path prefix is still applied). With the
+  // :ref:`grpc_service <envoy_v3_api_field_extensions.filters.http.ext_authz.v3.ExtAuthz.grpc_service>`,
+  // they are added to the request headers of the ``CheckRequest``.
+  //
+  // A header can't be both a key header and a miss request header, and each header can only be set
+  // once (``host`` is the same header as ``:authority``). Miss request headers are not filtered by
+  // ``allowed_headers`` and ``disallowed_headers``.
+  repeated MissRequestHeader miss_request_headers = 7 [(validate.rules).repeated = {max_items: 64}];
+}
