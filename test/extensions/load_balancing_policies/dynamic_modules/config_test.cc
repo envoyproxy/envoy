@@ -747,8 +747,8 @@ TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsAttachOnlyOnTheMain
       },
       "dynamic module load balancer host data must be attached on the main thread");
 
-  // A debug build aborts at the bug in the death test's child, so these checks bind in other
-  // builds.
+  // Where the bug is fatal it aborts the death test's child, so these checks bind only in release
+  // and coverage builds.
   auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
   priority_set_.runUpdateCallbacks(0, {host4}, {});
   EXPECT_EQ(0U, host1_->lbPolicyDataCount());

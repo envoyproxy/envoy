@@ -1434,12 +1434,12 @@ pub trait LoadBalancerConfig: Sync {
   /// decoded them, so the 200 of a successful HTTP/2 or HTTP/3 upgrade arrives as 101, or `None`
   /// when the attempt ended before final response headers arrived, which by itself does not say
   /// the host failed, since a downstream disconnect or a cancelled hedge ends an attempt the same
-  /// way. `latency` runs from when the
-  /// codec took the whole request, or its headers if the response headers arrived first, until the
-  /// host's response headers arrived. When no final response headers arrived, it runs from when the
-  /// codec took the whole request until the attempt ended, which says how long Envoy waited, not
-  /// how fast the host answered. For a CONNECT or upgrade request whose body Envoy holds until
-  /// the host answers, the request headers count as the whole request.
+  /// way. `latency` runs from when the codec took the whole request, or its headers if the
+  /// response headers arrived first, until the host's response headers arrived. When no final
+  /// response headers arrived, it runs from when the codec took the whole request until the
+  /// attempt ended, which says how long Envoy waited, not how fast the host answered. For a
+  /// CONNECT or upgrade request whose body Envoy holds until the host answers, the request headers
+  /// count as the whole request.
   ///
   /// Only a cluster's own load balancing policy gets calls. A configuration that is the child of
   /// another policy, such as subset, override host, host allowlist or load-aware locality, gets
@@ -1448,8 +1448,10 @@ pub trait LoadBalancerConfig: Sync {
   /// host the load balancer no longer has.
   ///
   /// Runs inline on the thread that runs the request, which can be the main thread, and
-  /// concurrently on multiple threads, so it should be cheap and must not block. On a worker only
-  /// the metrics methods of `envoy_config` work, since the others are for the main thread.
+  /// concurrently on multiple threads, so it should be cheap and must not block. A call can come
+  /// after every load balancer of the configuration was dropped, but never after the configuration
+  /// is. Call only the methods of `envoy_config` that update metrics from it. The others are for
+  /// the main thread, so called on a worker they abort a debug build and fail in other builds.
   /// Default is a no-op.
   fn on_upstream_request_result(
     &self,

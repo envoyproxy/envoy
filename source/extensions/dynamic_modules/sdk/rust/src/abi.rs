@@ -15206,9 +15206,10 @@ unsafe extern "C" {
 
  Runs inline on the thread that runs the request, which can be the main thread, and concurrently
  on multiple threads, so it should be cheap, must not block, and must synchronize shared config
- state. The module may call the metrics callbacks of the configuration from this hook. The other
- configuration callbacks are for the main thread, so called from this hook on a worker they abort
- a debug build and fail in other builds.
+ state. A report can come after every load balancer of the configuration was destroyed, but never
+ after envoy_dynamic_module_on_lb_config_destroy. Call only the callbacks that update the
+ configuration's metrics from this hook. The others are for the main thread, so called from this
+ hook on a worker they abort a debug build and fail in other builds.
 
  @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  @param lb_config_module_ptr is the pointer to the in-module load balancer config.
