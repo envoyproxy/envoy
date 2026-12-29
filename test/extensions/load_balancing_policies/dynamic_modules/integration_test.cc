@@ -147,6 +147,15 @@ TEST_P(DynamicModulesLbIntegrationTest, UpstreamRequestResultReachesTheModule) {
       200, module.value()
                ->getFunctionPointer<uint32_t (*)()>("lb_upstream_request_result_last_response_code")
                .value()());
+  EXPECT_EQ(
+      fake_upstreams_[0]->localAddress()->asString(),
+      module.value()
+          ->getFunctionPointer<const char* (*)()>("lb_upstream_request_result_last_host_address")
+          .value()());
+  EXPECT_GT(module.value()
+                ->getFunctionPointer<uint64_t (*)()>("lb_upstream_request_result_last_latency_ns")
+                .value()(),
+            0);
 }
 
 // Verify that on_server_initialized and on_timer_fired fire during server startup.

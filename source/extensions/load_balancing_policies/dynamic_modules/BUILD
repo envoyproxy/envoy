@@ -62,6 +62,8 @@ envoy_cc_extension(
         ":lb_config_lib",
         ":load_balancer_lib",
         "//envoy/server:factory_context_interface",
+        "//source/common/common:assert_lib",
+        "//source/common/common:thread_lib",
         "//source/common/protobuf:utility_lib",
         "//source/common/upstream:load_balancer_factory_base_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",

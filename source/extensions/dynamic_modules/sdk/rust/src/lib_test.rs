@@ -20304,8 +20304,7 @@ fn test_lb_config_upstream_request_results() {
   LB_ENABLED_UPSTREAM_REQUEST_RESULTS.with(|recorded| assert!(recorded.get()));
   assert_eq!(0x5678, LB_LAST_CONFIG_PTR.with(|recorded| recorded.get()));
 
-  type Results =
-    std::sync::Arc<std::sync::Mutex<Vec<(Vec<u8>, Option<u32>, std::time::Duration)>>>;
+  type Results = std::sync::Arc<std::sync::Mutex<Vec<(Vec<u8>, Option<u32>, std::time::Duration)>>>;
   struct ResultLbConfig {
     results: Results,
   }
@@ -20320,11 +20319,11 @@ fn test_lb_config_upstream_request_results() {
       response_code: Option<u32>,
       latency: std::time::Duration,
     ) {
-      self.results.lock().unwrap().push((
-        host_address.as_slice().to_vec(),
-        response_code,
-        latency,
-      ));
+      self
+        .results
+        .lock()
+        .unwrap()
+        .push((host_address.as_slice().to_vec(), response_code, latency));
     }
   }
 

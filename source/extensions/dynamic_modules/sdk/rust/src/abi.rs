@@ -15185,22 +15185,24 @@ unsafe extern "C" {
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
     /** envoy_dynamic_module_on_lb_config_upstream_request_result is called at most once for each attempt
- of an HTTP request that Envoy sent to a host of the cluster through an upstream HTTP filter chain,
- as the router and a TCP proxy tunnel with upstream HTTP filters do, and only if on_lb_config_new
- called envoy_dynamic_module_callback_lb_config_enable_upstream_request_results. It is called
- when the host's final response headers arrive, before upstream HTTP filters and the router see
- them, or when the attempt ends without final response headers after the whole request was sent,
- such as on a timeout, a reset, a cancelled hedge, a downstream disconnect or an upstream HTTP
- filter local reply. Retried attempts are reported too. An attempt that ends without final
- response headers before the whole request was sent, such as on an upstream HTTP filter local
- reply, a client disconnect or a host reset during the upload, is not reported, and neither is a
- response that Envoy synthesizes before the request headers are sent, as the TCP and UDP upstreams
- do.
+ of an HTTP request that Envoy sent to a host of the cluster through an upstream HTTP filter
+ chain, as the router and a TCP proxy tunnel with upstream HTTP filters do, and only if
+ on_lb_config_new called envoy_dynamic_module_callback_lb_config_enable_upstream_request_results.
+ It is called when the host's final response headers arrive, before upstream HTTP filters and the
+ router see them, or when the attempt ends without final response headers after the whole request
+ was sent, such as on a timeout, a reset, a cancelled hedge, a downstream disconnect or an
+ upstream HTTP filter local reply. Retried attempts are reported too. An attempt that ends without
+ final response headers before the whole request was sent, such as on an upstream HTTP filter
+ local reply, a client disconnect or a host reset during the upload, is not reported, and neither
+ is a response that Envoy synthesizes before the request headers are sent, as the TCP and UDP
+ upstreams do. A response that an upstream extension makes after that, as a dynamic module
+ HTTP-TCP bridge can, is reported as the host's.
 
  Attempts are reported only when the configuration is the cluster's own load balancing policy. A
  configuration that is the child of another policy, such as subset, override host, host allowlist
- or load-aware locality, gets no reports. Attempts in flight when the cluster is updated or removed
- can still be reported until its hosts are destroyed.
+ or load-aware locality, gets no reports. Attempts in flight when a host leaves the cluster, or
+ when the cluster is updated or removed, can still be reported until the host is destroyed, so
+ the reported address can name a host the load balancer no longer has.
 
  Runs inline on the thread that runs the request, which can be the main thread, and concurrently
  on multiple threads, so it should be cheap, must not block, and must synchronize shared config
@@ -15218,9 +15220,9 @@ unsafe extern "C" {
  @param latency_ns is the time in nanoseconds from when the codec took the whole request, or its
  headers if the response headers arrived first, until the host's response headers arrived. When no
  final response headers arrived, it is the time from when the codec took the whole request until
- the attempt ended, which says how long Envoy waited, not how fast the host answered. For a CONNECT
- or upgrade request whose body Envoy holds until the host answers, the request headers count as
- the whole request.*/
+ the attempt ended, which says how long Envoy waited, not how fast the host answered. For a
+ CONNECT or upgrade request whose body Envoy holds until the host answers, the request headers
+ count as the whole request.*/
     pub fn envoy_dynamic_module_on_lb_config_upstream_request_result(
         lb_config_envoy_ptr: envoy_dynamic_module_type_lb_config_envoy_ptr,
         lb_config_module_ptr: envoy_dynamic_module_type_lb_config_module_ptr,

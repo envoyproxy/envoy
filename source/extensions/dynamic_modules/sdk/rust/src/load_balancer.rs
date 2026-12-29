@@ -1424,7 +1424,8 @@ pub trait LoadBalancerConfig: Sync {
   /// too. An attempt that ends without final response headers before the whole request was sent,
   /// such as on an upstream HTTP filter local reply, a client disconnect or a host reset during the
   /// upload, is not reported, and neither is a response that Envoy synthesizes before the request
-  /// headers are sent, as the TCP and UDP upstreams do.
+  /// headers are sent, as the TCP and UDP upstreams do. A response that an upstream extension
+  /// makes after that, as a dynamic module HTTP-TCP bridge can, is reported as the host's.
   ///
   /// `host_address` is the host's current address, in the form
   /// [`EnvoyLoadBalancer::get_host_address`] returns, and is valid only during the call.
@@ -1433,14 +1434,15 @@ pub trait LoadBalancerConfig: Sync {
   /// when the attempt ended before final response headers arrived. `latency` runs from when the
   /// codec took the whole request, or its headers if the response headers arrived first, until the
   /// host's response headers arrived. When no final response headers arrived, it runs from when the
-  /// codec took the whole request until the attempt ended, which says how long Envoy waited, not how
-  /// fast the host answered. For a CONNECT or upgrade request whose body Envoy holds until the host
-  /// answers, the request headers count as the whole request.
+  /// codec took the whole request until the attempt ended, which says how long Envoy waited, not
+  /// how fast the host answered. For a CONNECT or upgrade request whose body Envoy holds until
+  /// the host answers, the request headers count as the whole request.
   ///
   /// Only a cluster's own load balancing policy gets calls. A configuration that is the child of
   /// another policy, such as subset, override host, host allowlist or load-aware locality, gets
-  /// none. Attempts in flight when the cluster is updated or removed can still be reported until
-  /// its hosts are destroyed.
+  /// none. Attempts in flight when a host leaves the cluster, or when the cluster is updated or
+  /// removed, can still be reported until the host is destroyed, so `host_address` can name a
+  /// host the load balancer no longer has.
   ///
   /// Runs inline on the thread that runs the request, which can be the main thread, and
   /// concurrently on multiple threads, so it should be cheap and must not block. Only the metrics

@@ -454,10 +454,6 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigWithStructConfig) {
   EXPECT_OK(lb_config_or_error);
 }
 
-// =============================================================================
-// Factory::create Tests
-// =============================================================================
-
 TEST_F(DynamicModulesLoadBalancerConfigTest, EnableUpstreamRequestResultsAfterCreationFails) {
   NiceMock<Init::MockManager> cluster_init_manager;
   auto lb_config_or_error =
@@ -468,15 +464,9 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, EnableUpstreamRequestResultsAfterCr
   EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_enable_upstream_request_results(config));
 }
 
-TEST_F(DynamicModulesLoadBalancerConfigTest, EnableUpstreamRequestResultsWithoutHookFails) {
-  auto module = newDynamicModule(testSharedObjectPath("lb_round_robin", "c"), false);
-  ASSERT_OK(module);
-  auto config = DynamicModuleLbConfig::create("test_lb", "", "test", std::move(module.value()),
-                                              factory_context_.serverScope());
-  ASSERT_OK(config);
-  EXPECT_FALSE(config.value()->enableUpstreamRequestResults());
-  EXPECT_FALSE(config.value()->receivesUpstreamRequestResults());
-}
+// =============================================================================
+// Factory::create Tests
+// =============================================================================
 
 TEST_F(DynamicModulesLoadBalancerConfigTest, CreateThreadAwareLoadBalancer) {
   envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
@@ -552,7 +542,8 @@ protected:
   // or the way a composite policy such as subset builds its child.
   Upstream::ThreadAwareLoadBalancerPtr createThreadAwareLb(const std::string& module_name,
                                                            bool cluster_policy,
-                                                           const std::string& module_config = "") {
+                                                           const std::string& module_config = "",
+                                                           bool initialize = true) {
     envoy::extensions::load_balancing_policies::dynamic_modules::v3::
         DynamicModulesLoadBalancerConfig config;
     config.mutable_dynamic_module_config()->set_name(module_name);
@@ -574,7 +565,9 @@ protected:
     auto thread_aware_lb =
         factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_configs_.back()),
                        cluster_info_, priority_set_, runtime_, random_, time_source_);
-    EXPECT_OK(thread_aware_lb->initialize());
+    if (initialize) {
+      EXPECT_OK(thread_aware_lb->initialize());
+    }
     return thread_aware_lb;
   }
 
@@ -680,6 +673,42 @@ TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsOnlyForTheClusterPo
   EXPECT_EQ(0, module.value()
                    ->getFunctionPointer<int (*)()>("lb_upstream_request_result_enabled")
                    .value()());
+
+  auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.runUpdateCallbacks(0, {host4}, {});
+  EXPECT_EQ(0U, host1_->lbPolicyDataCount());
+  EXPECT_EQ(0U, host4->lbPolicyDataCount());
+}
+
+// A module that asks for the results without exporting the hook is refused, even as a cluster's
+// own policy, so its hosts get no data that would call a missing hook.
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsNeedTheHook) {
+  auto module =
+      newDynamicModule(testSharedObjectPath("lb_upstream_request_result_no_hook", "c"), true);
+  ASSERT_OK(module);
+  auto thread_aware_lb =
+      createThreadAwareLb("lb_upstream_request_result_no_hook", /*cluster_policy=*/true);
+  EXPECT_EQ(0, module.value()
+                   ->getFunctionPointer<int (*)()>("lb_upstream_request_result_no_hook_enabled")
+                   .value()());
+
+  auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.runUpdateCallbacks(0, {host4}, {});
+  EXPECT_EQ(0U, host1_->lbPolicyDataCount());
+  EXPECT_EQ(0U, host4->lbPolicyDataCount());
+}
+
+// Hosts are shared with the workers, so their data is attached only on the main thread. A policy
+// initialized off it attaches nothing.
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsAttachOnlyOnTheMainThread) {
+  auto thread_aware_lb = createThreadAwareLb("lb_upstream_request_result", /*cluster_policy=*/true,
+                                             /*module_config=*/"", /*initialize=*/false);
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread worker([&] { EXPECT_OK(thread_aware_lb->initialize()); });
+        worker.join();
+      },
+      "dynamic module load balancer host data must be attached on the main thread");
 
   auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
   priority_set_.runUpdateCallbacks(0, {host4}, {});

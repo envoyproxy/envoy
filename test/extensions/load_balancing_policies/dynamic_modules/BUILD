@@ -25,6 +25,7 @@ envoy_extension_cc_dyn_module_test(
         "//test/extensions/dynamic_modules/test_data/c:lb_server_initialized_no_schedule",
         "//test/extensions/dynamic_modules/test_data/c:lb_server_initialized_test",
         "//test/extensions/dynamic_modules/test_data/c:lb_upstream_request_result",
+        "//test/extensions/dynamic_modules/test_data/c:lb_upstream_request_result_no_hook",
     ],
     extension_names = ["envoy.load_balancing_policies.dynamic_modules"],
     rbe_pool = {

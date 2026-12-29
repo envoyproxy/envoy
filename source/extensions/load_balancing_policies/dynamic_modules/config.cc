@@ -2,6 +2,8 @@
 
 #include "envoy/server/factory_context.h"
 
+#include "source/common/common/assert.h"
+#include "source/common/common/thread.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
@@ -29,6 +31,11 @@ public:
   Upstream::LoadBalancerFactorySharedPtr factory() override { return factory_; }
   absl::Status initialize() override {
     if (!attach_host_lb_policy_data_) {
+      return absl::OkStatus();
+    }
+    // The hosts are shared with the workers, so their data is added only where nothing reads it.
+    if (!Thread::MainThread::isMainOrTestThread()) {
+      IS_ENVOY_BUG("dynamic module load balancer host data must be attached on the main thread");
       return absl::OkStatus();
     }
     for (const auto& host_set : priority_set_.hostSetsPerPriority()) {

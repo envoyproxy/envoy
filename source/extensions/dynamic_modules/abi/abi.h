@@ -15321,12 +15321,14 @@ void envoy_dynamic_module_on_lb_config_server_initialized(
  * final response headers before the whole request was sent, such as on an upstream HTTP filter
  * local reply, a client disconnect or a host reset during the upload, is not reported, and neither
  * is a response that Envoy synthesizes before the request headers are sent, as the TCP and UDP
- * upstreams do.
+ * upstreams do. A response that an upstream extension makes after that, as a dynamic module
+ * HTTP-TCP bridge can, is reported as the host's.
  *
  * Attempts are reported only when the configuration is the cluster's own load balancing policy. A
  * configuration that is the child of another policy, such as subset, override host, host allowlist
- * or load-aware locality, gets no reports. Attempts in flight when the cluster is updated or
- * removed can still be reported until its hosts are destroyed.
+ * or load-aware locality, gets no reports. Attempts in flight when a host leaves the cluster, or
+ * when the cluster is updated or removed, can still be reported until the host is destroyed, so
+ * the reported address can name a host the load balancer no longer has.
  *
  * Runs inline on the thread that runs the request, which can be the main thread, and concurrently
  * on multiple threads, so it should be cheap, must not block, and must synchronize shared config
