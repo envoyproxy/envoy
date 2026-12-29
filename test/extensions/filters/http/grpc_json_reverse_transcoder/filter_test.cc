@@ -1,3 +1,4 @@
+#include <cstdint>
 #include <fstream>
 
 #include "envoy/extensions/filters/http/grpc_json_reverse_transcoder/v3/transcoder.pb.h"
@@ -579,6 +580,166 @@ TEST_F(GrpcJsonReverseTranscoderFilterTest, NonOKResponseWithTrailer) {
   EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_.encodeTrailers(trailers));
   EXPECT_EQ(trailers.getGrpcStatusValue(), "12"); // 12 is Unimplemented
   EXPECT_EQ(trailers.getGrpcMessageValue(), "NOT FOUND");
+}
+
+class GrpcJsonReverseTranscoderErrorBufferTest : public GrpcJsonReverseTranscoderFilterTest {
+protected:
+  void SetUp() override {
+    ON_CALL(encoder_callbacks_, bufferLimit()).WillByDefault(Return(5));
+    ON_CALL(encoder_callbacks_, addEncodedTrailers())
+        .WillByDefault(ReturnRef(unexpected_trailers_));
+  }
+
+  void initializeErrorResponse(GrpcJsonReverseTranscoderFilter& filter) {
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter.decodeHeaders(request_headers_, false));
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter.encodeHeaders(response_headers_, false));
+  }
+
+  void expectBufferLimitReply() {
+    EXPECT_CALL(
+        encoder_callbacks_,
+        sendLocalReply(Http::Code::InternalServerError, "Response entity too large", _,
+                       testing::Optional(Grpc::Status::WellKnownGrpcStatus::Internal),
+                       "grpc_json_reverse_transcode_failure{response_buffer_size_limit_reached}"));
+    EXPECT_CALL(encoder_callbacks_, addEncodedTrailers()).Times(0);
+  }
+
+  std::shared_ptr<GrpcJsonReverseTranscoderConfig> configuredLimit() {
+    auto proto = bookstoreProtoConfig();
+    proto.mutable_max_response_body_size()->set_value(5);
+    return makeConfig(proto, *api_);
+  }
+
+  Http::TestResponseTrailerMapImpl unexpected_trailers_;
+  Http::TestRequestHeaderMapImpl request_headers_{{":method", "POST"},
+                                                  {":path", "/bookstore.Bookstore/UpdateBook"},
+                                                  {"content-type", "application/grpc"}};
+  Http::TestResponseHeaderMapImpl response_headers_{{":status", "404"},
+                                                    {"content-type", "application/json"}};
+};
+
+TEST_F(GrpcJsonReverseTranscoderErrorBufferTest, NonOKResponseExceedingStreamBufferLimit) {
+  initializeErrorResponse(filter_);
+  expectBufferLimitReply();
+
+  Buffer::OwnedImpl body("abcdef");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_.encodeData(body, false));
+  EXPECT_EQ(body.length(), 0);
+}
+
+TEST_F(GrpcJsonReverseTranscoderErrorBufferTest, NonOKResponseAccumulatesAgainstStreamBufferLimit) {
+  initializeErrorResponse(filter_);
+  Buffer::OwnedImpl first("abc");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_.encodeData(first, false));
+  EXPECT_EQ(first.length(), 0);
+
+  expectBufferLimitReply();
+  Buffer::OwnedImpl second("def");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter_.encodeData(second, false));
+  EXPECT_EQ(second.length(), 0);
+}
+
+TEST_F(GrpcJsonReverseTranscoderErrorBufferTest,
+       NonOKResponseExceedingConfiguredBufferLimitAtEndStream) {
+  ON_CALL(encoder_callbacks_, bufferLimit()).WillByDefault(Return(64));
+  GrpcJsonReverseTranscoderFilter filter(configuredLimit());
+  filter.setDecoderFilterCallbacks(decoder_callbacks_);
+  filter.setEncoderFilterCallbacks(encoder_callbacks_);
+  initializeErrorResponse(filter);
+  expectBufferLimitReply();
+
+  Buffer::OwnedImpl body("abcdef");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter.encodeData(body, true));
+  EXPECT_EQ(body.length(), 0);
+}
+
+TEST_F(GrpcJsonReverseTranscoderErrorBufferTest, NonOKResponseAtStreamBufferLimit) {
+  initializeErrorResponse(filter_);
+  EXPECT_CALL(encoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  Http::TestResponseTrailerMapImpl trailers;
+  EXPECT_CALL(encoder_callbacks_, addEncodedTrailers()).WillOnce(ReturnRef(trailers));
+
+  Buffer::OwnedImpl body("a%bcd");
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_.encodeData(body, true));
+  EXPECT_EQ(body.length(), 0);
+  EXPECT_EQ(trailers.getGrpcStatusValue(), "12");
+  EXPECT_EQ(trailers.getGrpcMessageValue(), "a%25bcd");
+}
+
+TEST_F(GrpcJsonReverseTranscoderErrorBufferTest, NonOKResponseAtConfiguredBufferLimitWithTrailers) {
+  ON_CALL(encoder_callbacks_, bufferLimit()).WillByDefault(Return(64));
+  GrpcJsonReverseTranscoderFilter filter(configuredLimit());
+  filter.setDecoderFilterCallbacks(decoder_callbacks_);
+  filter.setEncoderFilterCallbacks(encoder_callbacks_);
+  initializeErrorResponse(filter);
+  EXPECT_CALL(encoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(encoder_callbacks_, addEncodedTrailers()).Times(0);
+
+  Buffer::OwnedImpl first("ab");
+  Buffer::OwnedImpl second("cde");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter.encodeData(first, false));
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter.encodeData(second, false));
+  EXPECT_EQ(first.length(), 0);
+  EXPECT_EQ(second.length(), 0);
+  Http::TestResponseTrailerMapImpl trailers;
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter.encodeTrailers(trailers));
+  EXPECT_EQ(trailers.getGrpcStatusValue(), "12");
+  EXPECT_EQ(trailers.getGrpcMessageValue(), "abcde");
+}
+
+TEST_F(GrpcJsonReverseTranscoderErrorBufferTest, GrpcResponseBypassesErrorBodyLimit) {
+  response_headers_.setStatus(200);
+  response_headers_.setContentType("application/grpc");
+  initializeErrorResponse(filter_);
+  EXPECT_CALL(encoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(encoder_callbacks_, addEncodedTrailers()).Times(0);
+
+  Buffer::OwnedImpl body("abcdef");
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_.encodeData(body, true));
+  EXPECT_EQ(body.toString(), "abcdef");
+}
+
+TEST_F(GrpcJsonReverseTranscoderErrorBufferTest, NonOKResponseWithUnlimitedStreamBufferLimit) {
+  ON_CALL(encoder_callbacks_, bufferLimit()).WillByDefault(Return(uint64_t{0}));
+  initializeErrorResponse(filter_);
+  EXPECT_CALL(encoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  Http::TestResponseTrailerMapImpl trailers;
+  EXPECT_CALL(encoder_callbacks_, addEncodedTrailers()).WillOnce(ReturnRef(trailers));
+
+  Buffer::OwnedImpl body("abcdef");
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_.encodeData(body, true));
+  EXPECT_EQ(body.length(), 0);
+  EXPECT_EQ(trailers.getGrpcStatusValue(), "12");
+  EXPECT_EQ(trailers.getGrpcMessageValue(), "abcdef");
+}
+
+TEST_F(GrpcJsonReverseTranscoderErrorBufferTest,
+       NonOKResponseExplicitLimitOverridesUnlimitedStreamBuffer) {
+  ON_CALL(encoder_callbacks_, bufferLimit()).WillByDefault(Return(uint64_t{0}));
+  GrpcJsonReverseTranscoderFilter filter(configuredLimit());
+  filter.setDecoderFilterCallbacks(decoder_callbacks_);
+  filter.setEncoderFilterCallbacks(encoder_callbacks_);
+  initializeErrorResponse(filter);
+  expectBufferLimitReply();
+
+  Buffer::OwnedImpl body("abcdef");
+  EXPECT_EQ(Http::FilterDataStatus::StopIterationNoBuffer, filter.encodeData(body, true));
+  EXPECT_EQ(body.length(), 0);
+}
+
+TEST_F(GrpcJsonReverseTranscoderErrorBufferTest, NonOKResponseWithinLargeStreamBufferLimit) {
+  ON_CALL(encoder_callbacks_, bufferLimit()).WillByDefault(Return(uint64_t{1} << 32));
+  initializeErrorResponse(filter_);
+  EXPECT_CALL(encoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  Http::TestResponseTrailerMapImpl trailers;
+  EXPECT_CALL(encoder_callbacks_, addEncodedTrailers()).WillOnce(ReturnRef(trailers));
+
+  Buffer::OwnedImpl body("abcdef");
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_.encodeData(body, true));
+  EXPECT_EQ(body.length(), 0);
+  EXPECT_EQ(trailers.getGrpcStatusValue(), "12");
+  EXPECT_EQ(trailers.getGrpcMessageValue(), "abcdef");
 }
 
 // Test transcoding of a JSON response.

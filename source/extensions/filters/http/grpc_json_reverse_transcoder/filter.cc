@@ -595,6 +595,14 @@ FilterDataStatus GrpcJsonReverseTranscoderFilter::encodeData(Buffer::Instance& d
                      "the trailers later.",
                      *encoder_callbacks_);
     error_buffer_.move(data);
+    const uint64_t max_error_buffer_size =
+        per_route_config_->max_response_body_size_.has_value()
+            ? static_cast<uint64_t>(*per_route_config_->max_response_body_size_)
+            : encoder_callbacks_->bufferLimit();
+    if (max_error_buffer_size != 0 && error_buffer_.length() > max_error_buffer_size &&
+        EncoderBufferLimitReached(error_buffer_.length())) {
+      return FilterDataStatus::StopIterationNoBuffer;
+    }
   } else if (is_response_http_body_) {
     response_data_.move(data);
     if (EncoderBufferLimitReached(response_data_.length())) {
