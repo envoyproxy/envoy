@@ -10,6 +10,7 @@
 #include "source/common/crypto/utility.h"
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
+#include "source/extensions/filters/common/ext_authz/ext_authz.h"
 #include "source/extensions/filters/http/ext_authz/ext_authz.h"
 
 #include "absl/strings/ascii.h"
@@ -104,6 +105,11 @@ void addHeader(envoy::service::auth::v3::AttributeContext::HttpRequest& http,
 // request, as for the check request the filter builds.
 bool headerIsSent(const HttpFilters::ExtAuthz::FilterConfig& config,
                   const Envoy::Http::LowerCaseString& name) {
+  // As the filter does, never forward a client header that could pass for the one the filter sets
+  // to flag a partial body.
+  if (name == Filters::Common::ExtAuthz::Headers::get().EnvoyAuthPartialBody) {
+    return false;
+  }
   const auto& disallowed = config.disallowedHeadersMatcher();
   if (disallowed != nullptr && disallowed->matches(name.get())) {
     return false;

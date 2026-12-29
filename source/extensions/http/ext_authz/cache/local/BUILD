@@ -24,6 +24,7 @@ envoy_cc_library(
         "//source/common/crypto:utility_lib",
         "//source/common/http:utility_lib",
         "//source/common/protobuf:utility_lib",
+        "//source/extensions/filters/common/ext_authz:ext_authz_interface",
         "//source/extensions/filters/http/ext_authz",
         "//source/extensions/filters/http/ext_authz:auth_cache_interface",
         "@abseil-cpp//absl/container:flat_hash_map",

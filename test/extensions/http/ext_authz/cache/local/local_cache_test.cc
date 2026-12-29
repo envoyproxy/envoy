@@ -542,6 +542,37 @@ miss_request_headers:
   EXPECT_FALSE(isHit());
 }
 
+// As in the check request the filter builds, a client x-envoy-auth-partial-body is never sent, in
+// either header encoding. It stays part of the key.
+TEST_F(LocalAuthCacheTest, PartialBodyKeyHeaderIsNotSent) {
+  for (const bool as_bytes : {false, true}) {
+    initializeFilterConfig(as_bytes ? "encode_raw_headers: true\n" : "");
+    initializeCache(R"EOF(
+ttl: 10s
+max_entries: 100
+key_headers: ["authorization", "x-envoy-auth-partial-body"]
+)EOF");
+    headers_.setCopy(Envoy::Http::LowerCaseString("authorization"), "Bearer a");
+    headers_.setCopy(Envoy::Http::LowerCaseString("x-envoy-auth-partial-body"), "true");
+    LookupResult result = lookupAndInsert(makeResponse(CheckStatus::OK));
+    ASSERT_NE(result.request_to_send, nullptr);
+    const auto& http = result.request_to_send->attributes().request().http();
+    if (as_bytes) {
+      EXPECT_TRUE(http.headers().empty());
+      ASSERT_EQ(http.header_map().headers_size(), 1);
+      EXPECT_EQ(http.header_map().headers(0).key(), "authorization");
+    } else {
+      EXPECT_TRUE(http.header_map().headers().empty());
+      ASSERT_EQ(http.headers().size(), 1);
+      EXPECT_EQ(http.headers().at("authorization"), "Bearer a");
+    }
+    EXPECT_TRUE(isHit());
+
+    headers_.setCopy(Envoy::Http::LowerCaseString("x-envoy-auth-partial-body"), "false");
+    EXPECT_FALSE(isHit());
+  }
+}
+
 TEST_F(LocalAuthCacheTest, SchemeKeyHeaderSetsSchemeField) {
   initializeCache(R"EOF(
 ttl: 10s
