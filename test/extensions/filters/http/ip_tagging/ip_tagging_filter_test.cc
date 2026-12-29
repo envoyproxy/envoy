@@ -1371,6 +1371,32 @@ TEST_F(IpTaggingFilterTest, DifferentIpTagsProviderInstanceForAmbiguousStatPrefi
   EXPECT_EQ(stats_.counterFromString("a.b|c.ip_tagging.total").value(), 1);
 }
 
+// Pipe and internal listener addresses are not IP addresses: the request continues without tags
+// and is counted as a miss.
+TEST_P(NoHitsIpTaggingFilterTest, NonIpRemoteAddress) {
+  const std::string config = GetParam();
+  ASSERT_OK(initializeFilter(config));
+  Http::TestRequestHeaderMapImpl request_headers{{"x-envoy-internal", "true"}};
+
+  Network::Address::InstanceConstSharedPtr remote_address =
+      *Network::Address::PipeInstance::create("/foo");
+  filter_callbacks_.stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+      remote_address);
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  EXPECT_FALSE(request_headers.has(Http::Headers::get().EnvoyIpTags));
+
+  remote_address = std::make_shared<Network::Address::EnvoyInternalInstance>("internal_listener");
+  filter_callbacks_.stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+      remote_address);
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, false));
+  EXPECT_FALSE(request_headers.has(Http::Headers::get().EnvoyIpTags));
+
+  EXPECT_EQ(stats_.counterFromString("prefix.ip_tagging.no_hit").value(), 2);
+  EXPECT_EQ(stats_.counterFromString("prefix.ip_tagging.total").value(), 2);
+}
+
 } // namespace
 } // namespace IpTagging
 } // namespace HttpFilters
