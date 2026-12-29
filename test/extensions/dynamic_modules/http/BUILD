@@ -261,6 +261,7 @@ envoy_extension_cc_dyn_module_test(
         "coverage": {"link": "linux_x64_large"},
         "tsan": {"link": "linux_x64_small"},
     },
+    shard_count = 4,
     deps = [
         "//envoy/registry",
         "//envoy/server:tracer_config_interface",
