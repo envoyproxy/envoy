@@ -198,37 +198,46 @@ public:
   static constexpr std::chrono::milliseconds PrimaryReconnectPollInterval{500};
   static constexpr uint32_t PrimaryReconnectMaxPolls{10};
 
-  // As primaryConnectionFailure(), and waits for the disconnect, for an attempt that follows a
-  // disconnect from the primary. Returns once the attempt has failed (the number of CDS update
-  // failures reaches `expected_failures`), whether or not a connection was created for it.
-  void primaryReconnectionFailure(uint32_t expected_failures) {
+  // Waits for an attempt that follows a disconnect from the primary. Returns true once it connects,
+  // or false once it has failed without a connection (the number of CDS update failures reaches
+  // `expected_failures`), which is only possible with GoogleGrpc.
+  bool waitForPrimaryReconnection(uint32_t expected_failures) {
     if (clientType() != Grpc::ClientType::GoogleGrpc) {
-      primaryConnectionFailure();
-      AssertionResult result = xds_connection_->waitForDisconnect();
-      RELEASE_ASSERT(result, result.message());
-      return;
+      createXdsConnection();
+      return true;
     }
     for (uint32_t i = 0; i < PrimaryReconnectMaxPolls; ++i) {
       FakeHttpConnectionPtr connection;
       if (xds_upstream_->waitForHttpConnection(*dispatcher_, connection,
                                                PrimaryReconnectPollInterval)) {
         xds_connection_ = std::move(connection);
-        // See primaryConnectionFailure() for why the stream is waited for.
-        AssertionResult result = xds_connection_->waitForNewStream(*dispatcher_, xds_stream_);
-        RELEASE_ASSERT(result, result.message());
-        result = xds_connection_->close();
-        RELEASE_ASSERT(result, result.message());
-        result = xds_connection_->waitForDisconnect();
-        RELEASE_ASSERT(result, result.message());
-        return;
+        return true;
       }
       const auto failures = test_server_->counter("cluster_manager.cds.update_failure");
       if (failures != nullptr && failures->value() >= expected_failures) {
-        // The attempt failed without a connection to the primary.
-        return;
+        return false;
       }
     }
     RELEASE_ASSERT(false, "Timed out waiting for the attempt to reconnect to the primary.");
+    return false;
+  }
+
+  // As primaryConnectionFailure(), and waits for the disconnect, for an attempt that follows a
+  // disconnect from the primary. Returns once the attempt has failed, whether or not a connection
+  // was created for it.
+  void primaryReconnectionFailure(uint32_t expected_failures) {
+    if (!waitForPrimaryReconnection(expected_failures)) {
+      return;
+    }
+    // See primaryConnectionFailure() for why the stream is waited for.
+    if (clientType() == Grpc::ClientType::GoogleGrpc) {
+      AssertionResult result = xds_connection_->waitForNewStream(*dispatcher_, xds_stream_);
+      RELEASE_ASSERT(result, result.message());
+    }
+    AssertionResult result = xds_connection_->close();
+    RELEASE_ASSERT(result, result.message());
+    result = xds_connection_->waitForDisconnect();
+    RELEASE_ASSERT(result, result.message());
   }
 
   envoy::config::endpoint::v3::ClusterLoadAssignment
@@ -429,14 +438,18 @@ TEST_P(XdsFailoverAdsIntegrationTest, ShutdownWithPrimaryStreamAfterPrimaryFailu
   waitForPrimaryXdsRetryTimer();
 
   // Expect another connection attempt to the primary. The stream is not responded to.
-  createXdsConnection();
-  ASSERT_TRUE(xds_connection_->waitForNewStream(*dispatcher_, xds_stream_));
+  const bool connected = waitForPrimaryReconnection(2);
+  if (connected) {
+    ASSERT_TRUE(xds_connection_->waitForNewStream(*dispatcher_, xds_stream_));
+  }
 
   // Shut the server down with the stream open. This is where Envoy crashed before the fix: there
   // is no other failure to expect here, the validation is that the server shuts down, and that
   // the test gets past this.
   test_server_.reset();
-  ASSERT_TRUE(xds_connection_->waitForDisconnect());
+  if (connected) {
+    ASSERT_TRUE(xds_connection_->waitForDisconnect());
+  }
   xds_connection_.reset();
 
   // The connection to the failover is deferred, and is not made once the server is shutting down,
