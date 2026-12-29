@@ -15207,8 +15207,8 @@ unsafe extern "C" {
  Runs inline on the thread that runs the request, which can be the main thread, and concurrently
  on multiple threads, so it should be cheap, must not block, and must synchronize shared config
  state. The module may call the metrics callbacks of the configuration from this hook. The other
- configuration callbacks must not be called from this hook, even when it runs on the main thread,
- and called from a worker they abort a debug build and fail in other builds.
+ configuration callbacks are for the main thread, so called from this hook on a worker they abort
+ a debug build and fail in other builds.
 
  @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  @param lb_config_module_ptr is the pointer to the in-module load balancer config.
@@ -15218,7 +15218,8 @@ unsafe extern "C" {
  used. It is owned by Envoy and valid until the end of this event hook.
  @param response_code is the status of the final response headers the host sent, as the codec
  decoded them, so the 200 of a successful HTTP/2 or HTTP/3 upgrade arrives as 101. It is 0 when
- the attempt ended before final response headers arrived.
+ the attempt ended before final response headers arrived, which by itself does not say the host
+ failed, since a downstream disconnect or a cancelled hedge ends an attempt the same way.
  @param latency_ns is the time in nanoseconds from when the codec took the whole request, or its
  headers if the response headers arrived first, until the host's response headers arrived. When no
  final response headers arrived, it is the time from when the codec took the whole request until

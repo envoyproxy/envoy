@@ -981,8 +981,7 @@ pub trait EnvoyLbConfig: Send + Sync {
   ///
   /// Must be called on the main thread; off the main thread a debug build aborts. Returns `true`
   /// if enabled, or `false` if called after config creation, off the main thread in release
-  /// builds, when the module does not export the hook, or when the configuration is the child of
-  /// another policy, which gets no calls.
+  /// builds, or when the configuration is the child of another policy, which gets no calls.
   fn enable_upstream_request_results(&self) -> bool;
 }
 
@@ -1433,7 +1432,9 @@ pub trait LoadBalancerConfig: Sync {
   /// valid only during the call.
   /// `response_code` is the status of the final response headers the host sent, as the codec
   /// decoded them, so the 200 of a successful HTTP/2 or HTTP/3 upgrade arrives as 101, or `None`
-  /// when the attempt ended before final response headers arrived. `latency` runs from when the
+  /// when the attempt ended before final response headers arrived, which by itself does not say
+  /// the host failed, since a downstream disconnect or a cancelled hedge ends an attempt the same
+  /// way. `latency` runs from when the
   /// codec took the whole request, or its headers if the response headers arrived first, until the
   /// host's response headers arrived. When no final response headers arrived, it runs from when the
   /// codec took the whole request until the attempt ended, which says how long Envoy waited, not
@@ -1447,8 +1448,8 @@ pub trait LoadBalancerConfig: Sync {
   /// host the load balancer no longer has.
   ///
   /// Runs inline on the thread that runs the request, which can be the main thread, and
-  /// concurrently on multiple threads, so it should be cheap and must not block. Only the metrics
-  /// methods of `envoy_config` may be called from it, even when it runs on the main thread.
+  /// concurrently on multiple threads, so it should be cheap and must not block. On a worker only
+  /// the metrics methods of `envoy_config` work, since the others are for the main thread.
   /// Default is a no-op.
   fn on_upstream_request_result(
     &self,
