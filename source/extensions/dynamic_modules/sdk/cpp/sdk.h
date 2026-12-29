@@ -509,7 +509,8 @@ public:
    * Retrieves a string metadata value by namespace and key.
    * @param ns The metadata namespace.
    * @param key The metadata key.
-   * @return Pair of string view and bool indicating if value was found.
+   * @return The value, an empty string view when the value is an empty string, or std::nullopt
+   * when the key is absent or not a string.
    */
   virtual std::optional<std::string_view> getMetadataString(std::string_view ns,
                                                             std::string_view key) = 0;
@@ -684,7 +685,8 @@ public:
   /**
    * Retrieves the serialized filter state value of the stream.
    * @param key The filter state key.
-   * @return The filter state value if found, otherwise empty.
+   * @return The value, an empty string view when the value is an empty string, or std::nullopt
+   * when the key is absent or does not hold a string value.
    */
   virtual std::optional<std::string_view> getFilterState(std::string_view key) = 0;
 

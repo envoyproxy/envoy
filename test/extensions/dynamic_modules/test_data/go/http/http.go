@@ -659,6 +659,11 @@ func (p *dynamicMetadataCallbacksFilter) OnRequestBody(body shared.BodyBuffer, e
 	if val, ok := p.handle.GetMetadataString(shared.MetadataSourceTypeDynamic, "ns_req_body", "key"); !ok || val.ToUnsafeString() != "value" {
 		panic("metadata key mismatch")
 	}
+	// An empty string value is present.
+	p.handle.SetMetadata("ns_req_body", "empty_key", "")
+	if val, ok := p.handle.GetMetadataString(shared.MetadataSourceTypeDynamic, "ns_req_body", "empty_key"); !ok || val.ToUnsafeString() != "" {
+		panic("empty metadata string read as absent")
+	}
 	// Try getting a string as number.
 	if _, ok := p.handle.GetMetadataNumber(shared.MetadataSourceTypeDynamic, "ns_req_body", "key"); ok {
 		panic("metadata type mismatch")
@@ -843,6 +848,11 @@ func (p *filterStateCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 
 func (p *filterStateCallbacksFilter) OnRequestBody(body shared.BodyBuffer, endOfStream bool) shared.BodyStatus {
 	p.testFilterState("req_body_key", "req_body_value")
+	// An empty value is present.
+	p.handle.SetFilterState("req_body_empty_key", []byte{})
+	if val, ok := p.handle.GetFilterState("req_body_empty_key"); !ok || val.ToUnsafeString() != "" {
+		panic("empty filter state read as absent")
+	}
 	return shared.BodyStatusContinue
 }
 

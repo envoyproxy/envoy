@@ -437,10 +437,7 @@ public:
         envoy_dynamic_module_type_module_buffer{key.data(), key.size()},
         reinterpret_cast<envoy_dynamic_module_type_envoy_buffer*>(&value));
 
-    if (!ret || value.data() == nullptr || value.size() == 0) {
-      return {};
-    }
-    return value.toStringView();
+    return bufferViewToOptionalStringView(value, ret);
   }
 
   std::optional<std::pair<std::string_view, std::string_view>>
@@ -636,10 +633,7 @@ public:
         host_plugin_ptr_, envoy_dynamic_module_type_module_buffer{key.data(), key.size()},
         reinterpret_cast<envoy_dynamic_module_type_envoy_buffer*>(&value));
 
-    if (!ret || value.data() == nullptr || value.size() == 0) {
-      return {};
-    }
-    return value.toStringView();
+    return bufferViewToOptionalStringView(value, ret);
   }
 
   void setFilterState(std::string_view key, std::string_view value) override {
@@ -1115,8 +1109,8 @@ public:
     if (!ret) {
       return {};
     }
-    // Unlike the other getters, an empty value is meaningful here: it means the secret has not been
-    // delivered yet, so it stays distinct from std::nullopt.
+    // An empty value is meaningful here: it means the secret has not been delivered yet, so it
+    // stays distinct from std::nullopt.
     if (value.data() == nullptr) {
       return std::string_view{};
     }
@@ -1282,8 +1276,8 @@ public:
     if (!ret) {
       return {};
     }
-    // Unlike the other getters, an empty value is meaningful here: it means the secret has not been
-    // delivered yet, so it stays distinct from std::nullopt.
+    // An empty value is meaningful here: it means the secret has not been delivered yet, so it
+    // stays distinct from std::nullopt.
     if (value.data() == nullptr) {
       return std::string_view{};
     }
