@@ -6625,6 +6625,149 @@ public:
   std::string name() const override { return "envoy.router.retry_policy.custom_test"; }
 };
 
+class RequiresClusterRefreshTestRetryPolicy : public RetryPolicyImpl {
+public:
+  static absl::StatusOr<std::shared_ptr<RequiresClusterRefreshTestRetryPolicy>>
+  create(const envoy::config::route::v3::RetryPolicy& retry_policy,
+         ProtobufMessage::ValidationVisitor& validation_visitor,
+         Server::Configuration::CommonFactoryContext& common_context) {
+    absl::Status creation_status = absl::OkStatus();
+    auto ret = std::shared_ptr<RequiresClusterRefreshTestRetryPolicy>(
+        new RequiresClusterRefreshTestRetryPolicy(retry_policy, validation_visitor, common_context,
+                                                  creation_status));
+    RETURN_IF_NOT_OK(creation_status);
+    return ret;
+  }
+
+  bool requiresClusterRefreshOnRetry() const override { return true; }
+
+private:
+  using RetryPolicyImpl::RetryPolicyImpl;
+};
+
+class RequiresClusterRefreshTestRetryPolicyFactory : public RetryPolicyFactory {
+public:
+  absl::StatusOr<RetryPolicyConstSharedPtr>
+  createRetryPolicy(const Protobuf::Message&,
+                    ProtobufMessage::ValidationVisitor& validation_visitor,
+                    Server::Configuration::CommonFactoryContext& context) override {
+    envoy::config::route::v3::RetryPolicy retry_policy;
+    retry_policy.set_retry_on("5xx");
+    return RequiresClusterRefreshTestRetryPolicy::create(retry_policy, validation_visitor, context);
+  }
+
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Envoy::Protobuf::Struct>();
+  }
+
+  std::string name() const override { return "envoy.router.retry_policy.requires_refresh_test"; }
+};
+
+TEST_F(RouteMatcherTest, RequiresClusterRefreshOnRetryRejectsHedgeOnPerTryTimeout) {
+  RequiresClusterRefreshTestRetryPolicyFactory factory;
+  Registry::InjectFactory<RetryPolicyFactory> registered(factory);
+  factory_context_.cluster_manager_.initializeClusters({"www"}, {});
+
+  // Route-level retry policy requiring cluster refresh + route-level hedge_on_per_try_timeout.
+  {
+    const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  routes:
+  - name: bad_route
+    match: {prefix: /}
+    route:
+      cluster: www
+      retry_policy_typed_config:
+        "@type": type.googleapis.com/google.protobuf.Struct
+      hedge_policy:
+        hedge_on_per_try_timeout: true
+  )EOF";
+    absl::Status status = absl::OkStatus();
+    TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true, status);
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(status.message(), testing::HasSubstr("hedge_on_per_try_timeout"));
+    EXPECT_THAT(status.message(), testing::HasSubstr("virtual_host='www'"));
+    EXPECT_THAT(status.message(), testing::HasSubstr("route='bad_route'"));
+  }
+
+  // VirtualHost sets both and a forwarding route inherits both: rejected.
+  {
+    const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  retry_policy_typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+  hedge_policy:
+    hedge_on_per_try_timeout: true
+  routes:
+  - match: {prefix: /}
+    route:
+      cluster: www
+  )EOF";
+    absl::Status status = absl::OkStatus();
+    TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true, status);
+    EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument);
+    EXPECT_THAT(status.message(), testing::HasSubstr("hedge_on_per_try_timeout"));
+  }
+
+  // VirtualHost sets both, but every route overrides either hedge_policy or retry_policy (or uses
+  // redirect / direct_response): allowed because no effective forwarding route combines them.
+  {
+    const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  retry_policy_typed_config:
+    "@type": type.googleapis.com/google.protobuf.Struct
+  hedge_policy:
+    hedge_on_per_try_timeout: true
+  routes:
+  - match: {prefix: /no_hedge}
+    route:
+      cluster: www
+      hedge_policy:
+        hedge_on_per_try_timeout: false
+  - match: {prefix: /plain_retry}
+    route:
+      cluster: www
+      retry_policy:
+        retry_on: "5xx"
+  - match: {prefix: /redir}
+    redirect: {host_redirect: new.lyft.com}
+  - match: {prefix: /direct}
+    direct_response: {status: 200}
+  )EOF";
+    absl::Status status = absl::OkStatus();
+    TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true, status);
+    EXPECT_TRUE(status.ok()) << status;
+  }
+
+  // Best-effort refresh_cluster_on_retry (requiresClusterRefreshOnRetry() == false) still allows
+  // hedge_on_per_try_timeout for backward compatibility.
+  {
+    const std::string yaml = R"EOF(
+virtual_hosts:
+- domains: [www.lyft.com]
+  name: www
+  routes:
+  - match: {prefix: /}
+    route:
+      cluster: www
+      retry_policy:
+        retry_on: "5xx"
+        refresh_cluster_on_retry: true
+      hedge_policy:
+        hedge_on_per_try_timeout: true
+  )EOF";
+    absl::Status status = absl::OkStatus();
+    TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true, status);
+    EXPECT_TRUE(status.ok()) << status;
+  }
+}
+
 TEST_F(RouteMatcherTest, RetryPolicyTypedConfigDefaultFactory) {
   const std::string yaml = R"EOF(
 virtual_hosts:

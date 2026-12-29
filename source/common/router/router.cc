@@ -707,6 +707,17 @@ Http::FilterHeadersStatus Filter::decodeHeaders(Http::RequestHeaderMap& headers,
 
   // Set hedging params before finalizeRequestHeaders so timeout calculation is correct.
   hedging_params_ = FilterUtility::finalHedgingParams(*route_entry_, headers);
+  if (getEffectiveRetryPolicy()->requiresClusterRefreshOnRetry() &&
+      hedging_params_.hedge_on_per_try_timeout_) {
+    // Hedging on per-try timeout is incompatible with retry policies that require cluster refresh
+    // because parallel attempts cannot safely share mutable downstream routing state across
+    // clusters.
+    ENVOY_STREAM_LOG(
+        debug,
+        "disabling hedge_on_per_try_timeout because retry policy requires cluster refresh on retry",
+        *callbacks_);
+    hedging_params_.hedge_on_per_try_timeout_ = false;
+  }
 
   // Calculate timeout and set x-envoy-expected-rq-timeout-ms before finalizeRequestHeaders.
   // This allows request_headers_to_add to reference the timeout header.
@@ -863,9 +874,20 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
   ASSERT(headers.Scheme());
 
   const auto* effective_retry_policy = getEffectiveRetryPolicy();
-  retry_state_ =
-      createRetryState(*effective_retry_policy, headers, *cluster_, config_->factory_context_,
-                       callbacks_->dispatcher(), route_entry_->priority());
+  const bool requires_cluster_refresh = effective_retry_policy->requiresClusterRefreshOnRetry();
+  const bool can_create_retry_state =
+      !requires_cluster_refresh || callbacks_->downstreamCallbacks().has_value();
+  if (can_create_retry_state) {
+    retry_state_ =
+        createRetryState(*effective_retry_policy, headers, *cluster_, config_->factory_context_,
+                         callbacks_->dispatcher(), route_entry_->priority());
+  } else {
+    ENVOY_STREAM_LOG(debug,
+                     "disabling retries because retry policy requires cluster refresh on retry but "
+                     "downstream callbacks are unavailable",
+                     *callbacks_);
+    RetryStateImpl::stripRetryHeaders(headers);
+  }
   if (retry_state_ != nullptr) {
     // Cross-cluster retry is enabled only if the retry policy requests cluster refresh and hedging
     // is not active (hedging with cross-cluster retry is not supported).
@@ -873,9 +895,10 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
     // If the hedging policy is enabled, there would be multiple request attempts in parallel and
     // different clusters may be selected for different attempts. It would make the retry logic more
     // complicated.
-    cross_cluster_retry_ = effective_retry_policy->refreshClusterOnRetry() &&
-                           !hedging_params_.hedge_on_per_try_timeout_ &&
-                           callbacks_->downstreamCallbacks().has_value();
+    cross_cluster_retry_ =
+        (effective_retry_policy->refreshClusterOnRetry() || requires_cluster_refresh) &&
+        !hedging_params_.hedge_on_per_try_timeout_ && callbacks_->downstreamCallbacks().has_value();
+    ASSERT(!requires_cluster_refresh || cross_cluster_retry_);
   }
 
   absl::InlinedVector<std::reference_wrapper<const ShadowPolicy>, 2> active_shadow_policies;
@@ -912,7 +935,10 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
 
   ENVOY_STREAM_LOG(debug, "router decoding headers:\n{}", *callbacks_, headers);
 
+  // Disable 0-RTT early data when retry state creation was skipped so a 425 Too Early cannot leak
+  // without an automatic retry state.
   const bool can_send_early_data =
+      can_create_retry_state &&
       route_entry_->earlyDataPolicy().allowsEarlyDataForRequest(*downstream_headers_);
 
   include_timeout_retry_header_in_request_ = route_->virtualHost().includeIsTimeoutRetryHeader();

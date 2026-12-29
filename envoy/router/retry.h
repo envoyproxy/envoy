@@ -375,6 +375,23 @@ public:
   virtual bool refreshClusterOnRetry() const PURE;
 
   /**
+   * @return whether cluster refresh on retry is strictly required for correctness (for example,
+   * when onRetryAttempt() mutates per-request routing state or headers for a different upstream
+   * cluster). Implies refreshClusterOnRetry(). When true:
+   * - Routes whose effective configuration combines this policy with hedge_on_per_try_timeout are
+   *   rejected at config load.
+   * - Runtime hedge_on_per_try_timeout is disabled regardless of source (request headers or
+   *   filter-installed routes) so retries stay sequential and always refresh the route cluster.
+   * - Retries and early data are disabled (and retry control headers stripped) when
+   *   downstreamCallbacks() is unavailable to refresh the route cluster. Any configured
+   *   per_try_timeout still applies to the single attempt, matching stock behavior when no retry
+   *   state is created.
+   * Runtime guarantees apply when this policy is the effective retry policy (a cluster-level retry
+   * policy takes precedence at runtime).
+   */
+  virtual bool requiresClusterRefreshOnRetry() const PURE;
+
+  /**
    * Creates the RetryState to be used for a request with this retry policy.
    * @param request_headers the request headers.
    * @param cluster the upstream cluster info.

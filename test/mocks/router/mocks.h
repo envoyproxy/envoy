@@ -167,6 +167,7 @@ public:
     return reset_headers_;
   }
   bool refreshClusterOnRetry() const override { return refresh_cluster_on_retry_; }
+  bool requiresClusterRefreshOnRetry() const override { return requires_cluster_refresh_on_retry_; }
   RetryStatePtr createRetryState(Http::RequestHeaderMap& request_headers,
                                  const Upstream::ClusterInfo& cluster,
                                  Server::Configuration::CommonFactoryContext& context,
@@ -186,6 +187,7 @@ public:
   std::vector<ResetHeaderParserSharedPtr> reset_headers_;
   std::chrono::milliseconds reset_max_interval_{300000};
   bool refresh_cluster_on_retry_{false};
+  bool requires_cluster_refresh_on_retry_{false};
   std::vector<Upstream::RetryOptionsPredicateConstSharedPtr> retry_options_predicates_;
 };
 
