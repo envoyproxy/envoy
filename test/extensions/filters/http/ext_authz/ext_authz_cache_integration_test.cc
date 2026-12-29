@@ -72,8 +72,8 @@ cache:
       ASSERT_TRUE(
           fake_upstreams_.back()->waitForHttpConnection(*dispatcher_, ext_authz_connection_));
     }
-    FakeStreamPtr ext_authz_request;
-    ASSERT_TRUE(ext_authz_connection_->waitForNewStream(*dispatcher_, ext_authz_request));
+    ASSERT_TRUE(ext_authz_connection_->waitForNewStream(*dispatcher_, newExtAuthzRequest()));
+    FakeStream* ext_authz_request = ext_authz_requests_.back().get();
     envoy::service::auth::v3::CheckRequest check_request;
     ASSERT_TRUE(ext_authz_request->waitForGrpcMessage(*dispatcher_, check_request));
     ASSERT_TRUE(ext_authz_request->waitForEndStream(*dispatcher_));
@@ -122,15 +122,21 @@ cache:
     EXPECT_EQ(response->body(), "denied");
   }
 
+  // FakeStream::encode*() posts work that uses the stream to the fake upstream thread, so the
+  // streams of the authorization server are kept until its connection is closed.
+  FakeStreamPtr& newExtAuthzRequest() { return ext_authz_requests_.emplace_back(); }
+
   void cleanup() {
     if (ext_authz_connection_ != nullptr) {
       ASSERT_TRUE(ext_authz_connection_->close());
       ASSERT_TRUE(ext_authz_connection_->waitForDisconnect());
     }
+    ext_authz_requests_.clear();
     cleanupUpstreamAndDownstream();
   }
 
   FakeHttpConnectionPtr ext_authz_connection_;
+  std::vector<FakeStreamPtr> ext_authz_requests_;
 };
 
 INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, ExtAuthzCacheIntegrationTest,
@@ -173,8 +179,8 @@ TEST_P(ExtAuthzCacheIntegrationTest, BypassWithoutKeyHeader) {
   if (ext_authz_connection_ == nullptr) {
     ASSERT_TRUE(fake_upstreams_.back()->waitForHttpConnection(*dispatcher_, ext_authz_connection_));
   }
-  FakeStreamPtr ext_authz_request;
-  ASSERT_TRUE(ext_authz_connection_->waitForNewStream(*dispatcher_, ext_authz_request));
+  ASSERT_TRUE(ext_authz_connection_->waitForNewStream(*dispatcher_, newExtAuthzRequest()));
+  FakeStream* ext_authz_request = ext_authz_requests_.back().get();
   envoy::service::auth::v3::CheckRequest check_request;
   ASSERT_TRUE(ext_authz_request->waitForGrpcMessage(*dispatcher_, check_request));
   // The usual check request.
@@ -260,8 +266,8 @@ cache:
       ASSERT_TRUE(
           fake_upstreams_.back()->waitForHttpConnection(*dispatcher_, ext_authz_connection_));
     }
-    FakeStreamPtr ext_authz_request;
-    ASSERT_TRUE(ext_authz_connection_->waitForNewStream(*dispatcher_, ext_authz_request));
+    ASSERT_TRUE(ext_authz_connection_->waitForNewStream(*dispatcher_, newExtAuthzRequest()));
+    FakeStream* ext_authz_request = ext_authz_requests_.back().get();
     ASSERT_TRUE(ext_authz_request->waitForEndStream(*dispatcher_));
 
     const auto& headers = ext_authz_request->headers();
@@ -302,7 +308,21 @@ cache:
     EXPECT_EQ(response->body(), "denied");
   }
 
+  // FakeStream::encode*() posts work that uses the stream to the fake upstream thread, so the
+  // streams of the authorization server are kept until its connection is closed.
+  FakeStreamPtr& newExtAuthzRequest() { return ext_authz_requests_.emplace_back(); }
+
+  void cleanup() {
+    if (ext_authz_connection_ != nullptr) {
+      ASSERT_TRUE(ext_authz_connection_->close());
+      ASSERT_TRUE(ext_authz_connection_->waitForDisconnect());
+    }
+    ext_authz_requests_.clear();
+    cleanupUpstreamAndDownstream();
+  }
+
   FakeHttpConnectionPtr ext_authz_connection_;
+  std::vector<FakeStreamPtr> ext_authz_requests_;
   // Appended to the http_service config.
   std::string http_service_path_yaml_{"  path_prefix: /check\n"};
   // Appended to the LocalCache config.
@@ -338,11 +358,7 @@ TEST_P(ExtAuthzHttpCacheIntegrationTest, CachesAllowedAndDeniedDecisions) {
   test_server_->waitForCounter("http.config_test.ext_authz.cache.insert", testing::Eq(2));
   test_server_->waitForCounter("http.config_test.ext_authz.cache.hit", testing::Eq(2));
 
-  if (ext_authz_connection_ != nullptr) {
-    ASSERT_TRUE(ext_authz_connection_->close());
-    ASSERT_TRUE(ext_authz_connection_->waitForDisconnect());
-  }
-  cleanupUpstreamAndDownstream();
+  cleanup();
 }
 
 // The literal miss_request_headers replace the filter's defaults, and path_prefix still applies.
@@ -368,9 +384,7 @@ TEST_P(ExtAuthzHttpCacheIntegrationTest, MissRequestHeaders) {
   test_server_->waitForCounter("http.config_test.ext_authz.cache.miss", testing::Eq(1));
   test_server_->waitForCounter("http.config_test.ext_authz.cache.hit", testing::Eq(1));
 
-  ASSERT_TRUE(ext_authz_connection_->close());
-  ASSERT_TRUE(ext_authz_connection_->waitForDisconnect());
-  cleanupUpstreamAndDownstream();
+  cleanup();
 }
 
 // The query parameters of the key reach the HTTP authorization server in the path.
@@ -394,9 +408,7 @@ TEST_P(ExtAuthzHttpCacheIntegrationTest, KeyQueryParamsAreSentInPath) {
   test_server_->waitForCounter("http.config_test.ext_authz.cache.miss", testing::Eq(1));
   test_server_->waitForCounter("http.config_test.ext_authz.cache.hit", testing::Eq(1));
 
-  ASSERT_TRUE(ext_authz_connection_->close());
-  ASSERT_TRUE(ext_authz_connection_->waitForDisconnect());
-  cleanupUpstreamAndDownstream();
+  cleanup();
 }
 
 // path_override replaces the whole path, so the key query parameters don't reach the HTTP
@@ -424,9 +436,7 @@ TEST_P(ExtAuthzHttpCacheIntegrationTest, PathOverrideDropsKeyQueryParams) {
   expectAllowed(response, "Bearer alice");
   test_server_->waitForCounter("http.config_test.ext_authz.cache.miss", testing::Eq(2));
 
-  ASSERT_TRUE(ext_authz_connection_->close());
-  ASSERT_TRUE(ext_authz_connection_->waitForDisconnect());
-  cleanupUpstreamAndDownstream();
+  cleanup();
 }
 
 } // namespace
