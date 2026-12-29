@@ -153,7 +153,11 @@ public:
   /** Returns the peer certificate DNS SANs. */
   virtual std::vector<std::string_view> getSslDnsSans() = 0;
 
-  /** Returns the peer certificate subject if available. */
+  /**
+   * Returns the peer certificate subject if available. On a TLS connection whose peer sent no
+   * certificate, or before the TLS handshake completes, it returns an empty subject, so a value
+   * does not mean the peer presented a certificate.
+   */
   virtual std::optional<std::string_view> getSslSubject() = 0;
 
   /** Stores a raw bytes filter state value. */

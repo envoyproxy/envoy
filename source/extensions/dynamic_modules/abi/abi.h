@@ -3671,7 +3671,9 @@ void envoy_dynamic_module_callback_http_clear_route_cache(
 /**
  * envoy_dynamic_module_callback_http_filter_get_attribute_string is called by the module to get
  * the string attribute value. If the attribute is not accessible or the
- * value is not a string, this returns false.
+ * value is not a string, this returns false. A TLS connection attribute whose value is empty, such
+ * as the peer certificate subject on a connection whose peer sent no certificate, is not accessible
+ * either, so this returns false for it.
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  * corresponding HTTP filter.
@@ -5701,7 +5703,9 @@ bool envoy_dynamic_module_callback_network_filter_get_ssl_dns_sans(
  *
  * @param filter_envoy_ptr is the pointer to the DynamicModuleNetworkFilter object.
  * @param result_out is the output buffer where the subject owned by Envoy will be stored.
- * @return true if SSL is available, false otherwise.
+ * @return true if SSL is available, false otherwise. On a TLS connection whose peer sent no
+ * certificate, or before the TLS handshake completes, it returns true with an empty subject, so a
+ * true return does not mean the peer presented a certificate.
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_network_filter_get_ssl_subject(
