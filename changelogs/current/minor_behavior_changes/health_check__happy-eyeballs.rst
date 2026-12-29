@@ -1,6 +1,7 @@
-Active health checks of an endpoint with :ref:`additional_addresses
-<envoy_v3_api_field_config.endpoint.v3.Endpoint.additional_addresses>` now connect using Happy
-Eyeballs over all of the endpoint's addresses, ordered by the cluster's Happy Eyeballs config and
+Active health checks of a host with more than one address (an endpoint with
+:ref:`additional_addresses <envoy_v3_api_field_config.endpoint.v3.Endpoint.additional_addresses>`,
+or a ``LOGICAL_DNS`` cluster whose hostname resolves to more than one address) now connect using
+Happy Eyeballs over all of the host's addresses, ordered by the cluster's Happy Eyeballs config and
 with any health check port override applied, instead of only the primary address. Endpoints with an
 explicit :ref:`health check address
 <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.address>` and UDP health checks
