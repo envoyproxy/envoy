@@ -33,14 +33,6 @@ public:
   explicit IsolatedStoreImpl(SymbolTable& symbol_table);
   ~IsolatedStoreImpl() override;
 
-  // Stats::Store
-  const SymbolTable& constSymbolTable() const override { return alloc_.constSymbolTable(); }
-  SymbolTable& symbolTable() override { return alloc_.symbolTable(); }
-
-  void deliverHistogramToSinks(const Histogram&, uint64_t) override {}
-  ScopeSharedPtr rootScope() override;
-  ConstScopeSharedPtr constRootScope() const override;
-
   // Lists the stats of the store. An isolated store owns its stats for its entire lifetime, so
   // the store must outlive the returned vectors.
   std::vector<CounterSharedPtr> counters() const { return counters_.toVector(); }
@@ -56,6 +48,16 @@ public:
     return std::vector<ParentHistogramSharedPtr>{};
   }
   std::vector<TextReadoutSharedPtr> textReadouts() const { return text_readouts_.toVector(); }
+
+  NullTextReadoutImpl& nullTextReadout() { return null_text_readout_; }
+
+  // Stats::Store
+  const SymbolTable& constSymbolTable() const override { return alloc_.constSymbolTable(); }
+  SymbolTable& symbolTable() override { return alloc_.symbolTable(); }
+
+  void deliverHistogramToSinks(const Histogram&, uint64_t) override {}
+  ScopeSharedPtr rootScope() override;
+  ConstScopeSharedPtr constRootScope() const override;
 
   void forEachCounter(SizeFn f_size, StatFn<Counter> f_stat) const override {
     counters_.forEachStat(f_size, f_stat);
@@ -111,7 +113,6 @@ public:
 
   NullCounterImpl& nullCounter() override { return null_counter_; }
   NullGaugeImpl& nullGauge() override { return null_gauge_; }
-  NullTextReadoutImpl& nullTextReadout() { return null_text_readout_; }
 
   bool iterate(const IterateFn<Counter>& fn) const override {
     return constRootScope()->iterate(fn);
@@ -329,11 +330,10 @@ public:
     prefix_.free(store_.symbolTable());
   }
 
+  // Stats::Scope
   void setCleanupCallback(std::function<void()> callback) override {
     cleanup_callback_ = std::move(callback);
   }
-
-  // Stats::Scope
   SymbolTable& symbolTable() override { return store_.symbolTable(); }
   const SymbolTable& constSymbolTable() const override { return store_.symbolTable(); }
   bool evictable() const override { return false; }
