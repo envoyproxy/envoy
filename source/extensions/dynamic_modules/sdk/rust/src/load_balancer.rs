@@ -1450,8 +1450,9 @@ pub trait LoadBalancerConfig: Sync {
   /// Runs inline on the thread that runs the request, which can be the main thread, and
   /// concurrently on multiple threads, so it should be cheap and must not block. A call can come
   /// after every load balancer of the configuration was dropped, but never after the configuration
-  /// is. Call only the methods of `envoy_config` that update metrics from it. The others are for
-  /// the main thread, so called on a worker they abort a debug build and fail in other builds.
+  /// is. Call only the methods of `envoy_config` that update metrics from it. The define methods
+  /// return `Err(Frozen)` once the configuration is created, and the others are for the main
+  /// thread, so called on a worker they abort a debug build and fail in other builds.
   /// Default is a no-op.
   fn on_upstream_request_result(
     &self,

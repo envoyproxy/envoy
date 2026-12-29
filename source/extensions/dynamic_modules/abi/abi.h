@@ -15334,8 +15334,9 @@ void envoy_dynamic_module_on_lb_config_server_initialized(
  * on multiple threads, so it should be cheap, must not block, and must synchronize shared config
  * state. A report can come after every load balancer of the configuration was destroyed, but never
  * after envoy_dynamic_module_on_lb_config_destroy. Call only the callbacks that update the
- * configuration's metrics from this hook. The others are for the main thread, so called from this
- * hook on a worker they abort a debug build and fail in other builds.
+ * configuration's metrics from this hook. The define callbacks return Frozen once the configuration
+ * is created, and the others are for the main thread, so called from this hook on a worker they
+ * abort a debug build and fail in other builds.
  *
  * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  * @param lb_config_module_ptr is the pointer to the in-module load balancer config.
