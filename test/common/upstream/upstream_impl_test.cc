@@ -2897,7 +2897,7 @@ TEST_F(HostImplHealthCheckHappyEyeballsTest, RuntimeDisabledUsesHealthCheckAddre
 
 // Starts a happy eyeballs connection and its second attempt, returning the host's cx_total.
 uint64_t cxTotalAfterSecondAttempt(const HostSharedPtr& host, bool health_check) {
-  NiceMock<Event::MockDispatcher> dispatcher;
+  testing::StrictMock<Event::MockDispatcher> dispatcher;
   auto* timer = new NiceMock<Event::MockTimer>(&dispatcher);
   auto* connection1 = new NiceMock<Network::MockClientConnection>();
   auto* connection2 = new NiceMock<Network::MockClientConnection>();
@@ -2931,7 +2931,8 @@ TEST_F(HostImplHealthCheckHappyEyeballsTest, AdditionalAttemptsNotCountedForHeal
 TEST_F(HostImplHealthCheckHappyEyeballsTest, FailedFirstCreationNotCounted) {
   auto host = makeMultiAddressHost(cluster_.info_, {"tcp://10.0.0.1:80", "tcp://[1::1]:80"},
                                    health_check_config_);
-  NiceMock<Event::MockDispatcher> dispatcher;
+  testing::StrictMock<Event::MockDispatcher> dispatcher;
+  EXPECT_CALL(dispatcher, createTimer_(_));
   EXPECT_CALL(dispatcher, createClientConnection_(_, _, _, _))
       .WillOnce(Return(nullptr))
       .WillOnce(Return(new NiceMock<Network::MockClientConnection>()));
@@ -2944,7 +2945,8 @@ TEST_F(HostImplHealthCheckHappyEyeballsTest, FailedFirstCreationNotCounted) {
 TEST_F(HostImplHealthCheckHappyEyeballsTest, AllCreationsFailReturnsNull) {
   auto host = makeMultiAddressHost(cluster_.info_, {"tcp://10.0.0.1:80", "tcp://[1::1]:80"},
                                    health_check_config_);
-  NiceMock<Event::MockDispatcher> dispatcher;
+  testing::StrictMock<Event::MockDispatcher> dispatcher;
+  EXPECT_CALL(dispatcher, createTimer_(_));
   EXPECT_CALL(dispatcher, createClientConnection_(_, _, _, _))
       .Times(2)
       .WillRepeatedly(Return(nullptr));
