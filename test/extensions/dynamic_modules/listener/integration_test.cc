@@ -192,6 +192,7 @@ TEST_P(DynamicModulesListenerSdkIntegrationTest, MaxReadBytesPanicRejectsBeforeT
 
   IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
   tcp_client->waitForDisconnect();
+  test_server_->waitForGauge(listenerStatPrefix("downstream_pre_cx_active"), testing::Eq(0));
 }
 
 class DynamicModulesListenerLoadShedPointIntegrationTest
