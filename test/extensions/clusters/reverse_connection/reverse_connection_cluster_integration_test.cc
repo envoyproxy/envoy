@@ -2426,6 +2426,7 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, RequestUsesOnlyItsWorkersTu
 // The responder can send a request before the initiator has read the handshake response, so both
 // can arrive in one read. The initiator serves that request without waiting for more bytes.
 TEST_P(ReverseConnectionClusterHttp1IntegrationTest, RequestCoalescedWithHandshakeResponse) {
+  DISABLE_IF_ADMIN_DISABLED;
   FakeUpstreamConfig responder_config(timeSystem());
   FakeUpstream responder(0, version_, responder_config);
   config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
