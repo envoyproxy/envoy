@@ -116,6 +116,13 @@ public:
                                         uint8_t hash_buffer[EVP_MAX_MD_SIZE],
                                         unsigned hash_length) PURE;
 
+  /**
+   * @return whether downstream sessions may be resumed. This must return false if whether a peer
+   * certificate is accepted can change without this validator being recreated, or can depend on
+   * per-connection state, since neither is reflected in `updateDigestForSessionId()`.
+   */
+  virtual bool supportsSessionResumption() const { return true; }
+
   virtual std::optional<uint32_t> daysUntilFirstCertExpires() const PURE;
   virtual std::string getCaFileName() const PURE;
   virtual std::vector<Envoy::Ssl::CertificateDetailsPtr> getCaCertInformation() const PURE;

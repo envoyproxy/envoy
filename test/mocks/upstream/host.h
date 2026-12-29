@@ -80,20 +80,18 @@ public:
 class MockHostLbPolicyData : public HostLbPolicyData {
 public:
   explicit MockHostLbPolicyData(bool receives_orca_load_report = true,
-                                bool receives_upstream_request_outcome = false);
+                                bool receives_upstream_request_result = false);
   ~MockHostLbPolicyData() override;
 
   bool receivesOrcaLoadReport() const override { return receives_orca_load_report_; }
   MOCK_METHOD(absl::Status, onOrcaLoadReport,
               (const OrcaLoadReport& report, OptRef<const StreamInfo::StreamInfo> stream_info),
               (override));
-  bool receivesUpstreamRequestOutcome() const override {
-    return receives_upstream_request_outcome_;
-  }
-  MOCK_METHOD(void, onUpstreamRequestOutcome, (const UpstreamRequestOutcome& outcome), (override));
+  bool receivesUpstreamRequestResult() const override { return receives_upstream_request_result_; }
+  MOCK_METHOD(void, onUpstreamRequestResult, (const UpstreamRequestResult& result), (override));
 
   const bool receives_orca_load_report_;
-  const bool receives_upstream_request_outcome_;
+  const bool receives_upstream_request_result_;
 };
 
 class MockHostDescription : public HostDescription {

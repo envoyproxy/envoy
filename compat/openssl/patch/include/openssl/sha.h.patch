@@ -1,0 +1,19 @@
+--- a/include/openssl/sha.h
++++ b/include/openssl/sha.h
+@@ -78,15 +78,7 @@
+ // `out`.
+ //
+ // `static inline` to not generate such short-named linker symbols or macros.
+-static inline uint8_t *SHA1(const uint8_t *data, size_t len,
+-                            uint8_t out[SHA_DIGEST_LENGTH]) {
+-  SHA_CTX ctx;
+-  SHA1_Init(&ctx);
+-  SHA1_Update(&ctx, data, len);
+-  SHA1_Final(out, &ctx);
+-  OPENSSL_cleanse(&ctx, sizeof(ctx));
+-  return out;
+-}
++OPENSSL_EXPORT uint8_t *SHA1(const uint8_t *data, size_t len, uint8_t out[SHA_DIGEST_LENGTH]);
+ 
+ // SHA1_Transform is a low-level function that performs a single, SHA-1 block
+ // transformation using the state from `sha` and `SHA_CBLOCK` bytes from

@@ -62,7 +62,7 @@ constexpr uint64_t kParentDrainPropagationGraceMs = 50;
 ReverseConnectionIOHandle::ReverseConnectionIOHandle(os_fd_t fd,
                                                      const ReverseConnectionSocketConfig& config,
                                                      Upstream::ClusterManager& cluster_manager,
-                                                     ReverseTunnelInitiatorExtension* extension,
+                                                     ReverseTunnelInitiatorExtension& extension,
                                                      Stats::Scope& scope)
     : IoSocketHandleImpl(fd), config_(config), cluster_manager_(cluster_manager),
       extension_(extension), scope_(scope) {
@@ -97,12 +97,12 @@ ReverseConnectionIOHandle::~ReverseConnectionIOHandle() {
 void ReverseConnectionIOHandle::emitAccessLog(const std::string& event,
                                               const std::string& host_address,
                                               const std::string& cluster_name,
-                                              const std::string& connection_key,
+                                              absl::string_view connection_key,
                                               std::optional<uint64_t> connection_id,
                                               const std::string& error_message) {
   // Skip before resolving a time source: unit tests (and production with no access_log config)
   // may close tunnels without a dispatcher/TLS registry wired yet.
-  if (!extension_ || extension_->accessLogs().empty()) {
+  if (extension_.accessLogs().empty()) {
     return;
   }
   // The worker id is the worker dispatcher name (e.g. "worker_2"), the same identity sent in the
@@ -113,9 +113,9 @@ void ReverseConnectionIOHandle::emitAccessLog(const std::string& event,
   // ambiguous.
   const std::string connection_id_str =
       connection_id.has_value() ? absl::StrCat(*connection_id) : std::string{};
-  extension_->emitAccessLog(getTimeSource(), event, config_.src_node_id, config_.src_cluster_id,
-                            config_.src_tenant_id, cluster_name, host_address, connection_key,
-                            worker_id, connection_id_str, error_message);
+  extension_.emitAccessLog(getTimeSource(), event, config_.src_node_id, config_.src_cluster_id,
+                           config_.src_tenant_id, cluster_name, host_address, connection_key,
+                           worker_id, connection_id_str, error_message);
 }
 
 void ReverseConnectionIOHandle::cleanup() {
@@ -232,7 +232,7 @@ Envoy::Network::IoHandlePtr ReverseConnectionIOHandle::accept(struct sockaddr* a
     conn->close(Network::ConnectionCloseType::NoFlush);
     conn->dispatcher().deferredDelete(std::move(conn));
   });
-  const std::string key = conn->connectionInfoProvider().localAddress()->asString();
+  absl::string_view key = established.reverse_connection_id;
   const uint64_t connection_id = conn->id();
 
   // The queued connection can die before the handoff, for example when the control-plane TLS stack
@@ -272,7 +272,8 @@ Envoy::Network::IoHandlePtr ReverseConnectionIOHandle::accept(struct sockaddr* a
   // Hand over any bytes the responder coalesced with the handshake response so the tunnel handle
   // replays them before reading the socket.
   return std::make_unique<DownstreamReverseConnectionIOHandle>(
-      std::move(sock), this, key, connection_id, std::move(established.residual_bytes));
+      std::move(sock), this, std::move(established.reverse_connection_id), connection_id,
+      std::move(established.residual_bytes));
 }
 
 Api::IoCallUint64Result ReverseConnectionIOHandle::read(Buffer::Instance& buffer,
@@ -390,8 +391,7 @@ void ReverseConnectionIOHandle::stopInitiatingConnections() {
     if (connection == nullptr) {
       continue;
     }
-    onDownstreamConnectionClosed(connection->connectionInfoProvider().localAddress()->asString(),
-                                 connection->id());
+    onDownstreamConnectionClosed(established.reverse_connection_id, connection->id());
     if (connection->state() == Network::Connection::State::Open) {
       connection->close(Network::ConnectionCloseType::NoFlush);
     }
@@ -408,11 +408,9 @@ void ReverseConnectionIOHandle::onEvent(Network::ConnectionEvent event) {
 // Get time source for consistent time operations.
 TimeSource& ReverseConnectionIOHandle::getTimeSource() const {
   // Try to get time source from thread-local dispatcher first.
-  if (extension_) {
-    auto* local_registry = extension_->getLocalRegistry();
-    if (local_registry) {
-      return local_registry->dispatcher().timeSource();
-    }
+  auto* local_registry = extension_.getLocalRegistry();
+  if (local_registry) {
+    return local_registry->dispatcher().timeSource();
   }
 
   // Fallback to worker dispatcher if available.
@@ -428,7 +426,7 @@ TimeSource& ReverseConnectionIOHandle::getTimeSource() const {
 // Use the thread-local registry to get the dispatcher.
 Event::Dispatcher& ReverseConnectionIOHandle::getThreadLocalDispatcher() const {
   // Get the thread-local dispatcher from the socket interface's registry.
-  auto* local_registry = extension_->getLocalRegistry();
+  auto* local_registry = extension_.getLocalRegistry();
 
   if (local_registry) {
     // Return the dispatcher from the thread-local registry.
@@ -444,12 +442,8 @@ Event::Dispatcher& ReverseConnectionIOHandle::getThreadLocalDispatcher() const {
 
 // Safe wrapper for accessing thread-local dispatcher
 bool ReverseConnectionIOHandle::isThreadLocalDispatcherAvailable() const {
-  auto* local_registry = extension_->getLocalRegistry();
+  auto* local_registry = extension_.getLocalRegistry();
   return local_registry != nullptr;
-}
-
-ReverseTunnelInitiatorExtension* ReverseConnectionIOHandle::getDownstreamExtension() const {
-  return extension_;
 }
 
 void ReverseConnectionIOHandle::maybeUpdateHostsMappingsAndConnections(
@@ -567,10 +561,6 @@ void ReverseConnectionIOHandle::maintainClusterConnections(
     resolved_hosts.emplace_back(address);
   });
   maybeUpdateHostsMappingsAndConnections(cluster_name, std::move(resolved_hosts), cluster_config);
-  // Track successful connections for this cluster.
-  uint32_t total_successful_connections = 0;
-  uint32_t total_required_connections =
-      host_map_ptr->size() * cluster_config.reverse_connection_count;
 
   // Create connections to each host in the cluster.
   host_map_ptr->forEach([&](absl::string_view address, const Upstream::HostSharedPtr& host) {
@@ -613,7 +603,6 @@ void ReverseConnectionIOHandle::maintainClusterConnections(
       ENVOY_LOG(debug,
                 "reverse_tunnel: No more reverse connections needed to host {} of cluster {}",
                 host_address, cluster_name);
-      total_successful_connections += current_connections;
       return;
     }
     const uint32_t needed_connections =
@@ -628,31 +617,9 @@ void ReverseConnectionIOHandle::maintainClusterConnections(
       ENVOY_LOG(debug, "Initiating reverse connection number {} to host {} of cluster {}", i + 1,
                 host_address, cluster_name);
 
-      bool success = initiateOneReverseConnection(cluster_name, host_address, host);
-
-      if (success) {
-        total_successful_connections++;
-        ENVOY_LOG(debug,
-                  "Successfully initiated reverse connection number {} to host {} of cluster {}",
-                  i + 1, host_address, cluster_name);
-      } else {
-        ENVOY_LOG(error, "Failed to initiate reverse connection number {} to host {} of cluster {}",
-                  i + 1, host_address, cluster_name);
-      }
+      initiateOneReverseConnection(cluster_name, host_address, host);
     }
   });
-  // Update metrics based on overall success for the cluster.
-  if (total_successful_connections > 0) {
-    ENVOY_LOG(info,
-              "reverse_tunnel: Successfully created {}/{} total reverse connections to "
-              "cluster {}",
-              total_successful_connections, total_required_connections, cluster_name);
-  } else {
-    ENVOY_LOG(error,
-              "reverse_tunnel: Failed to create any reverse connections to cluster {} - "
-              "will retry later",
-              cluster_name);
-  }
 }
 
 bool ReverseConnectionIOHandle::shouldAttemptConnectionToHost(
@@ -704,7 +671,7 @@ void ReverseConnectionIOHandle::trackConnectionFailure(
   host_info.failure_count++;
   host_info.last_failure_time = getTimeSource().monotonicTime();
 
-  const uint64_t max_backoff_ms = extension_->maxReconnectBackoffMs();
+  const uint64_t max_backoff_ms = extension_.maxReconnectBackoffMs();
 
   uint64_t backoff_delay_ms;
   // A hint below one second would redial on every maintenance tick, so it falls back to the
@@ -722,7 +689,7 @@ void ReverseConnectionIOHandle::trackConnectionFailure(
   // Apply small upward jitter to whichever delay was chosen so hosts that fail together
   // de-synchronize their next attempt.
   backoff_delay_ms = ReverseConnectionUtility::addJitter(backoff_delay_ms, kReconnectJitterPercent,
-                                                         extension_->randomGenerator());
+                                                         extension_.randomGenerator());
 
   // Update the backoff until time. This is used in shouldAttemptConnectionToHost() to check if we
   // should attempt to connect to the host.
@@ -773,7 +740,7 @@ void ReverseConnectionIOHandle::resetHostBackoff(const std::string& host_address
 
 void ReverseConnectionIOHandle::updateConnectionState(const std::string& host_address,
                                                       const std::string& cluster_name,
-                                                      const std::string& connection_key,
+                                                      absl::string_view connection_key,
                                                       ReverseConnectionState new_state) {
   // Update connection state in host info and handle old state.
   auto host_it = host_to_conn_info_map_.find(host_address);
@@ -813,7 +780,7 @@ void ReverseConnectionIOHandle::updateConnectionState(const std::string& host_ad
 
 void ReverseConnectionIOHandle::removeConnectionState(const std::string& host_address,
                                                       const std::string& cluster_name,
-                                                      const std::string& connection_key) {
+                                                      absl::string_view connection_key) {
   // Remove connection state from host info and decrement gauge.
   auto host_it = host_to_conn_info_map_.find(host_address);
   if (host_it != host_to_conn_info_map_.end()) {
@@ -832,7 +799,7 @@ void ReverseConnectionIOHandle::removeConnectionState(const std::string& host_ad
 }
 
 std::pair<std::string, std::string>
-ReverseConnectionIOHandle::dropTunnelFromTracking(const std::string& connection_key) {
+ReverseConnectionIOHandle::dropTunnelFromTracking(absl::string_view connection_key) {
   // Find which host owns this connection key.
   std::string host_address;
   std::string cluster_name;
@@ -857,7 +824,7 @@ ReverseConnectionIOHandle::dropTunnelFromTracking(const std::string& connection_
   return {host_address, cluster_name};
 }
 
-void ReverseConnectionIOHandle::onDownstreamConnectionClosed(const std::string& connection_key,
+void ReverseConnectionIOHandle::onDownstreamConnectionClosed(absl::string_view connection_key,
                                                              uint64_t connection_id) {
   ENVOY_LOG(debug, "reverse_tunnel: Downstream connection closed: {}", connection_key);
 
@@ -886,7 +853,7 @@ void ReverseConnectionIOHandle::onDownstreamConnectionClosed(const std::string& 
 }
 
 void ReverseConnectionIOHandle::markTunnelDrainingAndDialReplacement(
-    const std::string& connection_key, uint64_t connection_id) {
+    absl::string_view connection_key, uint64_t connection_id) {
   // Drop the key so the maintenance loop sees a deficit and dials a replacement. The underlying
   // TCP socket is left alone: in-flight HTTP/2 streams keep running on it and it closes naturally
   // on the next FIN; onDownstreamConnectionClosed() then no-ops.
@@ -920,13 +887,6 @@ void ReverseConnectionIOHandle::markTunnelDrainingAndDialReplacement(
 void ReverseConnectionIOHandle::updateStateGauge(const std::string& host_address,
                                                  const std::string& cluster_name,
                                                  ReverseConnectionState state, bool increment) {
-  // Get extension for stats updates.
-  auto* extension = getDownstreamExtension();
-  if (!extension) {
-    ENVOY_LOG(debug, "No downstream extension available for state gauge update");
-    return;
-  }
-
   // Use switch case to determine the state suffix for stat name.
   std::string state_suffix;
   switch (state) {
@@ -954,7 +914,7 @@ void ReverseConnectionIOHandle::updateStateGauge(const std::string& host_address
   }
 
   // Call extension to handle the actual stat update.
-  extension_->updateConnectionStats(host_address, cluster_name, state_suffix, increment);
+  extension_.updateConnectionStats(host_address, cluster_name, state_suffix, increment);
 
   ENVOY_LOG(trace, "{} state gauge for host {} cluster {} state {}",
             increment ? "Incremented" : "Decremented", host_address, cluster_name, state_suffix);
@@ -968,9 +928,8 @@ void ReverseConnectionIOHandle::maintainReverseConnections() {
   // During a hot restart, don't dial until we've asked the parent to stop accepting new
   // connections; otherwise the child's connection can be accepted by the still-listening parent
   // through a shared loopback listener and be reset when the parent exits. Re-check shortly. With
-  // no extension (some unit tests), no parent, or hot restart disabled, this dials immediately.
-  auto* extension = getDownstreamExtension();
-  if (extension != nullptr && !extension->parentStopAcceptingRequested()) {
+  // no parent or hot restart disabled, this dials immediately.
+  if (!extension_.parentStopAcceptingRequested()) {
     deferred_for_parent_stop_accepting_ = true;
     ENVOY_LOG(debug, "reverse_tunnel: parent still accepting; deferring reverse connection dial");
     if (rev_conn_retry_timer_) {
@@ -1012,13 +971,13 @@ void ReverseConnectionIOHandle::maintainReverseConnections() {
   // Enable the retry timer to periodically check for missing connections (like maintainConnCount).
   if (rev_conn_retry_timer_) {
     const uint64_t retry_timeout_ms = ReverseConnectionUtility::addJitter(
-        config_.maintain_interval_ms, kReconnectJitterPercent, extension_->randomGenerator());
+        config_.maintain_interval_ms, kReconnectJitterPercent, extension_.randomGenerator());
     rev_conn_retry_timer_->enableTimer(std::chrono::milliseconds(retry_timeout_ms));
     ENVOY_LOG(debug, "Enabled retry timer for next connection check in {}ms.", retry_timeout_ms);
   }
 }
 
-bool ReverseConnectionIOHandle::initiateOneReverseConnection(const std::string& cluster_name,
+void ReverseConnectionIOHandle::initiateOneReverseConnection(const std::string& cluster_name,
                                                              const std::string& host_address,
                                                              Upstream::HostConstSharedPtr host) {
   // Connection key for early host-level failure tracking. The state gauge is keyed by host and
@@ -1030,7 +989,7 @@ bool ReverseConnectionIOHandle::initiateOneReverseConnection(const std::string& 
     ENVOY_LOG(error, "Host address is required but empty");
     updateConnectionState(host_address, cluster_name, temp_connection_key,
                           ReverseConnectionState::CannotConnect);
-    return false;
+    return;
   }
 
   // Reject EnvoyInternal remote clusters before dialing: the user-space I/O handle cannot be
@@ -1043,7 +1002,7 @@ bool ReverseConnectionIOHandle::initiateOneReverseConnection(const std::string& 
         host_address);
     updateConnectionState(host_address, cluster_name, temp_connection_key,
                           ReverseConnectionState::CannotConnect);
-    return false;
+    return;
   }
 
   ENVOY_LOG(debug,
@@ -1056,7 +1015,7 @@ bool ReverseConnectionIOHandle::initiateOneReverseConnection(const std::string& 
     ENVOY_LOG(error, "Cluster '{}' not found in cluster manager", cluster_name);
     updateConnectionState(host_address, cluster_name, temp_connection_key,
                           ReverseConnectionState::CannotConnect);
-    return false;
+    return;
   }
 
   // Validate cluster info before attempting connection.
@@ -1065,7 +1024,7 @@ bool ReverseConnectionIOHandle::initiateOneReverseConnection(const std::string& 
     ENVOY_LOG(error, "Cluster '{}' has null cluster info", cluster_name);
     updateConnectionState(host_address, cluster_name, temp_connection_key,
                           ReverseConnectionState::CannotConnect);
-    return false;
+    return;
   }
 
   // Validate priority set to prevent null pointer access.
@@ -1085,10 +1044,8 @@ bool ReverseConnectionIOHandle::initiateOneReverseConnection(const std::string& 
     host_info.episode_initiation_time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                getTimeSource().systemTime().time_since_epoch())
                                                .count();
-    if (extension_) {
-      host_info.setup_time_span = std::make_unique<Stats::HistogramCompletableTimespanImpl>(
-          extension_->tunnel_setup_time_, getTimeSource());
-    }
+    host_info.setup_time_span = std::make_unique<Stats::HistogramCompletableTimespanImpl>(
+        extension_.tunnel_setup_time_, getTimeSource());
   }
   const std::optional<int64_t> episode_initiation_time_ms = host_info.episode_initiation_time_ms;
 
@@ -1113,39 +1070,13 @@ bool ReverseConnectionIOHandle::initiateOneReverseConnection(const std::string& 
                           ReverseConnectionState::CannotConnect);
     // Install backoff so a host that cannot produce a connection is not redialed every tick.
     trackConnectionFailure(host_address, cluster_name);
-    return false;
+    return;
   }
 
-  // Create wrapper to manage the connection.
-  // The wrapper will initiate and manage the reverse connection handshake using HTTP.
-  auto wrapper = std::make_unique<RCConnectionWrapper>(*this, std::move(conn_data.connection_),
-                                                       conn_data.host_description_, cluster_name);
-  RCConnectionWrapper* wrapper_ptr = wrapper.get();
-
-  // Publish wrapper ownership before dialing. A handshake that fails synchronously calls
-  // onConnectionDone() from within connect(), which looks the wrapper up here, so it must already
-  // be registered or the failure would leak it.
-  conn_wrapper_to_host_map_[wrapper_ptr] = host_address;
-  connection_wrappers_.push_back(std::move(wrapper));
-
-  // Send the reverse connection handshake over the TCP connection.
-  const absl::Status connect_status =
-      wrapper_ptr->connect(config_.src_tenant_id, config_.src_cluster_id, config_.src_node_id,
-                           episode_initiation_time_ms);
-  if (!connect_status.ok()) {
-    // onConnectionDone() already ran and cleaned the wrapper up. The attempt is terminal, so report
-    // it as a failed dial without resetting the host backoff.
-    ENVOY_LOG(error, "reverse_tunnel: Handshake dispatch failed for host {}: {}", host_address,
-              connect_status.message());
-    return false;
-  }
-
-  // The dial is in flight. Key the Connecting state by the connection's local address so
-  // onConnectionDone() can later resolve it to success or failure.
-  auto* connection = wrapper_ptr->getConnection();
-  const std::string connection_key =
-      connection != nullptr ? connection->connectionInfoProvider().localAddress()->asString()
-                            : ("cleanup_" + host_address);
+  // Generate the tunnel's correlation ID and mark it Connecting before handing ownership to the
+  // wrapper. Whether connect() fails synchronously or finishes asynchronously, onConnectionDone()
+  // sees the same Connecting state and transitions it cleanly.
+  std::string connection_key = extension_.randomGenerator().uuid();
   ENVOY_LOG(debug, "reverse_tunnel: Initiated reverse connection handshake for host {} with key {}",
             host_address, connection_key);
 
@@ -1173,12 +1104,30 @@ bool ReverseConnectionIOHandle::initiateOneReverseConnection(const std::string& 
   // merely in flight does not clear prior failures.
   updateConnectionState(host_address, cluster_name, connection_key,
                         ReverseConnectionState::Connecting);
-  return true;
+
+  // Create wrapper to manage the connection.
+  // The wrapper will initiate and manage the reverse connection handshake using HTTP.
+  auto wrapper = std::make_unique<RCConnectionWrapper>(*this, std::move(conn_data.connection_),
+                                                       conn_data.host_description_, cluster_name,
+                                                       std::move(connection_key));
+  RCConnectionWrapper* wrapper_ptr = wrapper.get();
+
+  // Publish wrapper ownership before dialing. A handshake that fails synchronously calls
+  // onConnectionDone() from within connect(), which looks the wrapper up here, so it must already
+  // be registered or it would leak.
+  conn_wrapper_to_host_map_[wrapper_ptr] = host_address;
+  connection_wrappers_.push_back(std::move(wrapper));
+
+  // Send the reverse connection handshake over the TCP connection. Synchronous failures are
+  // reported back via onConnectionDone(); reporting success synchronously is unsupported because
+  // TCP/TLS may not have completed yet. Do not dereference wrapper_ptr after this call.
+  wrapper_ptr->connect(config_.src_tenant_id, config_.src_cluster_id, config_.src_node_id,
+                       episode_initiation_time_ms);
 }
 
 void ReverseConnectionIOHandle::onConnectionDone(
-    const HandshakeOutcome& outcome, RCConnectionWrapper* wrapper, bool closed,
-    std::optional<std::chrono::milliseconds> retry_after) {
+    std::string connection_key, const HandshakeOutcome& outcome, RCConnectionWrapper* wrapper,
+    bool closed, std::optional<std::chrono::milliseconds> retry_after) {
   ENVOY_LOG(info,
             "reverse_tunnel: Connection wrapper done - error: '{}', closed: {}, for node_id: {}",
             outcome.message, closed, config_.src_node_id);
@@ -1191,7 +1140,6 @@ void ReverseConnectionIOHandle::onConnectionDone(
 
   std::string host_address;
   std::string cluster_name;
-  std::string connection_key;
 
   // Safely get host address for wrapper.
   auto wrapper_it = conn_wrapper_to_host_map_.find(wrapper);
@@ -1219,20 +1167,7 @@ void ReverseConnectionIOHandle::onConnectionDone(
     conn_wrapper_to_host_map_.erase(wrapper);
     return;
   }
-
-  // Safely get connection info if wrapper is still valid.
   auto* connection = wrapper->getConnection();
-  if (connection) {
-    connection_key = connection->connectionInfoProvider().localAddress()->asString();
-    ENVOY_LOG(debug,
-              "reverse_tunnel: Processing connection event for host '{}', cluster "
-              "'{}', key '{}'",
-              host_address, cluster_name, connection_key);
-  } else {
-    connection_key = "cleanup_" + host_address;
-    ENVOY_LOG(debug, "reverse_tunnel: Connection already null, using fallback key '{}'",
-              connection_key);
-  }
 
   // Process connection result safely.
   if (closed || !outcome.accepted) {
@@ -1299,7 +1234,8 @@ void ReverseConnectionIOHandle::onConnectionDone(
 
     // Move connection to established queue for reverse_conn_listener to consume, carrying any bytes
     // the responder coalesced with the handshake response so accept() can replay them.
-    established_connections_.push({std::move(released_conn), wrapper->takeHandshakeResidual()});
+    established_connections_.push(
+        {std::move(connection_key), std::move(released_conn), wrapper->takeHandshakeResidual()});
     maybePushConn();
   }
 

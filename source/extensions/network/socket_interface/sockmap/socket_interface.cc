@@ -53,6 +53,7 @@ Server::BootstrapExtensionCreationResult SockmapSocketInterface::createBootstrap
   }
   const bool register_user_space_sockets =
       PROTOBUF_GET_WRAPPED_OR_DEFAULT(message, register_user_space_sockets, true);
+  datapath_config.register_user_space_sockets = register_user_space_sockets;
   BpfDatapathSharedPtr datapath = createDatapath(datapath_config);
 
   return Server::BootstrapExtensionPtr{std::make_unique<SockmapSocketInterfaceExtension>(

@@ -1085,6 +1085,131 @@ TEST(DefaultCertValidatorTest, SessionIdDigestCoversAllCaCertificates) {
   EXPECT_NE(digest_two_with_intermediate, digest_two_with_fake);
 }
 
+// CRLs carried in the trusted CA bundle are used for validation, so they must contribute to the
+// session ID digest. Otherwise adding a CRL to the bundle leaves sessions of revoked peers valid.
+TEST(DefaultCertValidatorTest, SessionIdDigestCoversCrlsInCaBundle) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  const std::string ca = readTestCaCert("ca_cert.pem");
+  const std::string ca_with_crl = readTestCaCert("ca_cert_with_crl.pem");
+  const std::string intermediate_crl = readTestCaCert("intermediate_ca_cert.crl");
+
+  std::vector<uint8_t> digest_without_crl;
+  std::vector<uint8_t> digest_with_crl;
+  std::vector<uint8_t> digest_with_other_crl;
+  std::vector<uint8_t> digest_with_crl_again;
+  sessionIdDigestForCaBundle(ca, context, stats, store, digest_without_crl);
+  sessionIdDigestForCaBundle(ca_with_crl, context, stats, store, digest_with_crl);
+  sessionIdDigestForCaBundle(ca + intermediate_crl, context, stats, store, digest_with_other_crl);
+  sessionIdDigestForCaBundle(ca_with_crl, context, stats, store, digest_with_crl_again);
+
+  // Adding a CRL changes the digest.
+  EXPECT_NE(digest_without_crl, digest_with_crl);
+  // Changing only the CRL changes the digest.
+  EXPECT_NE(digest_with_crl, digest_with_other_crl);
+  EXPECT_EQ(digest_with_crl, digest_with_crl_again);
+
+  // With the runtime guard disabled, CRLs in the bundle aren't hashed.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_session_context_id_covers_client_validation", "false"}});
+  std::vector<uint8_t> legacy_digest_without_crl;
+  std::vector<uint8_t> legacy_digest_with_crl;
+  sessionIdDigestForCaBundle(ca, context, stats, store, legacy_digest_without_crl);
+  sessionIdDigestForCaBundle(ca_with_crl, context, stats, store, legacy_digest_with_crl);
+  EXPECT_EQ(legacy_digest_without_crl, legacy_digest_with_crl);
+}
+
+// Certificate validation context config with fixed certificate hash and SPKI pins.
+class PinnedValidationContextConfig : public TestCertificateValidationContextConfig {
+public:
+  PinnedValidationContextConfig(std::vector<std::string> hashes, std::vector<std::string> spkis)
+      : hashes_(std::move(hashes)), spkis_(std::move(spkis)) {}
+
+  const std::vector<std::string>& verifyCertificateHashList() const override { return hashes_; }
+  const std::vector<std::string>& verifyCertificateSpkiList() const override { return spkis_; }
+
+private:
+  const std::vector<std::string> hashes_;
+  const std::vector<std::string> spkis_;
+};
+
+namespace {
+
+// Builds a validator with the given pins and stores its session ID digest in `digest`.
+void sessionIdDigestForPins(std::vector<std::string> hashes, std::vector<std::string> spkis,
+                            NiceMock<Server::Configuration::MockServerFactoryContext>& context,
+                            SslStats& stats, Stats::TestUtil::TestStore& store,
+                            std::vector<uint8_t>& digest) {
+  PinnedValidationContextConfig config(std::move(hashes), std::move(spkis));
+  DefaultCertValidator validator(&config, stats, context);
+  bssl::UniquePtr<SSL_CTX> ssl_ctx(SSL_CTX_new(TLS_method()));
+  ASSERT_NE(ssl_ctx, nullptr);
+  std::vector<SSL_CTX*> ctxs = {ssl_ctx.get()};
+  ASSERT_OK(
+      validator.initializeSslContexts(ctxs, /*provides_certificates=*/false, *store.rootScope()));
+  digest = computeSessionIdDigest(validator);
+}
+
+} // namespace
+
+// Each field of the session ID digest is prefixed with its type and length, so that different
+// settings don't hash the same bytes. Otherwise the same hash pinned as a certificate hash or as an
+// SPKI hash, which accept different certificates, would produce the same digest.
+TEST(DefaultCertValidatorTest, SessionIdDigestFramesFields) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  // 32 zero bytes, hex-encoded as a certificate hash and base64-encoded as an SPKI hash.
+  const std::string hash_pin(2 * SHA256_DIGEST_LENGTH, '0');
+  const std::string spki_pin = std::string(43, 'A') + "=";
+
+  std::vector<uint8_t> digest_with_hash_pin;
+  std::vector<uint8_t> digest_with_spki_pin;
+  sessionIdDigestForPins({hash_pin}, {}, context, stats, store, digest_with_hash_pin);
+  sessionIdDigestForPins({}, {spki_pin}, context, stats, store, digest_with_spki_pin);
+  EXPECT_NE(digest_with_hash_pin, digest_with_spki_pin);
+
+  // With the runtime guard disabled, the fields aren't framed.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_session_context_id_covers_client_validation", "false"}});
+  std::vector<uint8_t> legacy_digest_with_hash_pin;
+  std::vector<uint8_t> legacy_digest_with_spki_pin;
+  sessionIdDigestForPins({hash_pin}, {}, context, stats, store, legacy_digest_with_hash_pin);
+  sessionIdDigestForPins({}, {spki_pin}, context, stats, store, legacy_digest_with_spki_pin);
+  EXPECT_EQ(legacy_digest_with_hash_pin, legacy_digest_with_spki_pin);
+}
+
+// The session ID digest covers the SAN matchers, with or without the runtime guard. With it, the
+// digest covers each matcher itself rather than a 64-bit hash of it.
+TEST(DefaultCertValidatorTest, SessionIdDigestCoversSanMatchers) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  Stats::TestUtil::TestStore store;
+  SslStats stats = generateSslStats(*store.rootScope());
+
+  const auto digest = [&](const std::string& exact) {
+    envoy::extensions::transport_sockets::tls::v3::SubjectAltNameMatcher matcher;
+    matcher.set_san_type(envoy::extensions::transport_sockets::tls::v3::SubjectAltNameMatcher::DNS);
+    matcher.mutable_matcher()->set_exact(exact);
+    TestCertificateValidationContextConfig config(envoy::config::core::v3::TypedExtensionConfig(),
+                                                  /*allow_expired_certificate=*/false, {matcher});
+    DefaultCertValidator validator(&config, stats, context);
+    return computeSessionIdDigest(validator);
+  };
+
+  EXPECT_NE(digest("a.example.com"), digest("b.example.com"));
+  EXPECT_EQ(digest("a.example.com"), digest("a.example.com"));
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.tls_session_context_id_covers_client_validation", "false"}});
+  EXPECT_NE(digest("a.example.com"), digest("b.example.com"));
+}
+
 // Certificate validation context config that reports a fixed CRL blob, used to
 // exercise CRL sharing across validators.
 class CrlValidationContextConfig : public TestCertificateValidationContextConfig {

@@ -149,7 +149,7 @@ TEST_P(DynamicModulesLbIntegrationTest, UpstreamRequestOutcomeReachesTheModule) 
                      .value()());
 }
 
-// Verify that on_server_initialized and on_timer fire during server startup.
+// Verify that on_server_initialized and on_timer_fired fire during server startup.
 TEST_P(DynamicModulesLbIntegrationTest, StartupLifecycleAndTimer) {
   initializeWithLbModule("lb_integration_test");
   test_server_->waitForCounter("dynamicmodulescustom.server_initialized", testing::Eq(1));

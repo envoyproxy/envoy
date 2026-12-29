@@ -64,6 +64,7 @@ envoy_extension_cc_dyn_module_test(
         "//test/common/upstream:utility_lib",
         "//test/extensions/dynamic_modules:util",
         "//test/mocks:common_lib",
+        "//test/mocks/event:event_mocks",
         "//test/mocks/runtime:runtime_mocks",
         "//test/mocks/upstream:cluster_priority_set_mocks",
         "//test/mocks/upstream:health_check_event_logger_mocks",
@@ -83,6 +84,7 @@ envoy_extension_cc_test(
     extension_names = ["envoy.health_checkers.dynamic_modules"],
     deps = [
         "//source/extensions/health_checkers/dynamic_modules:health_checker_lib",
+        "//test/mocks/event:event_mocks",
         "//test/test_common:utility_lib",
     ],
 )

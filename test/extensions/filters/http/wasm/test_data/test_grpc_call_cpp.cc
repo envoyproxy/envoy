@@ -77,6 +77,7 @@ FilterHeadersStatus GrpcCallContextProto::onRequestHeaders(uint32_t, bool end_of
   value.set_string_value("request");
   HeaderStringPairs initial_metadata;
   initial_metadata.push_back(std::make_pair<std::string, std::string>("source", "grpc_call_proto"));
+  initial_metadata.push_back(std::make_pair<std::string, std::string>("traceparent", "plugin"));
   root()->handler_ = new MyGrpcCallHandler();
   if (root()->grpcCallHandler("bogus grpc_service", "service", "method", initial_metadata, value,
                               1000,
@@ -115,6 +116,7 @@ FilterHeadersStatus GrpcCallContext::onRequestHeaders(uint32_t, bool end_of_stre
   value.set_string_value("request");
   HeaderStringPairs initial_metadata;
   initial_metadata.push_back(std::make_pair<std::string, std::string>("source", "grpc_call"));
+  initial_metadata.push_back(std::make_pair<std::string, std::string>("traceparent", "plugin"));
   root()->handler_ = new MyGrpcCallHandler();
   if (root()->grpcCallHandler("bogus grpc_service", "service", "method", initial_metadata, value,
                               1000,

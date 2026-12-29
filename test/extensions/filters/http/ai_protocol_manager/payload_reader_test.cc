@@ -460,9 +460,30 @@ TEST_F(PayloadReaderTest, CompleteExternalHandoffWithMismatchedOrNullBufferFails
     reader->completeExternalHandoff(nullptr);
     drain();
     EXPECT_THAT(wait_res.status(), HasStatusCode(absl::StatusCode::kDataLoss));
+    EXPECT_TRUE(isExternalBufferError(wait_res.status()));
     EXPECT_TRUE(reader->hasFailed());
     EXPECT_FALSE(reader->allBytesReadable());
   }
+}
+
+TEST_F(PayloadReaderTest, ExternalBufferErrorTagDistinguishesPlainDataLossError) {
+  const absl::Status tagged = externalBufferError("backing store failure");
+  EXPECT_THAT(tagged, HasStatusCode(absl::StatusCode::kDataLoss));
+  EXPECT_TRUE(isExternalBufferError(tagged));
+
+  EXPECT_FALSE(isExternalBufferError(absl::OkStatus()));
+  EXPECT_FALSE(isExternalBufferError(absl::DataLossError("filter-level data loss")));
+  EXPECT_FALSE(isExternalBufferError(absl::InvalidArgumentError("out of bounds")));
+
+  PayloadReaderSharedPtr failed = PayloadReader::createFailed(4);
+  absl::StatusOr<Buffer::InstancePtr> chunk_or = absl::UnknownError("pending");
+  auto handle = Coroutine::launch(
+      failed->readChunk(0, 4), executor_,
+      [&chunk_or](absl::StatusOr<Buffer::InstancePtr> res) { chunk_or = std::move(res); },
+      Coroutine::StartMode::Inline);
+  drain();
+  EXPECT_THAT(chunk_or.status(), HasStatusCode(absl::StatusCode::kDataLoss));
+  EXPECT_TRUE(isExternalBufferError(chunk_or.status()));
 }
 
 } // namespace

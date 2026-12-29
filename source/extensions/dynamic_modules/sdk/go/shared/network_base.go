@@ -6,9 +6,10 @@ package shared
 type NetworkBuffer interface {
 	// GetChunks returns the current buffer as Envoy-owned chunks.
 	//
-	// For a read buffer, the chunks are valid after the first OnRead callback for the lifetime of
-	// the connection. For a write buffer, they are valid after the first OnWrite callback for the
-	// lifetime of the connection. Copy the data if you need to retain it after the current callback.
+	// For a read buffer, this works after the first OnRead callback for the lifetime of the
+	// connection. For a write buffer, it works only during OnWrite. The chunks stay valid until the
+	// current callback returns or a call removes their bytes, such as Drain or ContinueReading,
+	// which runs later filters, so copy the data to retain it.
 	GetChunks() []UnsafeEnvoyBuffer
 
 	// GetSize returns the total size of the current buffer in bytes.
@@ -109,6 +110,7 @@ type NetworkFilterHandle interface {
 	// InjectReadData injects data into the read filter chain after this filter.
 	//
 	// The injected bytes continue through later read filters as if they had just been received.
+	// This starts the later filters if they have not started yet.
 	InjectReadData(data []byte, endStream bool)
 
 	// InjectWriteData injects data into the write filter chain after this filter.
@@ -116,8 +118,8 @@ type NetworkFilterHandle interface {
 	// The injected bytes continue through later write filters as if they had just been produced.
 	InjectWriteData(data []byte, endStream bool)
 
-	// ContinueReading resumes filter iteration after OnNewConnection, OnRead, or OnWrite previously
-	// returned NetworkFilterStatusStop.
+	// ContinueReading resumes filter iteration after OnNewConnection or OnRead previously returned
+	// NetworkFilterStatusStop.
 	ContinueReading()
 
 	// Close closes the connection using the supplied close behavior.
@@ -294,6 +296,21 @@ type NetworkFilterHandle interface {
 
 	// AboveHighWatermark reports whether the write buffer is currently above the high watermark.
 	AboveHighWatermark() bool
+
+	// GetConnectionWriteBufferLength returns the number of bytes in the connection's own write
+	// buffer that it has not yet handed to its transport socket. Unlike the buffer
+	// NetworkFilter.OnWrite sees, this is the connection's buffer. Bytes a write filter is still
+	// holding, and the kernel's send buffer, are not counted. The bool is false if the connection
+	// doesn't report it, such as a QUIC connection, or once it has closed, which discards whatever
+	// was unwritten.
+	GetConnectionWriteBufferLength() (uint64, bool)
+
+	// EnableWriteBufferDrainedEvents asks Envoy to call NetworkFilter.OnWriteBufferDrained after
+	// writes to the transport socket leave the connection's write buffer empty. Calling it again
+	// has no further effect. A buffer that is already empty raises no event, so check
+	// GetConnectionWriteBufferLength after enabling. It returns false if the connection doesn't
+	// report its write buffer, such as a QUIC connection, or has closed.
+	EnableWriteBufferDrainedEvents() bool
 
 	// GetScheduler retrieves the scheduler related to this network filter for asynchronous
 	// operations.

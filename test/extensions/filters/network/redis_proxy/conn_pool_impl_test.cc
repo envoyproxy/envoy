@@ -31,6 +31,7 @@
 #include "gtest/gtest.h"
 
 using testing::_;
+using testing::AnyNumber;
 using testing::ByMove;
 using testing::DoAll;
 using testing::Eq;
@@ -166,6 +167,58 @@ public:
     Common::Redis::Client::PoolRequest* request =
         this->conn_pool_->makeRequest("hash_key", value, callbacks, transaction_);
     EXPECT_NE(nullptr, request);
+  }
+
+  // Like makeRequest(), but the request is sent to `host` (the load balancer's host if null), the
+  // client returns `client_request` for it, and the pool's handle for the request is returned.
+  Common::Redis::Client::PoolRequest* makeRequestWithClientRequest(
+      Common::Redis::Client::MockClient* client, Common::Redis::RespValueSharedPtr& value,
+      MockPoolCallbacks& callbacks, Common::Redis::Client::PoolRequest* client_request,
+      bool create_client = true, Upstream::HostConstSharedPtr host = nullptr) {
+    if (host == nullptr) {
+      host = cm_.thread_local_cluster_.lb_.host_;
+      EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, address())
+          .WillRepeatedly(Return(test_address_));
+    }
+    EXPECT_CALL(cm_.thread_local_cluster_.lb_, chooseHost(_))
+        .WillOnce([host](Upstream::LoadBalancerContext*) -> Upstream::HostConstSharedPtr {
+          return host;
+        });
+    if (create_client) {
+      EXPECT_CALL(*this, create_(_)).WillOnce(Return(client));
+    }
+    EXPECT_CALL(*client, makeRequest_(Ref(*value), _)).WillOnce(Return(client_request));
+    Common::Redis::Client::PoolRequest* request =
+        conn_pool_->makeRequest("hash_key", value, callbacks, transaction_);
+    EXPECT_NE(nullptr, request);
+    return request;
+  }
+
+  // Makes `dns_cache` start a lookup of `host_address` that has not completed yet: it returns
+  // `handle` and keeps the callbacks to call when the lookup completes in `dns_callbacks`.
+  void expectDnsLookupLoading(
+      Extensions::Common::DynamicForwardProxy::MockDnsCache& dns_cache,
+      const std::string& host_address,
+      Extensions::Common::DynamicForwardProxy::MockLoadDnsCacheEntryHandle* handle,
+      OptRef<Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks>&
+          dns_callbacks) {
+    EXPECT_CALL(dns_cache, loadDnsCacheEntry_(Eq(host_address), 6379, false, _))
+        .WillOnce([handle, &dns_callbacks](
+                      absl::string_view, uint16_t, bool,
+                      Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks&
+                          callbacks) {
+          dns_callbacks = callbacks;
+          return Extensions::Common::DynamicForwardProxy::MockDnsCache::MockLoadDnsCacheEntryResult{
+              Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::Loading,
+              handle, std::nullopt};
+        });
+  }
+
+  Common::Redis::RespValuePtr movedResponse(const std::string& host_address) {
+    Common::Redis::RespValuePtr response{new Common::Redis::RespValue()};
+    response->type(Common::Redis::RespType::Error);
+    response->asString() = "MOVED 1111 " + host_address;
+    return response;
   }
 
   std::string getAuthUsername() {
@@ -1623,6 +1676,195 @@ TEST_F(RedisConnPoolImplTest, MovedRedirectionFailedWithDNSEntryViaCallback) {
                      .value());
 
   EXPECT_CALL(*client, close());
+  tls_.shutdownThread();
+}
+
+// Stands in for the request that ClientImpl::makeRequest() returns. ClientImpl::onRespValue() pops
+// (and so frees) that request before it passes a MOVED or ASK reply to onRedirection(), so the
+// tests below free it at the same point. The pool must not use it after onRedirection().
+class ClientRequestReleasedOnReply : public Common::Redis::Client::PoolRequest {
+public:
+  void cancel() override { canceled_ = true; }
+
+  bool canceled_{false};
+};
+
+// When a request is cancelled (e.g. because the downstream connection closed) while the DNS lookup
+// of its redirection target is in progress, the pool cancels the lookup and does not call back.
+TEST_F(RedisConnPoolImplTest, CancelDuringRedirectionDnsLookupCancelsLookup) {
+  auto dns_cache = std::make_shared<Extensions::Common::DynamicForwardProxy::MockDnsCache>();
+  setup(true, true, 100, dns_cache);
+
+  Common::Redis::RespValueSharedPtr request_value = std::make_shared<Common::Redis::RespValue>();
+  MockPoolCallbacks callbacks;
+  Common::Redis::Client::MockClient* client = new NiceMock<Common::Redis::Client::MockClient>();
+  auto client_request = std::make_unique<ClientRequestReleasedOnReply>();
+  Common::Redis::Client::PoolRequest* request =
+      makeRequestWithClientRequest(client, request_value, callbacks, client_request.get());
+
+  // The redirection target is not in the DNS cache yet.
+  auto* handle = new Extensions::Common::DynamicForwardProxy::MockLoadDnsCacheEntryHandle();
+  OptRef<Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks>
+      dns_callbacks;
+  expectDnsLookupLoading(*dns_cache, "foo:6379", handle, dns_callbacks);
+  client_request.reset();
+  client->client_callbacks_.back()->onRedirection(movedResponse("foo:6379"), "foo:6379", false);
+
+  bool handle_destroyed = false;
+  EXPECT_CALL(*handle, onDestroy()).WillOnce([&handle_destroyed]() { handle_destroyed = true; });
+  EXPECT_CALL(callbacks, onResponse_(_)).Times(0);
+  EXPECT_CALL(callbacks, onFailure_()).Times(0);
+  request->cancel();
+  EXPECT_TRUE(handle_destroyed);
+  EXPECT_EQ(0, threadLocalPool().pending_requests_.size());
+
+  // The DNS cache only calls back through a load handle that is still alive.
+  if (!handle_destroyed) {
+    dns_callbacks->onLoadDnsCacheComplete(nullptr);
+  }
+
+  EXPECT_CALL(*client, close());
+  tls_.shutdownThread();
+}
+
+// When the pool is torn down while the DNS lookup of a request's redirection target is in
+// progress, the pool cancels the lookup and fails the request, which can no longer complete.
+TEST_F(RedisConnPoolImplTest, ShutdownDuringRedirectionDnsLookupFailsRequest) {
+  auto dns_cache = std::make_shared<Extensions::Common::DynamicForwardProxy::MockDnsCache>();
+  setup(true, true, 100, dns_cache);
+
+  Common::Redis::RespValueSharedPtr request_value = std::make_shared<Common::Redis::RespValue>();
+  MockPoolCallbacks callbacks;
+  Common::Redis::Client::MockClient* client = new NiceMock<Common::Redis::Client::MockClient>();
+  auto client_request = std::make_unique<ClientRequestReleasedOnReply>();
+  makeRequestWithClientRequest(client, request_value, callbacks, client_request.get());
+
+  // The redirection target is not in the DNS cache yet.
+  auto* handle = new Extensions::Common::DynamicForwardProxy::MockLoadDnsCacheEntryHandle();
+  OptRef<Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks>
+      dns_callbacks;
+  expectDnsLookupLoading(*dns_cache, "foo:6379", handle, dns_callbacks);
+  client_request.reset();
+  client->client_callbacks_.back()->onRedirection(movedResponse("foo:6379"), "foo:6379", false);
+
+  EXPECT_CALL(*handle, onDestroy());
+  EXPECT_CALL(callbacks, onFailure_());
+  EXPECT_CALL(*client, close());
+  tls_.shutdownThread();
+}
+
+// A request that is cancelled while the DNS lookup of its redirection target is in progress is
+// not answered when the lookup completes, also while an earlier request that is still outstanding
+// keeps it in the pool. The request's callbacks may be gone by then.
+TEST_F(RedisConnPoolImplTest, CancelledRequestIsNotAnsweredWhenRedirectionDnsLookupCompletes) {
+  auto dns_cache = std::make_shared<Extensions::Common::DynamicForwardProxy::MockDnsCache>();
+  setup(true, true, 100, dns_cache);
+
+  // Request A is sent to the load balancer's host and stays outstanding.
+  Common::Redis::RespValueSharedPtr value_a = std::make_shared<Common::Redis::RespValue>();
+  Common::Redis::Client::MockPoolRequest client_request_a;
+  MockPoolCallbacks callbacks_a;
+  Common::Redis::Client::MockClient* client_a = new NiceMock<Common::Redis::Client::MockClient>();
+  makeRequestWithClientRequest(client_a, value_a, callbacks_a, &client_request_a);
+
+  // Request B is sent to another host, over its own connection, so B's reply can arrive before
+  // A's. B's callbacks belong to the downstream request, which is freed once B is cancelled.
+  // Unlike the real client (see ClientRequestReleasedOnReply), B's client request is kept alive
+  // here, so that this test only covers what the pool does after the cancel.
+  auto host_b = std::make_shared<NiceMock<Upstream::MockHost>>();
+  ON_CALL(*host_b, address())
+      .WillByDefault(Return(*Network::Utility::resolveUrl("tcp://127.0.0.1:3001")));
+  Common::Redis::RespValueSharedPtr value_b = std::make_shared<Common::Redis::RespValue>();
+  Common::Redis::Client::MockPoolRequest client_request_b;
+  EXPECT_CALL(client_request_b, cancel()).Times(AnyNumber());
+  auto callbacks_b = std::make_unique<MockPoolCallbacks>();
+  Common::Redis::Client::MockClient* client_b = new NiceMock<Common::Redis::Client::MockClient>();
+  Common::Redis::Client::PoolRequest* request_b = makeRequestWithClientRequest(
+      client_b, value_b, *callbacks_b, &client_request_b, true, host_b);
+
+  // B's redirection target is not in the DNS cache yet.
+  auto* handle_b = new Extensions::Common::DynamicForwardProxy::MockLoadDnsCacheEntryHandle();
+  OptRef<Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks>
+      dns_callbacks_b;
+  expectDnsLookupLoading(*dns_cache, "foo:6379", handle_b, dns_callbacks_b);
+  client_b->client_callbacks_.back()->onRedirection(movedResponse("foo:6379"), "foo:6379", false);
+
+  // The downstream cancels B and frees B's callbacks.
+  bool handle_b_destroyed = false;
+  EXPECT_CALL(*handle_b, onDestroy()).WillOnce([&handle_b_destroyed]() {
+    handle_b_destroyed = true;
+  });
+  request_b->cancel();
+  callbacks_b.reset();
+  EXPECT_TRUE(handle_b_destroyed);
+
+  // The DNS cache only calls back through a load handle that is still alive. A failed lookup
+  // makes the pool answer B at once.
+  if (!handle_b_destroyed) {
+    dns_callbacks_b->onLoadDnsCacheComplete(nullptr);
+  }
+
+  // A's reply still reaches A, and no request is left in the pool.
+  respond(callbacks_a, client_a);
+
+  EXPECT_CALL(*client_a, close());
+  EXPECT_CALL(*client_b, close());
+  tls_.shutdownThread();
+}
+
+// A request that waits for the DNS lookup of its redirection target stays outstanding while a
+// later request completes, and is redirected once the lookup completes.
+TEST_F(RedisConnPoolImplTest, RequestWaitingForRedirectionDnsLookupStaysPending) {
+  auto dns_cache = std::make_shared<Extensions::Common::DynamicForwardProxy::MockDnsCache>();
+  setup(true, true, 100, dns_cache);
+
+  Common::Redis::Client::MockClient* client = new NiceMock<Common::Redis::Client::MockClient>();
+  Common::Redis::RespValueSharedPtr value_a = std::make_shared<Common::Redis::RespValue>();
+  MockPoolCallbacks callbacks_a;
+  auto client_request_a = std::make_unique<ClientRequestReleasedOnReply>();
+  makeRequestWithClientRequest(client, value_a, callbacks_a, client_request_a.get());
+
+  // Request B is sent after A over the same connection.
+  Common::Redis::RespValueSharedPtr value_b = std::make_shared<Common::Redis::RespValue>();
+  MockPoolCallbacks callbacks_b;
+  Common::Redis::Client::MockPoolRequest client_request_b;
+  makeRequestWithClientRequest(client, value_b, callbacks_b, &client_request_b, false);
+
+  // A's reply redirects A to a host that is not in the DNS cache yet.
+  auto* handle_a = new Extensions::Common::DynamicForwardProxy::MockLoadDnsCacheEntryHandle();
+  OptRef<Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks>
+      dns_callbacks_a;
+  expectDnsLookupLoading(*dns_cache, "foo:6379", handle_a, dns_callbacks_a);
+  client_request_a.reset();
+  client->client_callbacks_.front()->onRedirection(movedResponse("foo:6379"), "foo:6379", false);
+
+  // B's reply arrives while A waits for the lookup. A is neither failed nor dropped.
+  bool handle_a_destroyed = false;
+  EXPECT_CALL(*handle_a, onDestroy()).WillOnce([&handle_a_destroyed]() {
+    handle_a_destroyed = true;
+  });
+  EXPECT_CALL(callbacks_b, onResponse_(_));
+  client->client_callbacks_.back()->onResponse(std::make_unique<Common::Redis::RespValue>());
+  EXPECT_FALSE(handle_a_destroyed);
+
+  // The lookup completes and A is sent to the resolved address. A's reply reaches A.
+  auto host_info = std::make_shared<Extensions::Common::DynamicForwardProxy::MockDnsHostInfo>();
+  host_info->address_ = Network::Utility::parseInternetAddressNoThrow("1.2.3.4", 6379);
+  EXPECT_CALL(*host_info, address()).Times(2);
+  Common::Redis::Client::MockPoolRequest client_request_a2;
+  Common::Redis::Client::MockClient* client2 = new NiceMock<Common::Redis::Client::MockClient>();
+  Upstream::HostConstSharedPtr host2;
+  EXPECT_CALL(*this, create_(_)).WillOnce(DoAll(SaveArg<0>(&host2), Return(client2)));
+  EXPECT_CALL(*client2, makeRequest_(Ref(*value_a), _)).WillOnce(Return(&client_request_a2));
+  EXPECT_CALL(*cm_.thread_local_cluster_.lb_.host_, cluster());
+  dns_callbacks_a->onLoadDnsCacheComplete(host_info);
+  EXPECT_TRUE(handle_a_destroyed);
+  EXPECT_EQ(host2->address()->asString(), "1.2.3.4:6379");
+
+  respond(callbacks_a, client2);
+
+  EXPECT_CALL(*client, close());
+  EXPECT_CALL(*client2, close());
   tls_.shutdownThread();
 }
 

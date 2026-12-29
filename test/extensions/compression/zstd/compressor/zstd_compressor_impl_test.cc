@@ -162,6 +162,22 @@ TEST_F(ZstdCompressorImplTest, FlushRuntimeGuardDisabled) {
   EXPECT_EQ(message, decompressed.toString());
 }
 
+TEST_F(ZstdCompressorImplTest, ValidChunkSizes) {
+  envoy::extensions::compression::zstd::compressor::v3::Zstd config;
+  for (const uint32_t chunk_size : {4096U, 131591U}) {
+    config.mutable_chunk_size()->set_value(chunk_size);
+    EXPECT_NO_THROW(TestUtility::validate(config));
+  }
+}
+
+TEST_F(ZstdCompressorImplTest, InvalidChunkSizes) {
+  envoy::extensions::compression::zstd::compressor::v3::Zstd config;
+  for (const uint32_t chunk_size : {0U, 4095U, 131592U}) {
+    config.mutable_chunk_size()->set_value(chunk_size);
+    EXPECT_THROW(TestUtility::validate(config), ProtoValidationException);
+  }
+}
+
 TEST_F(ZstdCompressorImplTest, IllegalConfig) {
   envoy::extensions::compression::zstd::compressor::v3::Zstd zstd;
   Zstd::Compressor::ZstdCompressorLibraryFactory lib_factory;

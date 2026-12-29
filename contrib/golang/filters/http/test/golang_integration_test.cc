@@ -122,13 +122,15 @@ typed_config:
   }
 
   void initializeBasicFilter(const std::string& so_id, const std::string& domain = "*",
-                             bool with_injected_metadata_validator = false) {
-    configureBasicFilter(so_id, domain, with_injected_metadata_validator);
+                             bool with_injected_metadata_validator = false,
+                             const std::string& panic_policy = "") {
+    configureBasicFilter(so_id, domain, with_injected_metadata_validator, panic_policy);
     initialize();
   }
 
   void configureBasicFilter(const std::string& so_id, const std::string& domain = "*",
-                            bool with_injected_metadata_validator = false) {
+                            bool with_injected_metadata_validator = false,
+                            const std::string& panic_policy = "") {
     const auto yaml_fmt = R"EOF(
 name: golang
 typed_config:
@@ -136,14 +138,16 @@ typed_config:
   library_id: %s
   library_path: %s
   plugin_name: %s
-  plugin_config:
+%s  plugin_config:
     "@type": type.googleapis.com/xds.type.v3.TypedStruct
     value:
       remove: x-test-header-0
       set: foo
 )EOF";
 
-    auto yaml_string = absl::StrFormat(yaml_fmt, so_id, genSoPath(), so_id);
+    const std::string panic_policy_line =
+        panic_policy.empty() ? "" : absl::StrCat("  panic_policy: ", panic_policy, "\n");
+    auto yaml_string = absl::StrFormat(yaml_fmt, so_id, genSoPath(), so_id, panic_policy_line);
     config_helper_.prependFilter(yaml_string);
     if (with_injected_metadata_validator) {
       config_helper_.prependFilter(R"EOF(
@@ -725,8 +729,8 @@ typed_config:
     cleanup();
   }
 
-  void testPanicRecover(std::string path, std::string phase) {
-    initializeBasicFilter(BASIC);
+  void testPanicRecover(std::string path, std::string phase, std::string panic_policy = "") {
+    initializeBasicFilter(BASIC, "*", false, panic_policy);
 
     codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
     Http::TestRequestHeaderMapImpl request_headers{
@@ -765,6 +769,128 @@ typed_config:
     EXPECT_EQ(body, StringUtil::toUpper(response->body()));
 
     EXPECT_EQ(1, test_server_->counter("http.config_test.golang.panic_error")->value());
+    EXPECT_EQ(0, test_server_->counter("http.config_test.golang.panic_continued")->value());
+
+    cleanup();
+  }
+
+  // With panic_policy CONTINUE, the stream goes on as the plugin left it, and the plugin is not
+  // called again. The basic plugin rewrites the request body in decodeData and upper-cases the
+  // response body in encodeData, so the bodies show which callbacks ran.
+  void testPanicContinue(std::string path, std::string upstream_body, std::string response_body) {
+    initializeBasicFilter(BASIC, "*", false, "CONTINUE");
+
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    Http::TestRequestHeaderMapImpl request_headers{
+        {":method", "POST"}, {":path", path}, {":scheme", "http"}, {":authority", "test.com"}};
+
+    auto encoder_decoder = codec_client_->startRequest(request_headers);
+    Http::RequestEncoder& request_encoder = encoder_decoder.first;
+    auto response = std::move(encoder_decoder.second);
+    codec_client_->sendData(request_encoder, "hello", true);
+
+    waitForNextUpstreamRequest();
+    ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+    EXPECT_EQ(upstream_body, upstream_request_->body().toString());
+
+    Http::TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    upstream_request_->encodeHeaders(response_headers, false);
+    Buffer::OwnedImpl response_data("bye");
+    upstream_request_->encodeData(response_data, true);
+
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    EXPECT_EQ(response_body, response->body());
+
+    EXPECT_EQ(1, test_server_->counter("http.config_test.golang.panic_error")->value());
+    EXPECT_EQ(1, test_server_->counter("http.config_test.golang.panic_continued")->value());
+
+    cleanup();
+  }
+
+  // A goroutine that calls Envoy after DecodeHeaders returned gets CAPINotInGo. The shim records
+  // that panic and reports it on the next call into Go, instead of calling DecodeData. With
+  // panic_policy CONTINUE, that delayed report must continue the stream too.
+  void testPanicContinueNotInGo() {
+    initializeBasicFilter(BASIC, "*", false, "CONTINUE");
+
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    Http::TestRequestHeaderMapImpl request_headers{{":method", "POST"},
+                                                   {":path", "/test?panic=not-in-go"},
+                                                   {":scheme", "http"},
+                                                   {":authority", "test.com"}};
+
+    auto encoder_decoder = codec_client_->startRequest(request_headers);
+    Http::RequestEncoder& request_encoder = encoder_decoder.first;
+    auto response = std::move(encoder_decoder.second);
+
+    // DecodeHeaders continued, so the headers reach the upstream before the body is sent.
+    ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+    ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+    // A second request releases the plugin's goroutine and returns once the goroutine recovered
+    // its CAPINotInGo panic, so the panic is recorded before DecodeData is due.
+    IntegrationCodecClientPtr release_client =
+        makeHttpConnection(makeClientConnection(lookupPort("http")));
+    auto release_response = release_client->makeHeaderOnlyRequest(
+        Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                       {":path", "/test?panic=not-in-go-release"},
+                                       {":scheme", "http"},
+                                       {":authority", "test.com"}});
+    ASSERT_TRUE(release_response->waitForEndStream());
+    EXPECT_EQ("200", release_response->headers().getStatusValue());
+    release_client->close();
+    codec_client_->sendData(request_encoder, "hello", true);
+
+    ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+    // DecodeData never ran, so the body is not rewritten.
+    EXPECT_EQ("hello", upstream_request_->body().toString());
+
+    Http::TestResponseHeaderMapImpl response_headers{{":status", "200"}};
+    upstream_request_->encodeHeaders(response_headers, false);
+    Buffer::OwnedImpl response_data("bye");
+    upstream_request_->encodeData(response_data, true);
+
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    EXPECT_EQ("bye", response->body());
+
+    EXPECT_EQ(1, test_server_->counter("http.config_test.golang.panic_error")->value());
+    EXPECT_EQ(1, test_server_->counter("http.config_test.golang.panic_continued")->value());
+
+    cleanup();
+  }
+
+  // Trailers with no body arrive while Go is still in the panicking DecodeHeaders, so the
+  // continue that follows the panic finds them waiting.
+  void testPanicContinueTrailersOnly() {
+    initializeBasicFilter(BASIC, "*", false, "CONTINUE");
+
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    Http::TestRequestHeaderMapImpl request_headers{
+        {":method", "POST"},
+        {":path", "/test?async=1&sleep=1&panic=decode-header"},
+        {":scheme", "http"},
+        {":authority", "test.com"}};
+
+    auto encoder_decoder = codec_client_->startRequest(request_headers);
+    Http::RequestEncoder& request_encoder = encoder_decoder.first;
+    auto response = std::move(encoder_decoder.second);
+    Http::TestRequestTrailerMapImpl request_trailers{{"x-trailer", "foo"}};
+    codec_client_->sendTrailers(request_encoder, request_trailers);
+
+    waitForNextUpstreamRequest();
+    ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+    EXPECT_EQ("", upstream_request_->body().toString());
+    ASSERT_NE(nullptr, upstream_request_->trailers());
+    EXPECT_EQ("foo", getHeader(*upstream_request_->trailers(), "x-trailer"));
+
+    upstream_request_->encodeHeaders(default_response_headers_, true);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+
+    EXPECT_EQ(1, test_server_->counter("http.config_test.golang.panic_error")->value());
+    EXPECT_EQ(1, test_server_->counter("http.config_test.golang.panic_continued")->value());
 
     cleanup();
   }
@@ -1918,6 +2044,54 @@ TEST_P(GolangIntegrationTest, PanicRecover_EncodeData_Async) {
 TEST_P(GolangIntegrationTest, PanicRecover_BadAPI) {
   testPanicRecover("/test?badapi=decode-data", "decode-data");
 }
+
+// An explicit LOCAL_REPLY policy behaves like the default.
+TEST_P(GolangIntegrationTest, PanicRecover_DecodeHeader_LocalReplyPolicy) {
+  testPanicRecover("/test?panic=decode-header", "decode-header", "LOCAL_REPLY");
+}
+
+// The request body as the basic plugin's decodeData leaves it.
+constexpr absl::string_view RewrittenRequestBody = "prepend_HELLO_append";
+
+TEST_P(GolangIntegrationTest, PanicContinue_DecodeHeader) {
+  testPanicContinue("/test?panic=decode-header", "hello", "bye");
+}
+
+// The plugin continues the callback whose panic was already continued. That second completion is
+// dropped.
+TEST_P(GolangIntegrationTest, PanicContinue_DecodeHeader_ThenContinue) {
+  testPanicContinue("/test?panic=decode-header-then-continue", "hello", "bye");
+}
+
+TEST_P(GolangIntegrationTest, PanicContinue_DecodeHeader_Async) {
+  testPanicContinue("/test?async=1&panic=decode-header", "hello", "bye");
+}
+
+TEST_P(GolangIntegrationTest, PanicContinue_DecodeData) {
+  testPanicContinue("/test?panic=decode-data", std::string(RewrittenRequestBody), "bye");
+}
+
+TEST_P(GolangIntegrationTest, PanicContinue_DecodeData_Async) {
+  testPanicContinue("/test?async=1&sleep=1&panic=decode-data", std::string(RewrittenRequestBody),
+                    "bye");
+}
+
+TEST_P(GolangIntegrationTest, PanicContinue_EncodeHeader) {
+  testPanicContinue("/test?panic=encode-header", std::string(RewrittenRequestBody), "bye");
+}
+
+TEST_P(GolangIntegrationTest, PanicContinue_EncodeData_Async) {
+  testPanicContinue("/test?async=1&sleep=1&panic=encode-data", std::string(RewrittenRequestBody),
+                    "BYE");
+}
+
+TEST_P(GolangIntegrationTest, PanicContinue_BadAPI) {
+  testPanicContinue("/test?badapi=decode-data", std::string(RewrittenRequestBody), "bye");
+}
+
+TEST_P(GolangIntegrationTest, PanicContinue_NotInGo) { testPanicContinueNotInGo(); }
+
+TEST_P(GolangIntegrationTest, PanicContinue_TrailersOnly) { testPanicContinueTrailersOnly(); }
 
 TEST_P(GolangIntegrationTest, DynamicMetadata) { testDynamicMetadata("/test?dymeta=1"); }
 

@@ -108,10 +108,31 @@ stat_prefix: test
   TestUtility::loadFromYaml(config_yaml, *proto_config);
 
   NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  const auto route_config =
+      factory
+          .createRouteSpecificFilterConfig(*proto_config, context,
+                                           ProtobufMessage::getNullValidationVisitor())
+          .value();
+  const auto* config = dynamic_cast<const FilterConfig*>(route_config.get());
+  EXPECT_TRUE(config->requestAllowed({}).allowed);
+}
+
+TEST(Factory, PerRouteConfigPerConnectionNoTokenBucket) {
+  const std::string config_yaml = R"(
+stat_prefix: test
+local_rate_limit_per_downstream_connection: true
+  )";
+
+  LocalRateLimitFilterConfig factory;
+  ProtobufTypes::MessagePtr proto_config = factory.createEmptyRouteConfigProto();
+  TestUtility::loadFromYaml(config_yaml, *proto_config);
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
   EXPECT_THAT(factory.createRouteSpecificFilterConfig(*proto_config, context,
                                                       ProtobufMessage::getNullValidationVisitor()),
               HasStatus(absl::StatusCode::kInvalidArgument,
-                        "local rate limit token bucket must be set for per filter configs"));
+                        "local rate limit token bucket must be set for per route configs when "
+                        "local_rate_limit_per_downstream_connection is set to true"));
 }
 
 TEST(Factory, FillTimerTooLow) {
@@ -403,7 +424,7 @@ local_cluster_rate_limit: {}
 
   NiceMock<Upstream::MockPrioritySet> priority_set;
   const auto* local_cluster = context.cluster_manager_.active_clusters_.at("local_cluster").get();
-  EXPECT_CALL(*local_cluster, prioritySet()).WillOnce(ReturnRef(priority_set));
+  EXPECT_CALL(*local_cluster, prioritySet()).WillRepeatedly(ReturnRef(priority_set));
 
   EXPECT_OK(factory.createRouteSpecificFilterConfig(*proto_config, context,
                                                     ProtobufMessage::getNullValidationVisitor()));
@@ -453,7 +474,7 @@ local_cluster_rate_limit: {}
 
   NiceMock<Upstream::MockPrioritySet> priority_set;
   const auto* local_cluster = context.cluster_manager_.active_clusters_.at("local_cluster").get();
-  EXPECT_CALL(*local_cluster, prioritySet()).WillOnce(ReturnRef(priority_set));
+  EXPECT_CALL(*local_cluster, prioritySet()).WillRepeatedly(ReturnRef(priority_set));
 
   auto config_or_error = factory.createRouteSpecificFilterConfig(
       *proto_config, context, ProtobufMessage::getNullValidationVisitor());

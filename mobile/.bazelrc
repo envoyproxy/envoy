@@ -210,9 +210,12 @@ build:mobile-ios --strategy=ProcessAndSign=sandboxed,local
 
 build:mobile-ios-swift --config=mobile-ios
 test:mobile-ios-swift --build_tests_only
+# Mobile builds turn the signal handler off. Keep it on for the tests, so that a crash has a stack.
+test:mobile-ios-swift --define=signal_trace=enabled
 
 build:mobile-ios-obj-c --config=mobile-ios
 test:mobile-ios-obj-c --build_tests_only
+test:mobile-ios-obj-c --define=signal_trace=enabled
 
 
 #############################################################################

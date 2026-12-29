@@ -846,6 +846,26 @@ message Cluster {
     // Queue policy for cluster pending requests. If unset, Envoy uses the FIFO queue policy.
     // [#extension-category: envoy.queue_policy]
     core.v3.TypedExtensionConfig pending_rq_policy = 1;
+
+    // The maximum time a request may wait in one of this cluster's HTTP or TCP connection pool
+    // queues for an upstream connection or a stream on one, from when it entered that queue. A
+    // request still waiting when the timeout passes is failed, even while a connection is being
+    // established for it. The bound is per connection pool attempt, not per request, so a retry and
+    // each further connection pool an HTTP/3 request tries start a new wait. It must be at least
+    // one millisecond. If unset, a request waits until it gets a connection, its connection attempt
+    // fails or its caller gives up, such as on the route's :ref:`timeout
+    // <envoy_v3_api_field_config.route.v3.RouteAction.timeout>`.
+    //
+    // A long wait does not by itself show that the host failed, so a request that times out may be
+    // retried, and the timeout is not itself reported to outlier detection. With a timeout below
+    // the cluster's :ref:`connect_timeout
+    // <envoy_v3_api_field_config.cluster.v3.Cluster.connect_timeout>`, passive outlier detection
+    // may miss a host that never accepts a connection. Each pending timeout counts in the
+    // ``upstream_rq_pending_timeout`` cluster statistic. See :ref:`pending request queueing
+    // <config_cluster_manager_pending_request_queueing>` for how the connection pool and the
+    // router, TCP proxy and UDP proxy handle it.
+    google.protobuf.Duration pending_rq_timeout = 2
+        [(validate.rules).duration = {gte {nanos: 1000000}}];
   }
 
   reserved 12, 15, 7, 11, 35;

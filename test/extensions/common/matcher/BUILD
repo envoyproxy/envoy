@@ -5,6 +5,8 @@ load(
 )
 load(
     "//test/extensions:extensions_build_system.bzl",
+    "envoy_extension_benchmark_test",
+    "envoy_extension_cc_benchmark_binary",
     "envoy_extension_cc_test",
 )
 
@@ -85,5 +87,34 @@ envoy_extension_cc_test(
         "//test/mocks/stream_info:stream_info_mocks",
         "//test/test_common:registry_lib",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_extension_cc_benchmark_binary(
+    name = "custom_matcher_speed_test",
+    srcs = ["custom_matcher_speed_test.cc"],
+    extension_names = [
+        "envoy.matching.custom_matchers.domain_matcher",
+        "envoy.matching.custom_matchers.ip_range_matcher",
+    ],
+    rbe_pool = {"gcc": {"build": "linux_x64_small"}},
+    deps = [
+        "//source/common/common:assert_lib",
+        "//source/common/network:cidr_range_lib",
+        "//source/common/network:lc_trie_lib",
+        "//source/extensions/common/matcher:domain_matcher_lib",
+        "//source/extensions/common/matcher:ip_range_matcher_lib",
+        "//test/common/matcher:test_utility_lib",
+        "@abseil-cpp//absl/strings",
+        "@benchmark",
+    ],
+)
+
+envoy_extension_benchmark_test(
+    name = "custom_matcher_speed_test_benchmark_test",
+    benchmark_binary = "custom_matcher_speed_test",
+    extension_names = [
+        "envoy.matching.custom_matchers.domain_matcher",
+        "envoy.matching.custom_matchers.ip_range_matcher",
     ],
 )

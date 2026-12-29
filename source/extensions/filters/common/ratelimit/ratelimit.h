@@ -100,6 +100,16 @@ public:
                      const std::vector<Envoy::RateLimit::Descriptor>& descriptors,
                      Tracing::Span& parent_span, const StreamInfo::StreamInfo& stream_info,
                      uint32_t hits_addend) PURE;
+
+  /**
+   * Overload of limit() specifying an explicit RLS QuotaMode (such as CHECK or CONSUME).
+   * Callers using QuotaMode::DEFAULT may invoke either overload.
+   */
+  virtual void limit(RequestCallbacks& callbacks, const std::string& domain,
+                     const std::vector<Envoy::RateLimit::Descriptor>& descriptors,
+                     Tracing::Span& parent_span, const StreamInfo::StreamInfo& stream_info,
+                     uint32_t hits_addend,
+                     envoy::service::ratelimit::v3::QuotaMode quota_mode) PURE;
 };
 
 using ClientPtr = std::unique_ptr<Client>;

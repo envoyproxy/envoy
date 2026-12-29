@@ -53,6 +53,46 @@ below) and a writer leaves ``x-envoy-max-retries`` unreduced, Envoy performs
 backoff retries against the same snapshot and increments ``over_quota_rejected``
 or ``eligible_exhausted`` on each attempt.
 
+To wire rate limiting with the route selector, align the descriptor key and metadata namespaces
+across three extensions.
+On the request path, use :ref:`envoy.rate_limit_descriptors.ai_routes
+<envoy_v3_api_msg_extensions.rate_limit_descriptors.ai_routes.v3.AiRoutesDescriptor>` to fan out
+one descriptor per candidate target.
+Attach :ref:`envoy.rate_limit_response_consumers.ai_routes
+<envoy_v3_api_msg_extensions.rate_limit_response_consumers.ai_routes.v3.AiRoutesConsumer>` to a
+filter configured in a non-consuming mode (such as ``PEEK`` or ``CHECK``) so it publishes
+:ref:`RouteQuotaStatus <envoy_v3_api_msg_data.ai.v3.RouteQuotaStatus>` and lowers
+``x-envoy-max-retries``.
+On stream completion, use :ref:`envoy.rate_limit_descriptors.expr
+<envoy_v3_api_msg_extensions.rate_limit_descriptors.expr.v3.Descriptor>` to deduct usage only from
+the selected target:
+
+.. code-block:: yaml
+
+  # Request-path action (non-consuming check for every candidate target)
+  actions:
+  - extension:
+      name: envoy.rate_limit_descriptors.ai_routes
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.rate_limit_descriptors.ai_routes.v3.AiRoutesDescriptor
+        target_key: ai_target
+
+  # Response consumer attached to the non-consuming filter
+  name: envoy.rate_limit_response_consumers.ai_routes
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.rate_limit_response_consumers.ai_routes.v3.AiRoutesConsumer
+    target_key: ai_target
+    metadata_namespace: envoy.ai.route_quota
+
+  # Stream-completion action (deducts usage only from the selected target)
+  actions:
+  - extension:
+      name: envoy.rate_limit_descriptors.expr
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.rate_limit_descriptors.expr.v3.Descriptor
+        descriptor_key: ai_target
+        text: "metadata.typed_filter_metadata['envoy.ai.selected_route'].target_name"
+
 Configuration
 -------------
 

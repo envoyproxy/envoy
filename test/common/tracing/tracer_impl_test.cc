@@ -318,6 +318,12 @@ public:
   Upstream::MockHostDescription* host_{new NiceMock<Upstream::MockHostDescription>()};
 };
 
+TEST_F(TracerImplTest, ParentSamplingCapabilityFollowsDriver) {
+  EXPECT_CALL(*driver_, usesParentSamplingAllowed()).WillOnce(Return(true)).WillOnce(Return(false));
+  EXPECT_TRUE(tracer_->usesParentSamplingAllowed());
+  EXPECT_FALSE(tracer_->usesParentSamplingAllowed());
+}
+
 TEST_F(TracerImplTest, BasicFunctionalityNullSpan) {
   EXPECT_CALL(config_, operationName()).Times(2);
   const std::string operation_name = "ingress";

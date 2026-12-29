@@ -91,7 +91,7 @@ public:
   std::string send(const InitiatorHandshakeConfigurator& configurator) {
     written_.clear();
     auto handshake = configurator.createHandshake(*this);
-    EXPECT_TRUE(handshake->start(std::nullopt).ok());
+    handshake->start(std::nullopt);
     handshake->cancel();
     return written_;
   }
@@ -104,6 +104,7 @@ public:
   const std::string& srcClusterId() override { return cluster_id_; }
   const std::string& srcNodeId() override { return node_id_; }
   void onHandshakeDone(HandshakeOutcome, std::optional<std::chrono::milliseconds>) override {}
+  absl::string_view reverseConnectionId() const override { return "test-reverse-conn-id"; }
 
 private:
   NiceMock<Event::MockDispatcher> dispatcher_{"worker_0"};
@@ -136,7 +137,7 @@ protected:
     config_.set_enable_detailed_stats(true);
 
     // Create the socket interface.
-    socket_interface_ = std::make_unique<ReverseTunnelInitiator>(context_);
+    socket_interface_ = std::make_unique<ReverseTunnelInitiator>();
 
     // Create the extension.
     extension_ = std::make_unique<ReverseTunnelInitiatorExtension>(context_, config_);
@@ -192,7 +193,7 @@ protected:
   std::unique_ptr<ReverseConnectionIOHandle>
   createTestIOHandle(const ReverseConnectionSocketConfig& config) {
     return std::make_unique<ReverseConnectionIOHandle>(createTestSocket(), config, cluster_manager_,
-                                                       extension_.get(), *stats_scope_);
+                                                       *extension_, *stats_scope_);
   }
 
   // Mirrors ReverseConnectionIOHandle::accept(): the tunnel handle registers itself with the
@@ -898,7 +899,7 @@ protected:
 
 TEST_F(ConfigValidationTest, ValidConfiguration) {
   // Test that valid configuration gets accepted.
-  ReverseTunnelInitiator initiator(context_);
+  ReverseTunnelInitiator initiator;
 
   // Should succeed when creating bootstrap extension.
   ASSERT_OK(initiator.createBootstrapExtension(config_, context_));
@@ -906,7 +907,7 @@ TEST_F(ConfigValidationTest, ValidConfiguration) {
 
 TEST_F(ConfigValidationTest, EmptyConfiguration) {
   // Test that empty configuration still works.
-  ReverseTunnelInitiator initiator(context_);
+  ReverseTunnelInitiator initiator;
 
   // Should succeed with empty config.
   ASSERT_OK(initiator.createBootstrapExtension(config_, context_));
@@ -914,7 +915,7 @@ TEST_F(ConfigValidationTest, EmptyConfiguration) {
 
 TEST_F(ConfigValidationTest, EmptyStatPrefix) {
   // Test that empty stat_prefix still works with default.
-  ReverseTunnelInitiator initiator(context_);
+  ReverseTunnelInitiator initiator;
 
   // Should succeed and should use default prefix.
   ASSERT_OK(initiator.createBootstrapExtension(config_, context_));

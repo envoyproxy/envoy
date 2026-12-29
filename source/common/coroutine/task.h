@@ -130,7 +130,29 @@ template <TaskReturnType T> inline constexpr bool kIsTask<Task<T>> = true;
 // below without knowing the value type.
 namespace Detail {
 template <typename T> void leafAwaitableBaseProbe(const LeafAwaitable<T>&);
+
+struct CheckCancelledTag {};
+
+struct CheckCancelledAwaiter : public std::suspend_never {
+  explicit CheckCancelledAwaiter(bool cancelled) : cancelled_(cancelled) {}
+
+  [[nodiscard]] absl::Status await_resume() const {
+    return cancelled_ ? absl::CancelledError("coroutine cancelled") : absl::OkStatus();
+  }
+
+private:
+  bool cancelled_;
+};
 } // namespace Detail
+
+/**
+ * Checks whether the current coroutine is already cancelled without suspending.
+ *
+ * Use this before synchronous side effects that run prior to the first suspending `co_await`.
+ *
+ * Example: `CO_RETURN_IF_ERROR(co_await checkCancelled());`
+ */
+[[nodiscard]] inline Detail::CheckCancelledTag checkCancelled() { return {}; }
 
 template <class A>
 concept TaskAwaitable = kIsTask<bare<A>>;
@@ -208,12 +230,16 @@ struct PromiseBase {
   // `co_await` has `await_transform` defined, the compiler routes every `co_await` through
   // it.
   //
-  // We only allow LeafAwaitable and TaskAwaitable to be used.
+  // We allow TaskAwaitable, LeafAwaitable, and checkCancelled().
   //
   // This also passes along the context.
   template <CoroAwaitable A> decltype(auto) await_transform(A&& a) {
     a.injectContext(context_);
     return std::forward<A>(a);
+  }
+
+  Detail::CheckCancelledAwaiter await_transform(Detail::CheckCancelledTag) noexcept {
+    return Detail::CheckCancelledAwaiter(context_->cancellation()->cancelled());
   }
 
   // Unconstrained fallback: chosen only when no constrained overload matches, so

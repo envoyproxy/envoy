@@ -12,6 +12,7 @@ builtin:
 - envoy.matching.inputs.response_headers
 - envoy.matching.inputs.response_trailers
 - envoy.matching.inputs.query_params
+- envoy.matching.inputs.request_path
 - envoy.matching.inputs.local_reply
 - envoy.matching.inputs.cel_data_input
 - envoy.matching.inputs.destination_ip
@@ -113,6 +114,7 @@ categories:
 - envoy.quic.server.crypto_stream
 - envoy.quic.server_preferred_address
 - envoy.rate_limit_descriptors
+- envoy.rate_limit_response_consumers
 - envoy.regex_engines
 - envoy.request_id
 - envoy.resource_monitors

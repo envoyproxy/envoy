@@ -63,6 +63,9 @@ public:
   void onListenerAddressesDrain(const Network::ListenerConfig& listener,
                                 Network::ConnectionDrainEvent drain_event) override;
   void removeListenerAddresses(const Network::ListenerConfig& listener) override;
+  uint64_t numConnectionsOnFilterChains(
+      uint64_t listener_tag,
+      const absl::flat_hash_set<const Network::FilterChain*>& filter_chains) const override;
   void disableListeners() override;
   void enableListeners() override;
   void setListenerRejectFraction(UnitFloat reject_fraction) override;

@@ -61,6 +61,11 @@ message SPIFFECertValidatorConfig {
     // Optional workload trust domain selection condition. The filter object
     // ``envoy.tls.cert_validator.spiffe.workload_trust_domain`` must match exactly the value of this field.
     // If not specified, the filter state object must be absent or be empty to match this trust domain.
+    //
+    // .. note::
+    //
+    //   If this is set for any trust domain, downstream TLS session resumption is disabled, since the
+    //   trust bundle is selected per connection and a resumed session is not validated again.
     string workload_trust_domain = 3;
   }
 
@@ -72,6 +77,12 @@ message SPIFFECertValidatorConfig {
   // take precedence. Currently assumes file will be a SPIFFE Trust Bundle Map.
   // If DataSource is a file, dynamic file watching will be enabled,
   // and updates to the specified file will trigger a refresh of the trust_bundles.
+  //
+  // .. note::
+  //
+  //   If ``DataSource`` is a file, downstream TLS session resumption is disabled, since a session
+  //   established before the file is updated could otherwise be resumed without being validated
+  //   against the updated trust bundles.
   config.core.v3.DataSource trust_bundles = 2;
 
   // Allow optional downstream client certificates. Defaults to false, preserving the requirement

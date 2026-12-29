@@ -193,6 +193,18 @@ TEST_F(RocketmqRouterTest, PoolTimeout) {
       .poolFailure(Tcp::ConnectionPool::PoolFailureReason::Timeout);
 }
 
+TEST_F(RocketmqRouterTest, PoolPendingTimeout) {
+  initializeRouter();
+  initSendMessageRequest();
+
+  EXPECT_CALL(*active_message_, onError(absl::string_view("timeout")));
+  EXPECT_CALL(*active_message_, onReset());
+
+  startRequest();
+  context_.server_factory_context_.cluster_manager_.thread_local_cluster_.tcp_conn_pool_
+      .poolFailure(Tcp::ConnectionPool::PoolFailureReason::PendingTimeout);
+}
+
 TEST_F(RocketmqRouterTest, PoolLocalConnectionFailure) {
   initializeRouter();
   initSendMessageRequest();

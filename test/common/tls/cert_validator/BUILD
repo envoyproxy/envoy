@@ -116,5 +116,6 @@ envoy_cc_test_library(
     ],
     deps = [
         "//source/common/tls/cert_validator:cert_validator_lib",
+        "//test/common/config:dummy_config_proto_cc_proto",
     ],
 )

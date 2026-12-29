@@ -102,6 +102,10 @@ Summary
     - cluster
     - an upstream connection that is not established
     - 5 seconds
+  * - :ref:`pending_rq_timeout <envoy_v3_api_field_config.cluster.v3.Cluster.QueuingPolicies.pending_rq_timeout>`
+    - cluster
+    - a request's wait in a connection pool's queue
+    - none
   * - :ref:`idle_timeout <envoy_v3_api_field_extensions.filters.network.tcp_proxy.v3.TcpProxy.idle_timeout>`
     - TCP proxy
     - a proxied TCP connection with no traffic

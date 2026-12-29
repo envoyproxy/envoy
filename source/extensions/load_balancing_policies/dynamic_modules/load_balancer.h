@@ -24,8 +24,8 @@ public:
 
   // Upstream::HostLbPolicyData
   bool receivesOrcaLoadReport() const override { return false; }
-  bool receivesUpstreamRequestOutcome() const override { return true; }
-  void onUpstreamRequestOutcome(const Upstream::UpstreamRequestOutcome& outcome) override;
+  bool receivesUpstreamRequestResult() const override { return true; }
+  void onUpstreamRequestResult(const Upstream::UpstreamRequestResult& result) override;
 
 private:
   const DynamicModuleLbConfigSharedPtr config_;

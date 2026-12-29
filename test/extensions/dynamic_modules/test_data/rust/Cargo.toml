@@ -106,3 +106,9 @@ name = "network_integration_test"
 path = "network_integration_test.rs"
 crate-type = ["cdylib"]
 test = true
+
+[[example]]
+name = "tracer_integration_test"
+path = "tracer_integration_test.rs"
+crate-type = ["cdylib"]
+test = true

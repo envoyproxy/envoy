@@ -35,7 +35,7 @@ def test_program(name, target_compatible_with = None):
             "//source/extensions/dynamic_modules/sdk/rust:envoy_proxy_dynamic_modules_rust_sdk",
         ],
         rustc_flags = _RUSTC_FLAGS,
-        **compat
+        **compat,
     )
 
     _static_name = name + "_static"
@@ -46,7 +46,7 @@ def test_program(name, target_compatible_with = None):
         edition = "2021",
         crate_root = name + ".rs",
         rustc_flags = _RUSTC_FLAGS,
-        **compat
+        **compat,
     )
 
     rust_clippy(
@@ -76,7 +76,7 @@ def test_program(name, target_compatible_with = None):
             "no_tsan",
             "nocoverage",
         ],
-        **compat
+        **compat,
     )
 
     # On Windows, rust_shared_library also outputs the import library (and possibly a PDB),

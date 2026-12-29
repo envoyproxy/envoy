@@ -625,14 +625,14 @@ TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestOutcomesReachTheModule) {
       1, outcome_module.getFunctionPointer<int (*)()>("lb_upstream_request_outcome_enable_result")
              .value()());
 
-  Upstream::HostUtility::reportUpstreamRequestOutcome(*host2_,
+  Upstream::HostUtility::reportUpstreamRequestResult(*host2_,
                                                       {200, std::chrono::microseconds(1500)});
   EXPECT_EQ(1, outcome_count());
   EXPECT_EQ("10.0.0.2:8080", std::string(last_host_address()));
   EXPECT_EQ(200, last_response_code());
   EXPECT_EQ(1500000, last_latency_ns());
 
-  Upstream::HostUtility::reportUpstreamRequestOutcome(
+  Upstream::HostUtility::reportUpstreamRequestResult(
       *host1_, {std::nullopt, std::chrono::milliseconds(30)});
   EXPECT_EQ(2, outcome_count());
   EXPECT_EQ("10.0.0.1:8080", std::string(last_host_address()));
@@ -647,7 +647,7 @@ TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestOutcomesReachTheModule) {
   priority_set_.runUpdateCallbacks(0, {host4}, {});
   priority_set_.runUpdateCallbacks(0, {host4}, {});
   EXPECT_EQ(1U, host4->lbPolicyDataCount());
-  Upstream::HostUtility::reportUpstreamRequestOutcome(*host4, {204, std::chrono::milliseconds(1)});
+  Upstream::HostUtility::reportUpstreamRequestResult(*host4, {204, std::chrono::milliseconds(1)});
   EXPECT_EQ(3, outcome_count());
   EXPECT_EQ("10.0.0.4:8080", std::string(last_host_address()));
 
@@ -655,7 +655,7 @@ TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestOutcomesReachTheModule) {
   // load balancer and the config object it was built from are gone.
   thread_aware_lb.reset();
   lb_configs_.clear();
-  Upstream::HostUtility::reportUpstreamRequestOutcome(*host4, {503, std::chrono::milliseconds(2)});
+  Upstream::HostUtility::reportUpstreamRequestResult(*host4, {503, std::chrono::milliseconds(2)});
   EXPECT_EQ(4, outcome_count());
   EXPECT_EQ(503, last_response_code());
 }

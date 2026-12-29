@@ -8,12 +8,13 @@ import (
 
 func init() {
 	sdk.RegisterNetworkFilterConfigFactories(map[string]shared.NetworkFilterConfigFactory{
-		"flow_control":     &flowControlConfigFactory{},
-		"connection_state": &connectionStateConfigFactory{},
-		"half_close":       &halfCloseConfigFactory{},
-		"buffer_limits":    &bufferLimitsConfigFactory{},
-		"dynamic_metadata": &dynamicMetadataConfigFactory{},
-		"load_shed_point":  &loadShedPointConfigFactory{},
+		"flow_control":         &flowControlConfigFactory{},
+		"connection_state":     &connectionStateConfigFactory{},
+		"half_close":           &halfCloseConfigFactory{},
+		"buffer_limits":        &bufferLimitsConfigFactory{},
+		"dynamic_metadata":     &dynamicMetadataConfigFactory{},
+		"load_shed_point":      &loadShedPointConfigFactory{},
+		"write_buffer_drained": &writeBufferDrainedConfigFactory{},
 	})
 }
 
@@ -256,4 +257,43 @@ func (f *loadShedPointFilter) OnNewConnection() shared.NetworkFilterStatus {
 	}
 	f.handle.Close(shared.NetworkConnectionCloseTypeNoFlush)
 	return shared.NetworkFilterStatusStop
+}
+
+// writeBufferDrainedConfigFactory creates filters that enable the write buffer drained event on
+// new connection and count each event that finds the connection's write buffer empty.
+type writeBufferDrainedConfigFactory struct {
+	shared.EmptyNetworkFilterConfigFactory
+}
+
+func (f *writeBufferDrainedConfigFactory) Create(handle shared.NetworkFilterConfigHandle, _ []byte) (shared.NetworkFilterFactory, error) {
+	drainedTotal, _ := handle.DefineCounter("write_buffer_drained_total")
+	return &writeBufferDrainedFactory{drainedTotal: drainedTotal}, nil
+}
+
+type writeBufferDrainedFactory struct {
+	shared.EmptyNetworkFilterFactory
+	drainedTotal shared.MetricID
+}
+
+func (f *writeBufferDrainedFactory) Create(handle shared.NetworkFilterHandle) shared.NetworkFilter {
+	return &writeBufferDrainedFilter{handle: handle, drainedTotal: f.drainedTotal}
+}
+
+type writeBufferDrainedFilter struct {
+	handle       shared.NetworkFilterHandle
+	drainedTotal shared.MetricID
+	shared.EmptyNetworkFilter
+}
+
+func (f *writeBufferDrainedFilter) OnNewConnection() shared.NetworkFilterStatus {
+	if !f.handle.EnableWriteBufferDrainedEvents() {
+		panic("expected write buffer drained events to be enabled")
+	}
+	return shared.NetworkFilterStatusContinue
+}
+
+func (f *writeBufferDrainedFilter) OnWriteBufferDrained() {
+	if length, ok := f.handle.GetConnectionWriteBufferLength(); ok && length == 0 {
+		f.handle.IncrementCounterValue(f.drainedTotal, 1)
+	}
 }
