@@ -181,9 +181,16 @@ void TcpHealthCheckerImpl::TcpActiveHealthCheckSession::sendRequest() {
   if (parent_.proxy_protocol_config_ != nullptr) {
     if (parent_.proxy_protocol_config_->version() ==
         envoy::config::core::v3::ProxyProtocolConfig::V1) {
-      auto src_addr = client_->connectionInfoProvider().localAddress()->ip();
-      auto dst_addr = client_->connectionInfoProvider().remoteAddress()->ip();
-      Extensions::Common::ProxyProtocol::generateV1Header(*src_addr, *dst_addr, data);
+      const auto& src_addr = client_->connectionInfoProvider().localAddress();
+      const auto& dst_addr = client_->connectionInfoProvider().remoteAddress();
+      if (src_addr != nullptr && src_addr->ip() != nullptr && dst_addr != nullptr &&
+          dst_addr->ip() != nullptr) {
+        Extensions::Common::ProxyProtocol::generateV1Header(*src_addr->ip(), *dst_addr->ip(), data);
+      } else {
+        // The connection is not TCP over IP, e.g. a pipe or internal additional address won.
+        data.add(absl::StrCat(Extensions::Common::ProxyProtocol::PROXY_PROTO_V1_SIGNATURE,
+                              Extensions::Common::ProxyProtocol::PROXY_PROTO_V1_UNKNOWN, "\r\n"));
+      }
     } else if (parent_.proxy_protocol_config_->version() ==
                envoy::config::core::v3::ProxyProtocolConfig::V2) {
       Extensions::Common::ProxyProtocol::generateV2LocalHeader(data);

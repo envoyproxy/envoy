@@ -8,4 +8,5 @@ explicit :ref:`health check address
 are unchanged. This behavior can be temporarily reverted by setting runtime guard
 ``envoy.reloadable_features.health_check_happy_eyeballs`` to ``false``. TCP health checks that send
 a PROXY protocol v1 header now send their first request once the connection is established, so the
-header carries the addresses of the connection that succeeded.
+header carries the addresses of the connection that succeeded, or ``UNKNOWN`` if that connection
+is not over IP.
