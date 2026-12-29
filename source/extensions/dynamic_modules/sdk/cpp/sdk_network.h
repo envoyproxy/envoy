@@ -102,7 +102,8 @@ public:
   virtual void write(std::string_view data, bool end_stream) = 0;
 
   /**
-   * Injects data into the read filter chain after this filter.
+   * Injects data into the read filter chain after this filter. This starts the later filters if
+   * they have not started yet.
    * @param data The bytes to inject.
    * @param end_stream Whether this is the final read-side data.
    */
@@ -115,7 +116,7 @@ public:
    */
   virtual void injectWriteData(std::string_view data, bool end_stream) = 0;
 
-  /** Resumes iteration after a previous Stop result. */
+  /** Resumes iteration after a previous Stop result from onNewConnection() or onRead(). */
   virtual void continueReading() = 0;
 
   /** Closes the connection using the supplied close behavior. */
@@ -373,10 +374,33 @@ class NetworkFilter {
 public:
   virtual ~NetworkFilter();
 
-  /** Called when a new TCP connection has been established. */
+  /**
+   * Called when a new TCP connection has been established.
+   * @return Stop to keep the later filters waiting. They start when the filter calls
+   * NetworkFilterHandle::continueReading() or NetworkFilterHandle::injectReadData(), or returns
+   * Continue from onRead(). They also start when an earlier filter continues with an empty buffer,
+   * for example after it consumed all the data, since onRead() is not called for an empty buffer
+   * before the end of the stream.
+   *
+   * A filter that waits for a decision returns Stop from onRead() until it has the decision. When
+   * the decision arrives outside onRead(), the filter then calls continueReading(), since Envoy
+   * does not call onRead() when the decision arrives. Such a filter is placed first in the chain. A
+   * later filter such as the TCP proxy can keep reads disabled at least until it starts, so
+   * onRead() may not be called while the later filters wait, and a decision that needs data from
+   * the connection may never come.
+   */
   virtual NetworkFilterStatus onNewConnection() = 0;
 
-  /** Called for downstream -> upstream data. */
+  /**
+   * Called for downstream -> upstream data.
+   * @return Continue to invoke the later filters, also when onNewConnection() returned Stop. After
+   * Stop, data from the connection that the filter leaves in the buffer stays there, and the next
+   * call sees it again, but there is no next call until more data or the end of the stream arrives,
+   * reads are enabled again, or an earlier filter continues or injects data. Outside onRead(),
+   * NetworkFilterHandle::continueReading() passes the data on without waiting. Envoy does not keep
+   * data that an earlier filter injected, so the filter copies what it needs of it before it
+   * returns Stop.
+   */
   virtual NetworkFilterStatus onRead(NetworkBuffer& data, bool end_stream) = 0;
 
   /** Called for upstream -> downstream data. */
