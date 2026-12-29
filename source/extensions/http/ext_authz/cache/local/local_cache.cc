@@ -302,8 +302,10 @@ LookupResult LocalAuthCacheSession::lookup(const RequestAttributes& attributes,
       }
       key.addPresent(*value);
       has_key_value |= !value->empty();
-      params.push_back(
-          absl::StrCat(Envoy::Http::Utility::PercentEncoding::urlEncode(name), "=", *value));
+      // The key keeps the raw value, but the query, path and headers of the check request are
+      // string fields, which must be valid UTF-8, as in the check request the filter builds.
+      params.push_back(absl::StrCat(Envoy::Http::Utility::PercentEncoding::urlEncode(name), "=",
+                                    MessageUtil::sanitizeUtf8String(*value)));
     }
     query = absl::StrJoin(params, "&");
     http.set_query(query);

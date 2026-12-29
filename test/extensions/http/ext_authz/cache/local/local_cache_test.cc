@@ -471,6 +471,32 @@ TEST_F(LocalAuthCacheTest, InvalidUtf8KeyHeaderIsSanitized) {
   }
 }
 
+// The query parameters of the key are sent in string fields, so they are sanitized too. The key
+// keeps the raw value, so values that sanitize to the same string don't share a decision.
+TEST_F(LocalAuthCacheTest, InvalidUtf8KeyQueryParamIsSanitized) {
+  const std::string sanitized = MessageUtil::sanitizeUtf8String("a\xff");
+  for (const bool as_bytes : {false, true}) {
+    initializeFilterConfig(as_bytes ? "encode_raw_headers: true\n" : "");
+    initializeCache("ttl: 10s\nmax_entries: 100\nkey_query_params: [\"user\"]\n");
+    headers_.setPath("/foo?user=a\xff");
+    LookupResult result = lookupAndInsert(makeResponse(CheckStatus::OK));
+    ASSERT_NE(result.request_to_send, nullptr);
+    const auto& http = result.request_to_send->attributes().request().http();
+    EXPECT_EQ(http.query(), absl::StrCat("user=", sanitized));
+    EXPECT_EQ(http.path(), absl::StrCat("/?user=", sanitized));
+    if (as_bytes) {
+      EXPECT_EQ(http.header_map().headers(0).raw_value(), http.path());
+    } else {
+      EXPECT_EQ(http.headers().at(":path"), http.path());
+    }
+    EXPECT_NE(http.query(), "user=a\xff");
+    EXPECT_TRUE(isHit());
+
+    headers_.setPath("/foo?user=a\xfe");
+    EXPECT_FALSE(isHit());
+  }
+}
+
 // As in the check request the filter builds, a key header the header matchers keep out is not
 // sent, but it stays part of the key.
 TEST_F(LocalAuthCacheTest, HeaderMatchersApplyToKeyHeaders) {
