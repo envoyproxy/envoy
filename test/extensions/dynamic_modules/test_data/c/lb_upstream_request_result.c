@@ -1,3 +1,4 @@
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -5,27 +6,34 @@
 #include "source/extensions/dynamic_modules/abi/abi.h"
 
 // Enables on_lb_config_upstream_request_result, unless its configuration is "no_enable", and
-// records the last result.
+// records the last result. A worker writes the record and the test thread reads it, so the hook
+// publishes it with a release store of the count and a reader loads the count first.
 
 static int config_marker = 0;
 static int enable_result = 0;
-static int result_count = 0;
+static atomic_int result_count = 0;
 static char last_host_address[64];
-static uint32_t last_response_code = 0;
-static uint64_t last_latency_ns = 0;
+static atomic_uint_least32_t last_response_code = 0;
+static atomic_uint_least64_t last_latency_ns = 0;
 
 int lb_upstream_request_result_enabled(void) { return enable_result; }
-int lb_upstream_request_result_count(void) { return result_count; }
+int lb_upstream_request_result_count(void) {
+  return atomic_load_explicit(&result_count, memory_order_acquire);
+}
 const char* lb_upstream_request_result_last_host_address(void) { return last_host_address; }
-uint32_t lb_upstream_request_result_last_response_code(void) { return last_response_code; }
-uint64_t lb_upstream_request_result_last_latency_ns(void) { return last_latency_ns; }
+uint32_t lb_upstream_request_result_last_response_code(void) {
+  return atomic_load_explicit(&last_response_code, memory_order_relaxed);
+}
+uint64_t lb_upstream_request_result_last_latency_ns(void) {
+  return atomic_load_explicit(&last_latency_ns, memory_order_relaxed);
+}
 
 void lb_upstream_request_result_reset(void) {
   enable_result = 0;
-  result_count = 0;
   last_host_address[0] = '\0';
-  last_response_code = 0;
-  last_latency_ns = 0;
+  atomic_store_explicit(&last_response_code, 0, memory_order_relaxed);
+  atomic_store_explicit(&last_latency_ns, 0, memory_order_relaxed);
+  atomic_store_explicit(&result_count, 0, memory_order_release);
 }
 
 envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program_init(void) {
@@ -66,9 +74,9 @@ void envoy_dynamic_module_on_lb_config_upstream_request_result(
   }
   memcpy(last_host_address, host_address.ptr, length);
   last_host_address[length] = '\0';
-  last_response_code = response_code;
-  last_latency_ns = latency_ns;
-  result_count++;
+  atomic_store_explicit(&last_response_code, response_code, memory_order_relaxed);
+  atomic_store_explicit(&last_latency_ns, latency_ns, memory_order_relaxed);
+  atomic_fetch_add_explicit(&result_count, 1, memory_order_release);
 }
 
 envoy_dynamic_module_type_lb_module_ptr

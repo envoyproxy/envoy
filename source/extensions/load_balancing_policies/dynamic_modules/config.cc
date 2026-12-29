@@ -33,7 +33,8 @@ public:
     if (!attach_host_lb_policy_data_) {
       return absl::OkStatus();
     }
-    // The hosts are shared with the workers, so their data is added only where nothing reads it.
+    // The hosts are shared with the workers, so their data is added only on the main thread, which
+    // keeps a composite that built this policy per worker from adding it under a running worker.
     if (!Thread::MainThread::isMainOrTestThread()) {
       IS_ENVOY_BUG("dynamic module load balancer host data must be attached on the main thread");
       return absl::OkStatus();
@@ -94,10 +95,9 @@ Factory::create(OptRef<const Upstream::LoadBalancerConfig> lb_config,
   ASSERT(typed_config != nullptr, "Invalid dynamic module load balancer config");
 
   // Host data must be added on the main thread before the cluster's hosts reach the workers. A
-  // cluster's own policy always initializes there. Subset builds its child inside every thread's
-  // load balancer, and a child cannot tell which policy built it, so no child attaches host data.
-  const bool attach_host_lb_policy_data =
-      typed_config->clusterPolicy() && typed_config->config()->receivesUpstreamRequestResults();
+  // cluster's own policy always initializes there, while subset builds its child inside every
+  // thread's load balancer, so only a cluster's own policy can enable the results.
+  const bool attach_host_lb_policy_data = typed_config->config()->receivesUpstreamRequestResults();
   return std::make_unique<ThreadAwareLb>(
       std::make_shared<LbFactory>(typed_config->config(), cluster_info.name()),
       typed_config->config(), priority_set, attach_host_lb_policy_data);

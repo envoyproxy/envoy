@@ -15333,13 +15333,15 @@ void envoy_dynamic_module_on_lb_config_server_initialized(
  * Runs inline on the thread that runs the request, which can be the main thread, and concurrently
  * on multiple threads, so it should be cheap, must not block, and must synchronize shared config
  * state. The module may call the metrics callbacks of the configuration from this hook. The other
- * configuration callbacks are for the main thread, so the module must not call them from this hook.
+ * configuration callbacks are for the main thread and refuse a call from a worker, so the module
+ * calls only the metrics callbacks from this hook.
  *
  * @param lb_config_envoy_ptr is the pointer to the DynamicModuleLbConfig.
  * @param lb_config_module_ptr is the pointer to the in-module load balancer config.
  * @param host_address is the current address of the host, in the form
- * envoy_dynamic_module_callback_lb_get_host_address returns. It is owned by Envoy and valid until
- * the end of this event hook.
+ * envoy_dynamic_module_callback_lb_get_host_address returns, so for a logical DNS host that
+ * re-resolved during the attempt it can differ from the address the attempt used. It is owned by
+ * Envoy and valid until the end of this event hook.
  * @param response_code is the status of the final response headers the host sent, as the codec
  * decoded them, so the 200 of a successful HTTP/2 or HTTP/3 upgrade arrives as 101. It is 0 when
  * the attempt ended before final response headers arrived.
