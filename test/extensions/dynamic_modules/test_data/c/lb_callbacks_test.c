@@ -271,6 +271,12 @@ bool envoy_dynamic_module_on_lb_choose_host(
         lb_envoy_ptr, context_envoy_ptr, 0, 0);
     (void)should_retry;
 
+    // Test should_select_another_healthy_host for the first healthy host.
+    bool should_retry_healthy =
+        envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
+            lb_envoy_ptr, context_envoy_ptr, 0, 0);
+    (void)should_retry_healthy;
+
     // Test override host.
     envoy_dynamic_module_type_envoy_buffer override_addr = {NULL, 0};
     bool strict = false;
