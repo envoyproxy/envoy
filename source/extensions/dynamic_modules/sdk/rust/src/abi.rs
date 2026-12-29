@@ -9529,7 +9529,11 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
-    /** Get the upstream remote address (backend).
+    /** Get the upstream remote address (backend), the remote address that the upstream connection
+ reached, as %UPSTREAM_REMOTE_ADDRESS% reads it. This can differ from the selected host's
+ address, which envoy_dynamic_module_callback_access_logger_get_attribute_string returns for
+ envoy_dynamic_module_type_attribute_id_UpstreamAddress, and it is absent when none was recorded,
+ as after a failed connect.
 
  @param logger_envoy_ptr is the pointer to the log context.
  @param address_out is the output buffer for the IP address string.
@@ -10157,11 +10161,14 @@ unsafe extern "C" {
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
 unsafe extern "C" {
-    /** Get a value from filter state by key.
+    /** Get a value from filter state by key. A bytes value, such as one that
+ envoy_dynamic_module_callback_http_set_filter_state_bytes sets, is returned as stored, and any
+ other object as its serialized string. An object that cannot be serialized reads false.
 
  @param logger_envoy_ptr is the pointer to the log context.
  @param key is the filter state key.
- @param result is the output buffer (serialized representation).
+ @param result is the output buffer (serialized representation), owned by Envoy and valid until
+ the log callback returns.
  @return true if value exists, false otherwise.*/
     pub fn envoy_dynamic_module_callback_access_logger_get_filter_state(
         logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
@@ -10252,8 +10259,8 @@ unsafe extern "C" {
     /** Get the trace ID from the active span.
 
  @param logger_envoy_ptr is the pointer to the log context.
- @param result is the output buffer.
- @return true if trace ID is available, false otherwise.*/
+ @param result is the output buffer, owned by Envoy and valid until the log callback returns.
+ @return true if the log has an active span with a non-empty trace ID, false otherwise.*/
     pub fn envoy_dynamic_module_callback_access_logger_get_trace_id(
         logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
         result: *mut envoy_dynamic_module_type_envoy_buffer,
@@ -10264,8 +10271,8 @@ unsafe extern "C" {
     /** Get the span ID from the active span.
 
  @param logger_envoy_ptr is the pointer to the log context.
- @param result is the output buffer.
- @return true if span ID is available, false otherwise.*/
+ @param result is the output buffer, owned by Envoy and valid until the log callback returns.
+ @return true if the log has an active span with a non-empty span ID, false otherwise.*/
     pub fn envoy_dynamic_module_callback_access_logger_get_span_id(
         logger_envoy_ptr: envoy_dynamic_module_type_access_logger_envoy_ptr,
         result: *mut envoy_dynamic_module_type_envoy_buffer,
