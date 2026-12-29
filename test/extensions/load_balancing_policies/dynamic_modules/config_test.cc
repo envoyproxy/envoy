@@ -458,24 +458,24 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigWithStructConfig) {
 // Factory::create Tests
 // =============================================================================
 
-TEST_F(DynamicModulesLoadBalancerConfigTest, EnableUpstreamRequestOutcomesAfterCreationFails) {
+TEST_F(DynamicModulesLoadBalancerConfigTest, EnableUpstreamRequestResultsAfterCreationFails) {
   NiceMock<Init::MockManager> cluster_init_manager;
   auto lb_config_or_error =
-      loadLbConfigWithClusterInit(cluster_init_manager, "lb_upstream_request_outcome");
+      loadLbConfigWithClusterInit(cluster_init_manager, "lb_upstream_request_result");
   ASSERT_OK(lb_config_or_error);
   DynamicModuleLbConfig* config = abiConfig(*lb_config_or_error.value());
-  EXPECT_TRUE(config->receivesUpstreamRequestOutcomes());
-  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_enable_upstream_request_outcomes(config));
+  EXPECT_TRUE(config->receivesUpstreamRequestResults());
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_enable_upstream_request_results(config));
 }
 
-TEST_F(DynamicModulesLoadBalancerConfigTest, EnableUpstreamRequestOutcomesWithoutHookFails) {
+TEST_F(DynamicModulesLoadBalancerConfigTest, EnableUpstreamRequestResultsWithoutHookFails) {
   auto module = newDynamicModule(testSharedObjectPath("lb_round_robin", "c"), false);
   ASSERT_OK(module);
   auto config = DynamicModuleLbConfig::create("test_lb", "", "test", std::move(module.value()),
                                               factory_context_.serverScope());
   ASSERT_OK(config);
-  EXPECT_FALSE(config.value()->enableUpstreamRequestOutcomes());
-  EXPECT_FALSE(config.value()->receivesUpstreamRequestOutcomes());
+  EXPECT_FALSE(config.value()->enableUpstreamRequestResults());
+  EXPECT_FALSE(config.value()->receivesUpstreamRequestResults());
 }
 
 TEST_F(DynamicModulesLoadBalancerConfigTest, CreateThreadAwareLoadBalancer) {
@@ -599,42 +599,40 @@ protected:
   std::shared_ptr<NiceMock<Upstream::MockHost>> host3_;
 };
 
-TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestOutcomesReachTheModule) {
-  auto module = newDynamicModule(testSharedObjectPath("lb_upstream_request_outcome", "c"), true);
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsReachTheModule) {
+  auto module = newDynamicModule(testSharedObjectPath("lb_upstream_request_result", "c"), true);
   ASSERT_OK(module);
-  auto& outcome_module = *module.value();
-  outcome_module.getFunctionPointer<void (*)()>("lb_upstream_request_outcome_reset").value()();
-  auto outcome_count =
-      outcome_module.getFunctionPointer<int (*)()>("lb_upstream_request_outcome_count").value();
+  auto& result_module = *module.value();
+  result_module.getFunctionPointer<void (*)()>("lb_upstream_request_result_reset").value()();
+  auto result_count =
+      result_module.getFunctionPointer<int (*)()>("lb_upstream_request_result_count").value();
   auto last_host_address =
-      outcome_module
-          .getFunctionPointer<const char* (*)()>("lb_upstream_request_outcome_last_host_address")
+      result_module
+          .getFunctionPointer<const char* (*)()>("lb_upstream_request_result_last_host_address")
           .value();
   auto last_response_code =
-      outcome_module
-          .getFunctionPointer<uint32_t (*)()>("lb_upstream_request_outcome_last_response_code")
+      result_module
+          .getFunctionPointer<uint32_t (*)()>("lb_upstream_request_result_last_response_code")
           .value();
   auto last_latency_ns =
-      outcome_module
-          .getFunctionPointer<uint64_t (*)()>("lb_upstream_request_outcome_last_latency_ns")
+      result_module.getFunctionPointer<uint64_t (*)()>("lb_upstream_request_result_last_latency_ns")
           .value();
 
-  auto thread_aware_lb =
-      createThreadAwareLb("lb_upstream_request_outcome", /*cluster_policy=*/true);
+  auto thread_aware_lb = createThreadAwareLb("lb_upstream_request_result", /*cluster_policy=*/true);
   EXPECT_EQ(
-      1, outcome_module.getFunctionPointer<int (*)()>("lb_upstream_request_outcome_enable_result")
-             .value()());
+      1,
+      result_module.getFunctionPointer<int (*)()>("lb_upstream_request_result_enabled").value()());
 
   Upstream::HostUtility::reportUpstreamRequestResult(*host2_,
-                                                      {200, std::chrono::microseconds(1500)});
-  EXPECT_EQ(1, outcome_count());
+                                                     {200, std::chrono::microseconds(1500)});
+  EXPECT_EQ(1, result_count());
   EXPECT_EQ("10.0.0.2:8080", std::string(last_host_address()));
   EXPECT_EQ(200, last_response_code());
   EXPECT_EQ(1500000, last_latency_ns());
 
-  Upstream::HostUtility::reportUpstreamRequestResult(
-      *host1_, {std::nullopt, std::chrono::milliseconds(30)});
-  EXPECT_EQ(2, outcome_count());
+  Upstream::HostUtility::reportUpstreamRequestResult(*host1_,
+                                                     {std::nullopt, std::chrono::milliseconds(30)});
+  EXPECT_EQ(2, result_count());
   EXPECT_EQ("10.0.0.1:8080", std::string(last_host_address()));
   EXPECT_EQ(0, last_response_code());
   EXPECT_EQ(30000000, last_latency_ns());
@@ -648,7 +646,7 @@ TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestOutcomesReachTheModule) {
   priority_set_.runUpdateCallbacks(0, {host4}, {});
   EXPECT_EQ(1U, host4->lbPolicyDataCount());
   Upstream::HostUtility::reportUpstreamRequestResult(*host4, {204, std::chrono::milliseconds(1)});
-  EXPECT_EQ(3, outcome_count());
+  EXPECT_EQ(3, result_count());
   EXPECT_EQ("10.0.0.4:8080", std::string(last_host_address()));
 
   // The host's own reference keeps the module config alive, so a host still reports after the
@@ -656,15 +654,15 @@ TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestOutcomesReachTheModule) {
   thread_aware_lb.reset();
   lb_configs_.clear();
   Upstream::HostUtility::reportUpstreamRequestResult(*host4, {503, std::chrono::milliseconds(2)});
-  EXPECT_EQ(4, outcome_count());
+  EXPECT_EQ(4, result_count());
   EXPECT_EQ(503, last_response_code());
 }
 
 // A module that exports the hook without enabling it, as every Rust SDK module can, gets no host
 // data.
-TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestOutcomesNeedEnabling) {
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsNeedEnabling) {
   auto thread_aware_lb =
-      createThreadAwareLb("lb_upstream_request_outcome", /*cluster_policy=*/true, "no_enable");
+      createThreadAwareLb("lb_upstream_request_result", /*cluster_policy=*/true, "no_enable");
 
   auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
   priority_set_.runUpdateCallbacks(0, {host4}, {});
@@ -673,14 +671,14 @@ TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestOutcomesNeedEnabling) {
 }
 
 // A composite policy such as subset builds its child inside every thread's load balancer, after
-// the hosts reached the workers, so a child cannot enable the outcomes and attaches no host data.
-TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestOutcomesOnlyForTheClusterPolicy) {
-  auto module = newDynamicModule(testSharedObjectPath("lb_upstream_request_outcome", "c"), true);
+// the hosts reached the workers, so a child cannot enable the results and attaches no host data.
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsOnlyForTheClusterPolicy) {
+  auto module = newDynamicModule(testSharedObjectPath("lb_upstream_request_result", "c"), true);
   ASSERT_OK(module);
   auto thread_aware_lb =
-      createThreadAwareLb("lb_upstream_request_outcome", /*cluster_policy=*/false);
+      createThreadAwareLb("lb_upstream_request_result", /*cluster_policy=*/false);
   EXPECT_EQ(0, module.value()
-                   ->getFunctionPointer<int (*)()>("lb_upstream_request_outcome_enable_result")
+                   ->getFunctionPointer<int (*)()>("lb_upstream_request_result_enabled")
                    .value()());
 
   auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();

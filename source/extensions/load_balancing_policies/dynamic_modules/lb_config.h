@@ -47,8 +47,8 @@ using OnLbConfigHttpCalloutDoneType =
 using OnLbConfigTimerFiredType = decltype(&envoy_dynamic_module_on_lb_config_timer_fired);
 using OnLbConfigServerInitializedType =
     decltype(&envoy_dynamic_module_on_lb_config_server_initialized);
-using OnLbConfigUpstreamRequestOutcomeType =
-    decltype(&envoy_dynamic_module_on_lb_config_upstream_request_outcome);
+using OnLbConfigUpstreamRequestResultType =
+    decltype(&envoy_dynamic_module_on_lb_config_upstream_request_result);
 
 /**
  * Configuration for a dynamic module load balancer. This holds the loaded dynamic module and
@@ -90,16 +90,16 @@ public:
   OnLbConfigHttpCalloutDoneType on_http_callout_done_ = nullptr;
   OnLbConfigTimerFiredType on_timer_fired_ = nullptr;
   OnLbConfigServerInitializedType on_server_initialized_ = nullptr;
-  OnLbConfigUpstreamRequestOutcomeType on_upstream_request_outcome_ = nullptr;
+  OnLbConfigUpstreamRequestResultType on_upstream_request_result_ = nullptr;
 
   // The in-module configuration pointer.
   envoy_dynamic_module_type_lb_config_module_ptr in_module_config_{nullptr};
 
-  // Enables upstream request outcomes for the module. Only valid during on_lb_config_new of a
+  // Enables upstream request results for the module. Only valid during on_lb_config_new of a
   // cluster's own policy, since the load balancer reads it when it attaches its host data.
-  bool enableUpstreamRequestOutcomes();
-  // True once the module enabled upstream request outcomes.
-  bool receivesUpstreamRequestOutcomes() const { return receives_upstream_request_outcomes_; }
+  bool enableUpstreamRequestResults();
+  // True once the module enabled upstream request results.
+  bool receivesUpstreamRequestResults() const { return receives_upstream_request_results_; }
 
   // Main-thread HTTP callout and timer support.
   void setMainThreadState(TypedDynamicModuleLbConfig* main_thread_state) {
@@ -141,10 +141,10 @@ private:
 
   // Dereferenced only on the main thread, where the owner is alive.
   TypedDynamicModuleLbConfig* main_thread_state_ = nullptr;
-  bool receives_upstream_request_outcomes_ = false;
-  // Set once on_lb_config_new returns, after which upstream request outcomes can no longer be
+  bool receives_upstream_request_results_ = false;
+  // Set once on_lb_config_new returns, after which upstream request results can no longer be
   // enabled.
-  bool upstream_request_outcomes_frozen_ = false;
+  bool upstream_request_results_frozen_ = false;
 };
 
 /**

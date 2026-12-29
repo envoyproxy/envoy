@@ -90,7 +90,7 @@ Factory::create(OptRef<const Upstream::LoadBalancerConfig> lb_config,
   // cluster's own policy always initializes there. Subset builds its child inside every thread's
   // load balancer, and a child cannot tell which policy built it, so no child attaches host data.
   const bool attach_host_lb_policy_data =
-      typed_config->clusterPolicy() && typed_config->config()->receivesUpstreamRequestOutcomes();
+      typed_config->clusterPolicy() && typed_config->config()->receivesUpstreamRequestResults();
   return std::make_unique<ThreadAwareLb>(
       std::make_shared<LbFactory>(typed_config->config(), cluster_info.name()),
       typed_config->config(), priority_set, attach_host_lb_policy_data);

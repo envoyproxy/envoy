@@ -13,7 +13,7 @@ namespace LoadBalancingPolicies {
 namespace DynamicModules {
 
 /**
- * Delivers the upstream request outcomes of its host to the dynamic module load balancer config
+ * Delivers the upstream request results of its host to the dynamic module load balancer config
  * that enabled them.
  */
 class DynamicModuleHostLbPolicyData : public Upstream::HostLbPolicyData {

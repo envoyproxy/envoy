@@ -12,10 +12,10 @@ void DynamicModuleHostLbPolicyData::onUpstreamRequestResult(
   // A logical DNS host replaces its address on re-resolution, so hold it for the call.
   const Network::Address::InstanceConstSharedPtr address = host_.address();
   const absl::string_view address_str = address->asStringView();
-  config_->on_upstream_request_outcome_(config_.get(), config_->in_module_config_,
-                                        {address_str.data(), address_str.size()},
-                                        static_cast<uint32_t>(result.response_code.value_or(0)),
-                                        static_cast<uint64_t>(result.latency.count()));
+  config_->on_upstream_request_result_(config_.get(), config_->in_module_config_,
+                                       {address_str.data(), address_str.size()},
+                                       static_cast<uint32_t>(result.response_code.value_or(0)),
+                                       static_cast<uint64_t>(result.latency.count()));
 }
 
 DynamicModuleLoadBalancer::DynamicModuleLoadBalancer(DynamicModuleLbConfigSharedPtr config,

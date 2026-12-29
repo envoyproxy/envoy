@@ -57,8 +57,8 @@ DynamicModuleLbConfig::create(const std::string& lb_policy_name, const std::stri
                           on_timer_fired_);
   RESOLVE_OPTIONAL_SYMBOL("envoy_dynamic_module_on_lb_config_server_initialized",
                           OnLbConfigServerInitializedType, on_server_initialized_);
-  RESOLVE_OPTIONAL_SYMBOL("envoy_dynamic_module_on_lb_config_upstream_request_outcome",
-                          OnLbConfigUpstreamRequestOutcomeType, on_upstream_request_outcome_);
+  RESOLVE_OPTIONAL_SYMBOL("envoy_dynamic_module_on_lb_config_upstream_request_result",
+                          OnLbConfigUpstreamRequestResultType, on_upstream_request_result_);
 
 #undef RESOLVE_OPTIONAL_SYMBOL
 
@@ -77,7 +77,7 @@ absl::Status DynamicModuleLbConfig::initializeInModuleConfig() {
   }
 
   stat_creation_frozen_ = true;
-  upstream_request_outcomes_frozen_ = true;
+  upstream_request_results_frozen_ = true;
   return absl::OkStatus();
 }
 
@@ -140,14 +140,14 @@ bool DynamicModuleLbConfig::signalInitComplete() {
   return main_thread_state_->signalInitComplete();
 }
 
-bool DynamicModuleLbConfig::enableUpstreamRequestOutcomes() {
+bool DynamicModuleLbConfig::enableUpstreamRequestResults() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
   // A child of another policy gets no host data, so it would never get a report.
-  if (upstream_request_outcomes_frozen_ || on_upstream_request_outcome_ == nullptr ||
+  if (upstream_request_results_frozen_ || on_upstream_request_result_ == nullptr ||
       main_thread_state_ == nullptr || !main_thread_state_->clusterPolicy()) {
     return false;
   }
-  receives_upstream_request_outcomes_ = true;
+  receives_upstream_request_results_ = true;
   return true;
 }
 

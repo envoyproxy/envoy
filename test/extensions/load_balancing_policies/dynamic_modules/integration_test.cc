@@ -128,25 +128,25 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, DynamicModulesLbIntegrationTest,
                          testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
                          TestUtility::ipTestParamsToString);
 
-// The router reports each attempt to a module that enabled upstream request outcomes as its
+// The router reports each attempt to a module that enabled upstream request results as its
 // cluster's own policy.
-TEST_P(DynamicModulesLbIntegrationTest, UpstreamRequestOutcomeReachesTheModule) {
+TEST_P(DynamicModulesLbIntegrationTest, UpstreamRequestResultReachesTheModule) {
   // The server loads the same shared object, so these read the counters it writes.
   auto module = Extensions::DynamicModules::newDynamicModule(
-      Extensions::DynamicModules::testSharedObjectPath("lb_upstream_request_outcome", "c"), true);
+      Extensions::DynamicModules::testSharedObjectPath("lb_upstream_request_result", "c"), true);
   ASSERT_TRUE(module.ok());
-  module.value()->getFunctionPointer<void (*)()>("lb_upstream_request_outcome_reset").value()();
+  module.value()->getFunctionPointer<void (*)()>("lb_upstream_request_result_reset").value()();
 
-  initializeWithLbModule("lb_upstream_request_outcome");
+  initializeWithLbModule("lb_upstream_request_result");
   verifyTrafficRoutes();
 
   EXPECT_EQ(
       1,
-      module.value()->getFunctionPointer<int (*)()>("lb_upstream_request_outcome_count").value()());
-  EXPECT_EQ(200, module.value()
-                     ->getFunctionPointer<uint32_t (*)()>(
-                         "lb_upstream_request_outcome_last_response_code")
-                     .value()());
+      module.value()->getFunctionPointer<int (*)()>("lb_upstream_request_result_count").value()());
+  EXPECT_EQ(
+      200, module.value()
+               ->getFunctionPointer<uint32_t (*)()>("lb_upstream_request_result_last_response_code")
+               .value()());
 }
 
 // Verify that on_server_initialized and on_timer_fired fire during server startup.

@@ -4,25 +4,25 @@
 
 #include "source/extensions/dynamic_modules/abi/abi.h"
 
-// Enables on_lb_config_upstream_request_outcome, unless its configuration is "no_enable", and
-// records the last outcome.
+// Enables on_lb_config_upstream_request_result, unless its configuration is "no_enable", and
+// records the last result.
 
 static int config_marker = 0;
 static int enable_result = 0;
-static int outcome_count = 0;
+static int result_count = 0;
 static char last_host_address[64];
 static uint32_t last_response_code = 0;
 static uint64_t last_latency_ns = 0;
 
-int lb_upstream_request_outcome_enable_result(void) { return enable_result; }
-int lb_upstream_request_outcome_count(void) { return outcome_count; }
-const char* lb_upstream_request_outcome_last_host_address(void) { return last_host_address; }
-uint32_t lb_upstream_request_outcome_last_response_code(void) { return last_response_code; }
-uint64_t lb_upstream_request_outcome_last_latency_ns(void) { return last_latency_ns; }
+int lb_upstream_request_result_enabled(void) { return enable_result; }
+int lb_upstream_request_result_count(void) { return result_count; }
+const char* lb_upstream_request_result_last_host_address(void) { return last_host_address; }
+uint32_t lb_upstream_request_result_last_response_code(void) { return last_response_code; }
+uint64_t lb_upstream_request_result_last_latency_ns(void) { return last_latency_ns; }
 
-void lb_upstream_request_outcome_reset(void) {
+void lb_upstream_request_result_reset(void) {
   enable_result = 0;
-  outcome_count = 0;
+  result_count = 0;
   last_host_address[0] = '\0';
   last_response_code = 0;
   last_latency_ns = 0;
@@ -41,7 +41,7 @@ envoy_dynamic_module_type_lb_config_module_ptr envoy_dynamic_module_on_lb_config
     return &config_marker;
   }
   enable_result =
-      envoy_dynamic_module_callback_lb_config_enable_upstream_request_outcomes(
+      envoy_dynamic_module_callback_lb_config_enable_upstream_request_results(
           lb_config_envoy_ptr)
           ? 1
           : 0;
@@ -53,7 +53,7 @@ void envoy_dynamic_module_on_lb_config_destroy(
   (void)config_module_ptr;
 }
 
-void envoy_dynamic_module_on_lb_config_upstream_request_outcome(
+void envoy_dynamic_module_on_lb_config_upstream_request_result(
     envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr,
     envoy_dynamic_module_type_lb_config_module_ptr lb_config_module_ptr,
     envoy_dynamic_module_type_envoy_buffer host_address, uint32_t response_code,
@@ -68,7 +68,7 @@ void envoy_dynamic_module_on_lb_config_upstream_request_outcome(
   last_host_address[length] = '\0';
   last_response_code = response_code;
   last_latency_ns = latency_ns;
-  outcome_count++;
+  result_count++;
 }
 
 envoy_dynamic_module_type_lb_module_ptr
