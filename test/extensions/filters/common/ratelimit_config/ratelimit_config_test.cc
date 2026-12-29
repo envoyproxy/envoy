@@ -2366,7 +2366,7 @@ public:
   absl::StatusOr<Envoy::RateLimit::DescriptorProducerPtr>
   createDescriptorProducerFromProto(const Protobuf::Message& message,
                                     Server::Configuration::CommonFactoryContext&) override {
-    const auto& config = dynamic_cast<const Protobuf::Struct&>(message);
+    const auto& config = Protobuf::DynamicCastMessage<Protobuf::Struct>(message);
     auto it = config.fields().find("key");
     if (it != config.fields().end() && config.fields().contains("values")) {
       std::vector<Envoy::RateLimit::DescriptorEntries> parsed_tuples;
