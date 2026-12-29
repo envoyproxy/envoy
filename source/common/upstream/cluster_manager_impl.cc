@@ -501,6 +501,9 @@ ClusterManagerImpl::initialize(const envoy::config::bootstrap::v3::Bootstrap& bo
   }
 
   const auto& dyn_resources = bootstrap.dynamic_resources();
+  if (dyn_resources.has_cds_default_resources() && !dyn_resources.has_cds_config()) {
+    return absl::InvalidArgumentError("cds_default_resources requires cds_config to be set.");
+  }
   // We can now potentially create the CDS API once the backing cluster exists.
   if (dyn_resources.has_cds_config() || !dyn_resources.cds_resources_locator().empty()) {
     std::unique_ptr<xds::core::v3::ResourceLocator> cds_resources_locator;
@@ -518,6 +521,9 @@ ClusterManagerImpl::initialize(const envoy::config::bootstrap::v3::Bootstrap& bo
     const bool support_multi_ads_sources =
         bootstrap.has_default_config_source() || !bootstrap.config_sources().empty();
     auto cds_or_error = factory_.createCds(dyn_resources.cds_config(), cds_resources_locator.get(),
+                                           dyn_resources.has_cds_default_resources()
+                                               ? &dyn_resources.cds_default_resources()
+                                               : nullptr,
                                            *this, support_multi_ads_sources);
     RETURN_IF_NOT_OK_REF(cds_or_error.status())
     cds_api_ = std::move(*cds_or_error);
@@ -2644,12 +2650,14 @@ ProdClusterManagerFactory::clusterFromProto(const envoy::config::cluster::v3::Cl
                                         added_via_api, makeOptRef(dns_resolver_cache_));
 }
 
-absl::StatusOr<CdsApiPtr>
-ProdClusterManagerFactory::createCds(const envoy::config::core::v3::ConfigSource& cds_config,
-                                     const xds::core::v3::ResourceLocator* cds_resources_locator,
-                                     ClusterManager& cm, bool support_multi_ads_sources) {
+absl::StatusOr<CdsApiPtr> ProdClusterManagerFactory::createCds(
+    const envoy::config::core::v3::ConfigSource& cds_config,
+    const xds::core::v3::ResourceLocator* cds_resources_locator,
+    const envoy::config::core::v3::ResourceCollection* cds_default_resources, ClusterManager& cm,
+    bool support_multi_ads_sources) {
   // TODO(htuch): Differentiate static vs. dynamic validation visitors.
-  return CdsApiImpl::create(cds_config, cds_resources_locator, cm, *stats_.rootScope(),
+  return CdsApiImpl::create(cds_config, cds_resources_locator, cds_default_resources, cm,
+                            *stats_.rootScope(),
                             context_.messageValidationContext().dynamicValidationVisitor(),
                             context_, support_multi_ads_sources);
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "envoy/common/random_generator.h"
@@ -111,9 +112,14 @@ public:
     return std::make_pair(result.first, ThreadAwareLoadBalancerPtr(result.second));
   }
 
-  absl::StatusOr<CdsApiPtr> createCds(const envoy::config::core::v3::ConfigSource&,
-                                      const xds::core::v3::ResourceLocator*, ClusterManager&,
-                                      bool) override {
+  absl::StatusOr<CdsApiPtr>
+  createCds(const envoy::config::core::v3::ConfigSource&, const xds::core::v3::ResourceLocator*,
+            const envoy::config::core::v3::ResourceCollection* cds_default_resources,
+            ClusterManager&, bool) override {
+    last_cds_default_resources_.reset();
+    if (cds_default_resources != nullptr) {
+      last_cds_default_resources_ = *cds_default_resources;
+    }
     return CdsApiPtr{createCds_()};
   }
 
@@ -138,6 +144,8 @@ public:
                Outlier::EventLoggerSharedPtr outlier_event_logger, bool added_via_api));
   MOCK_METHOD(CdsApi*, createCds_, ());
 
+  // The cds_default_resources passed to the last createCds() call, if any.
+  std::optional<envoy::config::core::v3::ResourceCollection> last_cds_default_resources_;
   NiceMock<Server::Configuration::MockServerFactoryContext> server_context_;
   Stats::TestUtil::TestStore& stats_ = server_context_.store_;
   NiceMock<ThreadLocal::MockInstance>& tls_ = server_context_.thread_local_;

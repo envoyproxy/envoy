@@ -30,9 +30,11 @@ public:
 
   // Delegates to ProdClusterManagerFactory::createCds, but discards the result and returns nullptr
   // unconditionally.
-  absl::StatusOr<CdsApiPtr> createCds(const envoy::config::core::v3::ConfigSource& cds_config,
-                                      const xds::core::v3::ResourceLocator* cds_resources_locator,
-                                      ClusterManager& cm, bool support_multi_ads_sources) override;
+  absl::StatusOr<CdsApiPtr>
+  createCds(const envoy::config::core::v3::ConfigSource& cds_config,
+            const xds::core::v3::ResourceLocator* cds_resources_locator,
+            const envoy::config::core::v3::ResourceCollection* cds_default_resources,
+            ClusterManager& cm, bool support_multi_ads_sources) override;
 };
 
 /**

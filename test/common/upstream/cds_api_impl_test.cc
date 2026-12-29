@@ -24,6 +24,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "xds/core/v3/resource_locator.pb.h"
 
 using ::Envoy::StatusHelpers::IsOk;
 using testing::_;
@@ -67,13 +68,32 @@ protected:
 
   void setup(bool support_multi_ads_sources = false) {
     envoy::config::core::v3::ConfigSource cds_config;
-    cds_ = *CdsApiImpl::create(cds_config, nullptr, cm_, *scope_.rootScope(), validation_visitor_,
-                               server_factory_context_, support_multi_ads_sources);
+    cds_ = *CdsApiImpl::create(cds_config, nullptr, nullptr, cm_, *scope_.rootScope(),
+                               validation_visitor_, server_factory_context_,
+                               support_multi_ads_sources);
     cds_->setInitializedCb([this]() -> void { initialized_.ready(); });
 
     EXPECT_CALL(*cm_.subscription_factory_.subscription_, start(_));
     cds_->initialize();
     cds_callbacks_ = cm_.subscription_factory_.callbacks_;
+  }
+
+  static envoy::config::core::v3::ConfigSource deltaCdsConfig() {
+    envoy::config::core::v3::ConfigSource cds_config;
+    cds_config.mutable_api_config_source()->set_api_type(
+        envoy::config::core::v3::ApiConfigSource::DELTA_GRPC);
+    return cds_config;
+  }
+
+  absl::StatusOr<CdsApiPtr> createWithDefaultResources(
+      const std::string& default_resources_yaml,
+      const envoy::config::core::v3::ConfigSource& cds_config = deltaCdsConfig(),
+      const xds::core::v3::ResourceLocator* cds_resources_locator = nullptr) {
+    envoy::config::core::v3::ResourceCollection default_resources;
+    TestUtility::loadFromYaml(default_resources_yaml, default_resources);
+    return CdsApiImpl::create(cds_config, cds_resources_locator, &default_resources, cm_,
+                              *scope_.rootScope(), validation_visitor_, server_factory_context_,
+                              false);
   }
 
   void expectAdd(const std::string& cluster_name, const std::string& version = std::string("")) {
@@ -558,6 +578,229 @@ TEST_F(CdsApiImplTest, SotwTrackingEnabledAtRuntimeRemovesPreviouslyReceivedClus
   EXPECT_CALL(cm_, clusters()).Times(0);
   EXPECT_CALL(cm_, removeCluster("sotw_cluster_1", false));
   EXPECT_OK(cds_callbacks_->onConfigUpdate(sotwUpdate("1", {"sotw_cluster_2"}), "1"));
+}
+
+TEST_F(CdsApiImplTest, UnsetDefaultResourcesStartsWithNoResources) {
+  envoy::config::core::v3::ConfigSource cds_config;
+  cds_ = *CdsApiImpl::create(cds_config, nullptr, nullptr, cm_, *scope_.rootScope(),
+                             validation_visitor_, server_factory_context_, false);
+  EXPECT_CALL(*cm_.subscription_factory_.subscription_, accept(_)).Times(0);
+  EXPECT_CALL(*cm_.subscription_factory_.subscription_, start(testing::IsEmpty()));
+  cds_->initialize();
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesIndividualResources) {
+  auto cds_or = createWithDefaultResources(R"EOF(
+individual_resources: ["cluster_1", "cluster_2"]
+)EOF");
+  ASSERT_THAT(cds_or, IsOk());
+  cds_ = std::move(*cds_or);
+  EXPECT_CALL(*cm_.subscription_factory_.subscription_, accept(_)).Times(0);
+  EXPECT_CALL(*cm_.subscription_factory_.subscription_,
+              start(testing::UnorderedElementsAre("cluster_1", "cluster_2")));
+  cds_->initialize();
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesGlobCollection) {
+  auto cds_or = createWithDefaultResources(R"EOF(
+individual_resources: ["cluster_1"]
+collection_resources: ["foo/*"]
+)EOF");
+  ASSERT_THAT(cds_or, IsOk());
+  cds_ = std::move(*cds_or);
+  EXPECT_CALL(*cm_.subscription_factory_.subscription_, accept(_)).Times(0);
+  EXPECT_CALL(*cm_.subscription_factory_.subscription_,
+              start(testing::UnorderedElementsAre("cluster_1", "foo/*")));
+  cds_->initialize();
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesWildcardSentVerbatim) {
+  auto cds_or = createWithDefaultResources(R"EOF(
+collection_resources: ["*"]
+)EOF");
+  ASSERT_THAT(cds_or, IsOk());
+  cds_ = std::move(*cds_or);
+  EXPECT_CALL(*cm_.subscription_factory_.subscription_, accept(_)).Times(0);
+  EXPECT_CALL(*cm_.subscription_factory_.subscription_, start(testing::ElementsAre("*")));
+  cds_->initialize();
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesDeltaAdsAccepted) {
+  server_factory_context_.bootstrap_.mutable_dynamic_resources()
+      ->mutable_ads_config()
+      ->set_api_type(envoy::config::core::v3::ApiConfigSource::DELTA_GRPC);
+  envoy::config::core::v3::ConfigSource cds_config;
+  cds_config.mutable_ads();
+  auto cds_or = createWithDefaultResources(R"EOF(
+individual_resources: ["cluster_1"]
+)EOF",
+                                           cds_config);
+  ASSERT_THAT(cds_or, IsOk());
+  cds_ = std::move(*cds_or);
+  EXPECT_CALL(*cm_.subscription_factory_.subscription_, accept(_)).Times(0);
+  EXPECT_CALL(*cm_.subscription_factory_.subscription_,
+              start(testing::UnorderedElementsAre("cluster_1")));
+  cds_->initialize();
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesDeliverNamedClusters) {
+  auto cds_or = createWithDefaultResources(R"EOF(
+individual_resources: ["cluster_1"]
+)EOF");
+  ASSERT_THAT(cds_or, IsOk());
+  cds_ = std::move(*cds_or);
+  cds_->setInitializedCb([this]() -> void { initialized_.ready(); });
+  EXPECT_CALL(*cm_.subscription_factory_.subscription_,
+              start(testing::UnorderedElementsAre("cluster_1")));
+  cds_->initialize();
+
+  expectAdd("cluster_1", "0");
+  EXPECT_CALL(initialized_, ready());
+  Protobuf::RepeatedPtrField<std::string> removed;
+  EXPECT_OK(cm_.subscription_factory_.callbacks_->onConfigUpdate(sotwUpdate("0", {"cluster_1"}),
+                                                                 removed, "0"));
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesRejectEmptyCollection) {
+  EXPECT_THAT(createWithDefaultResources("{}").status().message(),
+              testing::HasSubstr("cds: invalid cds_default_resources: at least one of "
+                                 "individual_resources or collection_resources must be non-empty"));
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesRejectWildcardWithOtherResources) {
+  EXPECT_THAT(createWithDefaultResources(R"EOF(
+individual_resources: ["cluster_1"]
+collection_resources: ["*"]
+)EOF")
+                  .status()
+                  .message(),
+              testing::HasSubstr("'*' must be the only entry"));
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesRejectListCollection) {
+  EXPECT_THAT(createWithDefaultResources(R"EOF(
+collection_resources: ["foo"]
+)EOF")
+                  .status()
+                  .message(),
+              testing::HasSubstr("is a list collection"));
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesRejectEmptyGlobPrefix) {
+  EXPECT_THAT(createWithDefaultResources(R"EOF(
+collection_resources: ["/*"]
+)EOF")
+                  .status()
+                  .message(),
+              testing::HasSubstr("must have a non-empty prefix"));
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesRejectResourcesLocator) {
+  xds::core::v3::ResourceLocator locator;
+  EXPECT_THAT(createWithDefaultResources(R"EOF(
+individual_resources: ["cluster_1"]
+)EOF",
+                                         deltaCdsConfig(), &locator)
+                  .status()
+                  .message(),
+              testing::HasSubstr("cds_resources_locator must not be set"));
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesRejectSotwGrpcConfig) {
+  envoy::config::core::v3::ConfigSource cds_config;
+  cds_config.mutable_api_config_source()->set_api_type(
+      envoy::config::core::v3::ApiConfigSource::GRPC);
+  EXPECT_THAT(createWithDefaultResources(R"EOF(
+individual_resources: ["cluster_1"]
+)EOF",
+                                         cds_config)
+                  .status()
+                  .message(),
+              testing::HasSubstr("only 'DELTA_GRPC' or 'ADS'"));
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesRejectRestConfig) {
+  envoy::config::core::v3::ConfigSource cds_config;
+  cds_config.mutable_api_config_source()->set_api_type(
+      envoy::config::core::v3::ApiConfigSource::REST);
+  EXPECT_THAT(createWithDefaultResources(R"EOF(
+individual_resources: ["cluster_1"]
+)EOF",
+                                         cds_config)
+                  .status()
+                  .message(),
+              testing::HasSubstr("only 'DELTA_GRPC' or 'ADS'"));
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesRejectAdsWithoutBootstrapAdsConfig) {
+  envoy::config::core::v3::ConfigSource cds_config;
+  cds_config.mutable_ads();
+  EXPECT_THAT(createWithDefaultResources(R"EOF(
+individual_resources: ["cluster_1"]
+)EOF",
+                                         cds_config)
+                  .status()
+                  .message(),
+              testing::HasSubstr("no ads_config is configured in bootstrap"));
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesRejectSotwAdsConfig) {
+  server_factory_context_.bootstrap_.mutable_dynamic_resources()
+      ->mutable_ads_config()
+      ->set_api_type(envoy::config::core::v3::ApiConfigSource::GRPC);
+  envoy::config::core::v3::ConfigSource cds_config;
+  cds_config.mutable_ads();
+  EXPECT_THAT(createWithDefaultResources(R"EOF(
+individual_resources: ["cluster_1"]
+)EOF",
+                                         cds_config)
+                  .status()
+                  .message(),
+              testing::HasSubstr("ADS must use DELTA_GRPC api_type"));
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesRejectPathConfig) {
+  envoy::config::core::v3::ConfigSource cds_config;
+  cds_config.set_path("/tmp/cds.yaml");
+  EXPECT_THAT(createWithDefaultResources(R"EOF(
+individual_resources: ["cluster_1"]
+)EOF",
+                                         cds_config)
+                  .status()
+                  .message(),
+              testing::HasSubstr("only 'DELTA_GRPC' or 'ADS'"));
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesRejectPathConfigSource) {
+  envoy::config::core::v3::ConfigSource cds_config;
+  cds_config.mutable_path_config_source()->set_path("/tmp/cds.yaml");
+  EXPECT_THAT(createWithDefaultResources(R"EOF(
+individual_resources: ["cluster_1"]
+)EOF",
+                                         cds_config)
+                  .status()
+                  .message(),
+              testing::HasSubstr("only 'DELTA_GRPC' or 'ADS'"));
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesRejectXdstpIndividualResource) {
+  EXPECT_THAT(createWithDefaultResources(R"EOF(
+individual_resources: ["xdstp://test/envoy.config.cluster.v3.Cluster/foo"]
+)EOF")
+                  .status()
+                  .message(),
+              testing::HasSubstr("xdstp:// resource name "
+                                 "'xdstp://test/envoy.config.cluster.v3.Cluster/foo' is not "
+                                 "supported yet"));
+}
+
+TEST_F(CdsApiImplTest, DefaultResourcesRejectXdstpCollectionResource) {
+  EXPECT_THAT(createWithDefaultResources(R"EOF(
+collection_resources: ["xdstp://test/envoy.config.cluster.v3.Cluster/foo/*"]
+)EOF")
+                  .status()
+                  .message(),
+              testing::HasSubstr("is not supported yet"));
 }
 
 } // namespace
