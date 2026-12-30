@@ -2191,7 +2191,7 @@ TEST_P(Http2CodecImplDeferredResetTest, LargeDataDeferredNoErrorResetServerWaits
         });
     EXPECT_CALL(*flush_timer, enableTimer(std::chrono::milliseconds(30000), _));
     response_encoder_->encodeData(body, true);
-    // Clean RemoteResetNoError deferral must not synchronously invoke reset callbacks or low-level
+    // Clean RemoteResetNoError deferral must not immediately call reset callbacks or low-level
     // reset; the stream waits across WINDOW_UPDATE frames until END_STREAM is sent.
     EXPECT_CALL(server_stream_callbacks_, onResetStream(_, _)).Times(0);
     EXPECT_CALL(server_codec_event_callbacks_, onCodecLowLevelReset()).Times(0);
@@ -2352,7 +2352,7 @@ TEST_P(Http2CodecImplDeferredResetTest, LargeDataDeferredNoErrorResetServerClien
   driveServer();
 
   // Client resets the stream while the server's deferred reset is waiting for WINDOW_UPDATE.
-  // The server must still raise onResetStream(RemoteReset) so the connection manager reaps it.
+  // The server must still raise onResetStream(RemoteReset) so the connection manager destroys it.
   MockStreamCallbacks client_stream_callbacks;
   request_encoder_->getStream().addCallbacks(client_stream_callbacks);
   EXPECT_CALL(client_stream_callbacks, onResetStream(StreamResetReason::LocalReset, _));
@@ -2430,7 +2430,7 @@ TEST_P(Http2CodecImplDeferredResetTest,
 }
 
 TEST_P(Http2CodecImplDeferredResetTest,
-       LargeDataDeferredNoErrorResetServerDiscardsInboundDataAndMetadataWhenBackpressured) {
+       LargeDataDeferredNoErrorResetServerDiscardsIncomingDataAndMetadataWhenReadDisabled) {
   allow_metadata_ = true;
   initialize();
 
@@ -2439,12 +2439,12 @@ TEST_P(Http2CodecImplDeferredResetTest,
   const std::string expected_body(1024 * 1024, 'f');
 
   EXPECT_CALL(request_decoder_, decodeHeaders_(_, false)).WillOnce([&]() {
-    // Pause reads before the client sends data so inbound bytes accumulate in
+    // Pause reads before the client sends data so incoming bytes accumulate in
     // pending_recv_data_ and unconsumed_bytes_.
     response_encoder_->getStream().readDisable(true);
   });
 
-  // Neither inbound DATA nor METADATA should be dispatched while read-disabled or after reset.
+  // Incoming DATA and METADATA should not be delivered while read-disabled or after reset.
   EXPECT_CALL(request_decoder_, decodeData(_, _)).Times(0);
   EXPECT_CALL(request_decoder_, decodeMetadata_(_)).Times(0);
 

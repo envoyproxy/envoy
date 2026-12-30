@@ -2377,7 +2377,7 @@ TEST_F(HttpConnectionManagerImplTest, ZombieStreamClosesConnectionOnCodecLowLeve
 }
 
 // Verify that when a filter calls resetStream(RemoteResetNoError) and the codec defers the reset
-// without synchronously invoking onResetStream(), HCM keeps the stream in zombie state until
+// without immediately calling onResetStream(), HCM keeps the stream in zombie state until
 // onCodecEncodeComplete(), does not increment downstream_rq_tx_reset_, and closes a draining
 // connection only after encoding completes.
 TEST_F(HttpConnectionManagerImplTest, DeferredNoErrorResetKeepsZombieStreamUntilCodecComplete) {
@@ -2411,14 +2411,14 @@ TEST_F(HttpConnectionManagerImplTest, DeferredNoErrorResetKeepsZombieStreamUntil
   Buffer::OwnedImpl body("data");
   decoder_filters_[0]->callbacks_->encodeData(body, true);
 
-  // Codec defers RemoteResetNoError without invoking onResetStream().
+  // Codec defers RemoteResetNoError without calling onResetStream().
   EXPECT_CALL(response_encoder_.stream_, resetStream(StreamResetReason::RemoteResetNoError))
       .WillOnce(Return());
   decoder_filters_[0]->callbacks_->resetStream(StreamResetReason::RemoteResetNoError, "");
   EXPECT_EQ(0U, stats_.named_.downstream_rq_tx_reset_.value());
 
   // Drain timer fires (GOAWAY + Closing) while the zombie stream is still flushing: connection
-  // must remain open until onCodecEncodeComplete() reaps the zombie.
+  // must remain open until onCodecEncodeComplete() destroys the zombie.
   EXPECT_CALL(*codec_, goAway());
   drain_timer->invokeCallback();
 
@@ -2431,8 +2431,8 @@ TEST_F(HttpConnectionManagerImplTest, DeferredNoErrorResetKeepsZombieStreamUntil
 }
 
 // Verify that if the client sends RST_STREAM while a deferred RemoteResetNoError zombie stream is
-// waiting to flush on a draining connection, the zombie is reaped and the connection closes.
-TEST_F(HttpConnectionManagerImplTest, DeferredNoErrorResetZombieStreamReapedOnClientReset) {
+// waiting to flush on a draining connection, the zombie is destroyed and the connection closes.
+TEST_F(HttpConnectionManagerImplTest, DeferredNoErrorResetZombieStreamDestroyedOnClientReset) {
   max_requests_per_connection_ = 1;
   EXPECT_CALL(*codec_, protocol()).WillRepeatedly(Return(Protocol::Http2));
   setup();
@@ -2511,7 +2511,8 @@ TEST_F(HttpConnectionManagerImplTest, DeferredNoErrorResetRuntimeGuardDisabled) 
 
 // Verify that RemoteClose on a draining connection with a deferred RemoteResetNoError zombie
 // stream does not invoke connection_.close() again.
-TEST_F(HttpConnectionManagerImplTest, DeferredNoErrorResetZombieStreamRemoteCloseDoesNotReenter) {
+TEST_F(HttpConnectionManagerImplTest,
+       DeferredNoErrorResetZombieStreamRemoteCloseDoesNotCloseAgain) {
   max_requests_per_connection_ = 1;
   EXPECT_CALL(*codec_, protocol()).WillRepeatedly(Return(Protocol::Http2));
   setup();
@@ -2548,7 +2549,7 @@ TEST_F(HttpConnectionManagerImplTest, DeferredNoErrorResetZombieStreamRemoteClos
   EXPECT_CALL(*codec_, goAway());
   drain_timer->invokeCallback();
 
-  // RemoteClose must reap the zombie without invoking connection_.close() again.
+  // RemoteClose must clean up the zombie without calling connection_.close() again.
   EXPECT_CALL(filter_callbacks_.connection_, close(_, _)).Times(0);
   EXPECT_CALL(*decoder_filters_[0], onStreamComplete());
   EXPECT_CALL(*decoder_filters_[0], onDestroy());

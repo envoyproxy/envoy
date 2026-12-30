@@ -776,8 +776,8 @@ TEST_P(InternalListenerConnectTerminationIntegrationTest,
   ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
   ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
 
-  // Pause client reads so the client withholds WINDOW_UPDATE while the origin sends a payload
-  // larger than the HTTP/2 stream window and closes the connection immediately.
+  // Pause client reads so the client does not send WINDOW_UPDATE yet while the origin sends a
+  // payload larger than the HTTP/2 stream window and closes the connection immediately.
   request_encoder_->getStream().readDisable(true);
 
   const std::string payload(2 * 1024 * 1024, 'x');

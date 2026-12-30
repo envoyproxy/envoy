@@ -409,7 +409,7 @@ void ConnectionManagerImpl::doEndStream(ActiveStream& stream, bool check_for_def
     reset_stream = true;
   }
 
-  // If the stream was not reset, or the codec deferred the reset without synchronously invoking
+  // If the stream was not reset, or the codec deferred the reset without immediately calling
   // onResetStream() (e.g., an HTTP/2 RemoteResetNoError reset waiting for buffered response data
   // to flush), move the stream to deferred destruction (or zombie state until codec completion).
   if (!reset_stream || !stream.state_.on_reset_stream_called_) {
@@ -2404,7 +2404,7 @@ void ConnectionManagerImpl::ActiveStream::onResetStream(StreamResetReason reset_
   const bool skip_delay = was_zombie ? shouldSkipDeferredCloseDelay() : false;
   connection_manager_.doDeferredStreamDestroy(*this);
   if (was_zombie && reset_reason != StreamResetReason::ConnectionTermination) {
-    // Mirror onCodecEncodeComplete() / onCodecLowLevelReset(): after reaping a zombie stream,
+    // Mirror onCodecEncodeComplete() / onCodecLowLevelReset(): after destroying a zombie stream,
     // check whether a draining connection can now close (skipping ConnectionTermination, which
     // already runs from inside doConnectionClose()).
     connection_manager_.checkForDeferredClose(skip_delay);

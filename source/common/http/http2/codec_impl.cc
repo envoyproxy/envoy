@@ -901,11 +901,11 @@ ConnectionImpl::ClientStreamImpl::resetTransportFailureReason(StreamResetReason 
 void ConnectionImpl::StreamImpl::resetStream(StreamResetReason reason) {
   if (shouldDeferResetUntilFlush(reason)) {
     ASSERT(parent_.getStreamUnchecked(stream_id_) != nullptr);
-    // Defer without invoking runResetCallbacks() so the connection manager keeps the stream in its
-    // waiting-for-codec-completion state and can still receive client or overload resets.
+    // Defer without calling runResetCallbacks() so the connection manager keeps the stream alive
+    // until the codec finishes and can still receive client or overload resets.
     parent_.pending_deferred_reset_streams_.emplace(stream_id_, this);
     deferred_reset_ = reason;
-    // Discard any already-buffered inbound data/trailers and replenish its flow-control window so
+    // Discard any already-buffered incoming data/trailers and release its flow-control window so
     // a read-disabled stream cannot stall the connection receive window or block stream close.
     stream_manager_.body_buffered_ = false;
     stream_manager_.trailers_buffered_ = false;
@@ -926,7 +926,7 @@ void ConnectionImpl::StreamImpl::resetStream(StreamResetReason reason) {
   }
 
   // If a non-deferred reset (e.g. OverloadManager) interrupts a stream waiting to flush, clear its
-  // pending deferred reset state so sendPendingFrames() does not emit a duplicate reset.
+  // pending deferred reset state so sendPendingFrames() does not send a duplicate reset.
   if (deferred_reset_.has_value()) {
     parent_.pending_deferred_reset_streams_.erase(stream_id_);
     deferred_reset_.reset();
@@ -1237,8 +1237,9 @@ ConnectionImpl::StreamImpl* ConnectionImpl::getStreamUnchecked(int32_t stream_id
 int ConnectionImpl::onData(int32_t stream_id, const uint8_t* data, size_t len) {
   ASSERT(connection_.state() == Network::Connection::State::Open);
   StreamImpl* stream = getStream(stream_id);
-  // If a clean reset is deferred waiting for buffered response data to flush, discard inbound data
-  // immediately without buffering and credit flow control so the connection window cannot stall.
+  // If a clean reset is deferred waiting for buffered response data to flush, discard incoming
+  // data immediately without buffering and update flow control so the connection window does not
+  // stall.
   if (stream->isDeferredResetWaitingForFlush()) {
     adapter_->MarkDataConsumedForStream(stream_id, len);
     return 0;
@@ -1859,11 +1860,11 @@ Status ConnectionImpl::sendPendingFrames() {
   // deal. Furthermore, queueing a reset frame does not actually invoke the close stream callback.
   // This is only done when the reset frame is sent. Thus, it's safe to work directly with the
   // stream map.
-  // NOTE: For non-graceful deferred resets, handling is best effort: if we cannot finish the
-  //       stream immediately (e.g., due to exhausted flow-control window), we reset it now and
-  //       discard pending data frames. For clean RemoteResetNoError resets (when enabled by
-  //       runtime guard), we keep the stream in pending_deferred_reset_streams_ across
-  //       WINDOW_UPDATE frames until local END_STREAM is actually sent on the wire (bounded by
+  // NOTE: For other deferred resets, handling is best effort: if we cannot finish the stream
+  //       immediately (e.g., due to exhausted flow-control window), we reset it now and discard
+  //       pending data frames. For clean RemoteResetNoError resets (when enabled by runtime
+  //       guard), we keep the stream in pending_deferred_reset_streams_ across WINDOW_UPDATE
+  //       frames until local END_STREAM is actually sent on the wire (limited by
   //       stream_flush_timeout and OverloadManager).
   if (!pending_deferred_reset_streams_.empty()) {
     absl::InlinedVector<std::pair<StreamImpl*, StreamResetReason>, 4> ready_resets;
@@ -1881,8 +1882,8 @@ Status ConnectionImpl::sendPendingFrames() {
       StreamResetReason reason = stream->deferred_reset_.value();
       stream->deferred_reset_.reset();
       if (reason == StreamResetReason::RemoteResetNoError && !stream->local_end_stream_sent_) {
-        // Guard against emitting NO_ERROR on an incomplete response (e.g. if the runtime guard was
-        // disabled mid-flush).
+        // Avoid sending NO_ERROR on an incomplete response (e.g. if the runtime guard was disabled
+        // mid-flush).
         reason = StreamResetReason::LocalReset;
       }
       stream->reset_reason_ = reason;

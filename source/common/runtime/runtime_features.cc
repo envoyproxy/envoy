@@ -158,7 +158,7 @@ RUNTIME_GUARD(envoy_reloadable_features_http1_skip_delayed_close_on_idle_drain);
 RUNTIME_GUARD(envoy_reloadable_features_http1_synthesize_websocket_key);
 // When enabled, a clean (RemoteResetNoError) reset of a locally-completed HTTP/2 server stream
 // with response data pending flow-control window updates waits until END_STREAM is sent on the
-// wire before emitting RST_STREAM(NO_ERROR), bounded by stream_flush_timeout and the overload
+// wire before sending RST_STREAM(NO_ERROR), limited by stream_flush_timeout and the overload
 // manager. Disable to restore the previous immediate best-effort reset behavior.
 RUNTIME_GUARD(envoy_reloadable_features_http2_defer_no_error_reset_until_flush);
 RUNTIME_GUARD(envoy_reloadable_features_http2_discard_host_header);
