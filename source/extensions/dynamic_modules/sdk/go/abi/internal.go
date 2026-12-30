@@ -591,12 +591,14 @@ func (h *dymHttpFilterHandle) GetMetadataString(source shared.MetadataSourceType
 		stringToModuleBuffer(key),
 		&valueView,
 	)
-	if !bool(ret) || valueView.ptr == nil || valueView.length == 0 {
-		return shared.UnsafeEnvoyBuffer{}, false
-	}
-
 	runtime.KeepAlive(metadataNamespace)
 	runtime.KeepAlive(key)
+	if !bool(ret) {
+		return shared.UnsafeEnvoyBuffer{}, false
+	}
+	if valueView.ptr == nil || valueView.length == 0 {
+		return shared.UnsafeEnvoyBuffer{}, true
+	}
 	return envoyBufferToUnsafeEnvoyBuffer(valueView), true
 }
 
@@ -1060,11 +1062,13 @@ func (h *dymHttpFilterHandle) GetFilterState(key string) (shared.UnsafeEnvoyBuff
 		stringToModuleBuffer(key),
 		&valueView,
 	)
-	if !bool(ret) || valueView.ptr == nil || valueView.length == 0 {
+	runtime.KeepAlive(key)
+	if !bool(ret) {
 		return shared.UnsafeEnvoyBuffer{}, false
 	}
-
-	runtime.KeepAlive(key)
+	if valueView.ptr == nil || valueView.length == 0 {
+		return shared.UnsafeEnvoyBuffer{}, true
+	}
 	return envoyBufferToUnsafeEnvoyBuffer(valueView), true
 }
 

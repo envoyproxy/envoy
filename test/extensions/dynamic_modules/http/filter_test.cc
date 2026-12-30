@@ -1303,6 +1303,11 @@ TEST_P(DynamicModuleHttpLanguageTests, DynamicMetadataCallbacks) {
   key = ns_req_body->second.fields().find("key");
   ASSERT_NE(key, ns_req_body->second.fields().end());
   EXPECT_EQ(key->second.string_value(), "value");
+  // The module stored an empty string here; its own read-back fails decodeData when absent.
+  key = ns_req_body->second.fields().find("empty_key");
+  ASSERT_NE(key, ns_req_body->second.fields().end());
+  EXPECT_TRUE(key->second.has_string_value());
+  EXPECT_EQ(key->second.string_value(), "");
   auto ns_res_body = metadata.filter_metadata().find("ns_res_body");
   ASSERT_NE(ns_res_body, metadata.filter_metadata().end());
   key = ns_res_body->second.fields().find("key");
@@ -1379,6 +1384,11 @@ TEST_P(DynamicModuleHttpLanguageTests, FilterStateCallbacks) {
       stream_info.filterState()->getDataReadOnly<Router::StringAccessor>("req_body_key");
   ASSERT_NE(req_body_value, nullptr);
   EXPECT_EQ(req_body_value->serializeAsString(), "req_body_value");
+  // The module stored an empty value here; its own read-back fails decodeData when absent.
+  const auto* req_body_empty_value =
+      stream_info.filterState()->getDataReadOnly<Router::StringAccessor>("req_body_empty_key");
+  ASSERT_NE(req_body_empty_value, nullptr);
+  EXPECT_EQ(req_body_empty_value->serializeAsString(), "");
   const auto* req_trailer_value =
       stream_info.filterState()->getDataReadOnly<Router::StringAccessor>("req_trailer_key");
   ASSERT_NE(req_trailer_value, nullptr);

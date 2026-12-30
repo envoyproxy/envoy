@@ -783,12 +783,17 @@ public:
   BodyStatus onRequestBody(BodyBuffer&, bool) override {
     // No namespace.
     if (auto val = handle_.getMetadataString("ns_req_body", "key"); val) {
-      assert(false && "expected no metadata");
+      std::abort();
     }
     // Set a string.
     handle_.setMetadata("ns_req_body", "key", "value");
     if (auto val = handle_.getMetadataString("ns_req_body", "key"); !val || *val != "value") {
       assert(false && "metadata key mismatch");
+    }
+    // An empty string value is present.
+    handle_.setMetadata("ns_req_body", "empty_key", "");
+    if (auto val = handle_.getMetadataString("ns_req_body", "empty_key"); !val || !val->empty()) {
+      std::abort();
     }
     // Try getting a string as number.
     if (auto val = handle_.getMetadataNumber("ns_req_body", "key"); val) {
@@ -800,7 +805,7 @@ public:
   HeadersStatus onResponseHeaders(HeaderMap&, bool) override {
     // No namespace.
     if (auto val = handle_.getMetadataString("ns_res_header", "key"); val) {
-      assert(false && "expected no metadata");
+      std::abort();
     }
     // Set a number.
     handle_.setMetadata("ns_res_header", "key", 123.0);
@@ -809,7 +814,7 @@ public:
     }
     // Try getting a number as string.
     if (auto val = handle_.getMetadataString("ns_res_header", "key"); val) {
-      assert(false && "metadata type mismatch");
+      std::abort();
     }
     return HeadersStatus::Continue;
   }
@@ -817,7 +822,7 @@ public:
   BodyStatus onResponseBody(BodyBuffer&, bool) override {
     // No namespace.
     if (auto val = handle_.getMetadataString("ns_res_body", "key"); val) {
-      assert(false && "expected no metadata");
+      std::abort();
     }
     // Set a string.
     handle_.setMetadata("ns_res_body", "key", "value");
@@ -944,6 +949,11 @@ public:
 
   BodyStatus onRequestBody(BodyBuffer&, bool) override {
     testFilterState("req_body_key", "req_body_value");
+    // An empty value is present.
+    handle_.setFilterState("req_body_empty_key", "");
+    if (auto val = handle_.getFilterState("req_body_empty_key"); !val || !val->empty()) {
+      std::abort();
+    }
     return BodyStatus::Continue;
   }
 
@@ -980,7 +990,7 @@ private:
       assert(false && "filter state mismatch");
     }
     if (auto val = handle_.getFilterState("key"); val) {
-      assert(false && "filter state key found");
+      std::abort();
     }
   }
 
