@@ -21,6 +21,17 @@ Upstream::LoadBalancerPtr PeakEwmaLbFactory::create(Upstream::LoadBalancerParams
       cluster_info_, time_source_, config->lb_config_);
 }
 
+absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+Factory::loadConfig(Server::Configuration::ServerFactoryContext&, const Protobuf::Message& config) {
+  const auto& typed_config = dynamic_cast<const PeakEwmaLbProto&>(config);
+  // The cluster does not check a load balancing policy config against its proto rules, so the
+  // lower bound of the RTT ring of each host is checked here.
+  if (typed_config.has_max_samples_per_host() && typed_config.max_samples_per_host().value() == 0) {
+    return absl::InvalidArgumentError("peak_ewma: max_samples_per_host must be greater than 0");
+  }
+  return Upstream::LoadBalancerConfigPtr{new TypedPeakEwmaLbConfig(typed_config)};
+}
+
 Upstream::ThreadAwareLoadBalancerPtr
 Factory::create(OptRef<const Upstream::LoadBalancerConfig> lb_config,
                 const Upstream::ClusterInfo& cluster_info,
@@ -32,7 +43,7 @@ Factory::create(OptRef<const Upstream::LoadBalancerConfig> lb_config,
       maxSamplesPerHost(config != nullptr ? config->lb_config_ : default_config);
   return std::make_unique<PeakEwmaThreadAwareLoadBalancer>(
       std::make_shared<PeakEwmaLbFactory>(lb_config, cluster_info, runtime, random, time_source),
-      priority_set, max_samples);
+      priority_set, max_samples, time_source);
 }
 
 /**
