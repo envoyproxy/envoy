@@ -597,6 +597,20 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "candidate_route_plan_lib",
+    srcs = ["candidate_route_plan.cc"],
+    hdrs = ["candidate_route_plan.h"],
+    deps = [
+        "//envoy/common:optref_lib",
+        "//envoy/http:stream_reset_handler_interface",
+        "//envoy/stream_info:filter_state_interface",
+        "@abseil-cpp//absl/container:flat_hash_set",
+        "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/types:variant",
+    ],
+)
+
+envoy_cc_library(
     name = "string_accessor_lib",
     hdrs = ["string_accessor_impl.h"],
     deps = [
