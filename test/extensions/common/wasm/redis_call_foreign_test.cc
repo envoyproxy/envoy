@@ -933,6 +933,61 @@ TEST_F(RedisCallForeignTest, StreamContextDestructionCancelsHandle) {
   EXPECT_EQ(delivery_count_, 0);
 }
 
+TEST_F(RedisCallForeignTest, StreamOnDestroyCancelsCallBeforeDeferredSuccessRuns) {
+  // Regression test: onDestroy() tears down this stream Context's guest-side state (via
+  // onDelete()) well before ~Context() would otherwise run cancelOutstandingRedisCalls() --
+  // unlike httpCall/grpcCall, which are only ever issued from a root context that isn't torn
+  // down per-stream. If a reply had already arrived and posted its completion via
+  // dispatcher().post() (see RedisCallHandler::onRespValue()) before onDestroy() ran, that
+  // posted completion must not run afterward: the guest-side context onDelete() just erased is
+  // gone, and the null-VM trampoline (wasm_vm.cc's envoy_on_redis_call_result lambda) would
+  // dereference it unchecked. onDestroy() now cancels outstanding calls and flips alive_ false
+  // itself, so the posted completion no-ops when it finally runs.
+  auto plugin_handle = std::make_shared<PluginHandle>(std::make_shared<WasmHandle>(wasm_), plugin_);
+  auto stream_context = std::make_unique<Context>(wasm_.get(), context_->id(), plugin_handle);
+  stream_context->onCreate();
+
+  std::string result_buffer;
+  ASSERT_EQ(callRedis(kCluster, {"GET", "mykey"}, &result_buffer, 1000, stream_context.get()),
+            WasmResult::Ok);
+  Tcp::ConnectionPool::UpstreamCallbacks* captured = nullptr;
+  EXPECT_CALL(*thread_local_cluster_.tcp_conn_pool_.connection_data_, addUpstreamCallbacks(_))
+      .WillOnce([&captured](Tcp::ConnectionPool::UpstreamCallbacks& cb) { captured = &cb; });
+  EXPECT_CALL(connection_, write(_, false));
+  thread_local_cluster_.tcp_conn_pool_.poolReady(connection_);
+  ASSERT_NE(captured, nullptr);
+
+  // The reply arrives and onRespValue() posts its completion, but the post hasn't run yet.
+  // onUpstreamData() releases conn_data_ once decode() returns with completing_ set (see its
+  // comment) -- the connection goes back to the pool normally, it is not closed -- so by the
+  // time onDestroy() runs below, cancelOutstandingRedisCalls() has nothing left to cancel; the
+  // only thing left for it to do is flip alive_ false so the already-posted completion no-ops.
+  auto reply = simpleStringReply("PONG");
+  captured->onUpstreamData(reply, false);
+
+  stream_context->onDestroy();
+  stream_context.reset();
+
+  // Flush the posted completion: it must see alive_ == false (set by onDestroy()) and no-op,
+  // rather than delivering through the already-destroyed stream context.
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(delivery_count_, 0);
+}
+
+TEST_F(RedisCallForeignTest, RedisCallAfterOnDestroyIsRejected) {
+  // A redis_call issued reentrantly from onDone()/onLog()/onDelete() (all invoked by onDestroy()
+  // itself) -- or from any guest code racing destruction -- must be rejected outright: there is
+  // nothing left to deliver it to.
+  auto plugin_handle = std::make_shared<PluginHandle>(std::make_shared<WasmHandle>(wasm_), plugin_);
+  auto stream_context = std::make_unique<Context>(wasm_.get(), context_->id(), plugin_handle);
+  stream_context->onCreate();
+  stream_context->onDestroy();
+
+  std::string result_buffer;
+  EXPECT_EQ(callRedis(kCluster, {"GET", "mykey"}, &result_buffer, 1000, stream_context.get()),
+            WasmResult::BrokenConnection);
+}
+
 TEST_F(RedisCallForeignTest, SecondReplyInSameReadClosesConnectionButDeliversFirstResult) {
   // Two complete RESP2 replies arriving back-to-back in a single read: DecoderImpl::decode()
   // parses both and invokes RedisCallHandler::onRespValue() twice within this one

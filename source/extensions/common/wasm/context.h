@@ -411,7 +411,10 @@ protected:
                        std::string response = "");
   // Cancels every outstanding redis_call's underlying connection/pool handle, the same way
   // ~Context() cancels outstanding httpCall/grpcCall requests above -- no result is delivered to
-  // the guest. Called only from ~Context().
+  // the guest. Called from onDestroy()/onCloseTCP() (so outstanding calls are canceled before the
+  // guest-side context they'd deliver to is gone) and from ~Context() (for Contexts destroyed
+  // without ever going through onDestroy()/onCloseTCP()); idempotent, so the latter is a no-op for
+  // handlers the former already canceled.
   void cancelOutstandingRedisCalls();
 
   void onGrpcCreateInitialMetadata(uint32_t token, Http::RequestHeaderMap& metadata);
@@ -494,9 +497,9 @@ protected:
   std::map<uint32_t, AsyncClientHandler> http_request_;
   std::map<uint32_t, GrpcCallClientHandler> grpc_call_request_;
   std::map<uint32_t, GrpcStreamClientHandler> grpc_stream_;
-  // Keyed by call_id; ~Context() cancels/cleans up everything still outstanding here. In-flight
-  // calls are bounded only by the target cluster's own circuit breakers, the same as
-  // httpCall/grpcCall.
+  // Keyed by call_id; onDestroy()/onCloseTCP() (or, failing that, ~Context()) cancels/cleans up
+  // everything still outstanding here. In-flight calls are bounded only by the target cluster's
+  // own circuit breakers, the same as httpCall/grpcCall.
   std::map<uint32_t, RedisCallHandler> redis_call_request_;
   // Skipped rather than wrapped back to 1 on overflow, so a call_id is never reissued while an
   // earlier call with the same id might still be outstanding.

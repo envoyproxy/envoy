@@ -249,6 +249,16 @@ void Context::onCloseTCP() {
   onDone();
   onLog();
   onDelete();
+  // onDelete() just erased this Context's guest-side state (e.g. NullPlugin::onDelete() erases
+  // its context_map_ entry), but ~Context() -- which cancels outstanding redis_calls below -- may
+  // not run until well after this returns. Any already-armed timer, synchronous onPoolFailure(),
+  // or already-posted onRespValue()/deferredFailure() completion firing in that window would
+  // still try to deliver through the now-gone guest-side context and crash (e.g. wasm_vm.cc's
+  // Null VM trampoline dereferences it unchecked). Cancel now instead of waiting for ~Context().
+  if (alive_ != nullptr) {
+    *alive_ = false;
+  }
+  cancelOutstandingRedisCalls();
 }
 
 void Context::onResolveDns(uint32_t token, Envoy::Network::DnsResolver::ResolutionStatus status,
@@ -1031,6 +1041,15 @@ struct Context::RedisCallHandler
 
 WasmResult Context::redisCall(std::string_view cluster, std::vector<std::string> command_args,
                               uint32_t timeout_millis, uint32_t* call_id_ptr) {
+  // Unlike httpCall/grpcCall (conventionally only ever issued from a root context, which isn't
+  // torn down per-stream), redis_call is issued from this per-stream/connection Context, which
+  // onDestroy()/onCloseTCP() already logically tears down on the guest side (erasing its side
+  // context) well before this object itself is destroyed. destroyed_/tcp_connection_closed_ are
+  // set at the very start of onDestroy()/onCloseTCP(), so this also rejects a redis_call issued
+  // reentrantly from onDone()/onLog()/onDelete() -- there would be nothing left to deliver it to.
+  if (destroyed_ || tcp_connection_closed_) {
+    return WasmResult::BrokenConnection;
+  }
   if (command_args.empty() || isUnsafeRedisCommand(command_args[0])) {
     return WasmResult::BadArgument;
   }
@@ -1635,12 +1654,17 @@ Context::~Context() {
 
 void Context::cancelOutstandingRedisCalls() {
   // Same as the httpCall/grpcCall cancellation above: release the underlying connection/pool
-  // handle, but don't deliver any result to the guest. This Context is being destroyed, so there
-  // is nothing left to deliver it to.
+  // handle, but don't deliver any result to the guest. The guest-side context is gone (or is
+  // about to be, for the ~Context() caller) by the time this runs, so there is nothing left to
+  // deliver it to. Called from onDestroy()/onCloseTCP() as well as ~Context() -- nulling
+  // cancel_handle_/conn_data_ below makes repeat calls for the same handler no-ops, so it's safe
+  // for ~Context() to call this again for handlers onDestroy()/onCloseTCP() already canceled.
   for (auto& p : redis_call_request_) {
     auto& handler = p.second;
     if (handler.cancel_handle_ != nullptr) {
-      handler.cancel_handle_->cancel(Tcp::ConnectionPool::CancelPolicy::Default);
+      auto* cancel_handle = handler.cancel_handle_;
+      handler.cancel_handle_ = nullptr;
+      cancel_handle->cancel(Tcp::ConnectionPool::CancelPolicy::Default);
     } else if (handler.conn_data_ != nullptr) {
       // Disable the timer, mark completing_, and null conn_data_ (moving it to a local to still
       // close it) *before* calling close(), so that if close() synchronously re-enters onEvent(),
@@ -1812,6 +1836,13 @@ void Context::onDestroy() {
   destroyed_ = true;
   onDone();
   onDelete();
+  // See the identical comment in onCloseTCP() above: onDelete() just erased this Context's
+  // guest-side state, but ~Context() may not run until well after this returns. Cancel
+  // outstanding redis_calls now rather than leaving them to deliver through a gone guest context.
+  if (alive_ != nullptr) {
+    *alive_ = false;
+  }
+  cancelOutstandingRedisCalls();
 }
 
 WasmResult Context::continueStream(WasmStreamType stream_type) {
