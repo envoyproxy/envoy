@@ -239,7 +239,7 @@ TEST_P(ActiveUdpListenerTest, HotRestartShutdownGuardDisabledServesLocally) {
 
   auto test_filter = std::make_unique<NiceMock<Network::MockUdpListenerReadFilter>>(cb_);
   // With the guard disabled the draining parent serves every datagram locally, registered or not.
-  EXPECT_CALL(*test_filter, onData(_)).Times(2);
+  EXPECT_CALL(*test_filter, onData(_)).Times(4);
   active_listener_->addReadFilter(std::move(test_filter));
 
   Network::MockNonDispatchedUdpPacketHandler packet_handler;
@@ -251,6 +251,70 @@ TEST_P(ActiveUdpListenerTest, HotRestartShutdownGuardDisabledServesLocally) {
   EXPECT_NE(active_listener_->listener(), nullptr);
   active_listener_->onData(makeRecvData(1000));
   active_listener_->onData(makeRecvData(2000));
+  options.check_hot_restart_drain_ = true;
+  active_listener_->shutdownListener(options);
+  EXPECT_TRUE(udp_listener_config_->hot_restart_drain_tracker_->hasPendingWork());
+  active_listener_->onData(makeRecvData(1000));
+  active_listener_->onData(makeRecvData(2000));
+}
+
+TEST_P(ActiveUdpListenerTest, ShutdownReleasesHotRestartDrainTracker) {
+  setup();
+  EXPECT_TRUE(udp_listener_config_->hot_restart_drain_tracker_->hasPendingWork());
+  active_listener_->shutdownListener({});
+  EXPECT_FALSE(udp_listener_config_->hot_restart_drain_tracker_->hasPendingWork());
+}
+
+// The parent's drain check keeps packets queued by other workers in drain accounting,
+// also after this worker stops reading.
+TEST_P(ActiveUdpListenerTest, HotRestartDrainCheckForwardsAndTracksQueuedPackets) {
+  TestScopedRuntime runtime;
+  runtime.mergeValues({{"envoy.reloadable_features.udp_hot_restart_session_handoff", "true"}});
+  auto* file_event = new NiceMock<Event::MockFileEvent>();
+  EXPECT_CALL(dispatcher_, createFileEvent_(_, _, _, _)).WillOnce(Return(file_event));
+  setup();
+
+  auto test_filter = std::make_unique<NiceMock<Network::MockUdpListenerReadFilter>>(cb_);
+  EXPECT_CALL(*test_filter, isDrained()).WillOnce(Return(false)).WillOnce(Return(true));
+  active_listener_->addReadFilter(std::move(test_filter));
+
+  Network::MockNonDispatchedUdpPacketHandler packet_handler;
+  Network::ExtraShutdownListenerOptions options;
+  options.non_dispatched_udp_packet_handler_ = packet_handler;
+  options.check_hot_restart_drain_ = true;
+  active_listener_->shutdownListener(options);
+  EXPECT_TRUE(udp_listener_config_->hot_restart_drain_tracker_->hasPendingWork());
+  active_listener_->shutdownListener(options);
+  EXPECT_FALSE(udp_listener_config_->hot_restart_drain_tracker_->hasPendingWork());
+
+  EXPECT_CALL(packet_handler, handle(0, _, _)).Times(3);
+  active_listener_->onData(makeRecvData(2000));
+
+  Event::PostCb posted;
+  ON_CALL(dispatcher_, isThreadSafe()).WillByDefault(Return(false));
+  EXPECT_CALL(dispatcher_, post(_)).Times(2).WillRepeatedly([&](Event::PostCb cb) {
+    posted = std::move(cb);
+  });
+  EXPECT_CALL(listener_config_, listenerTag()).Times(2).WillRepeatedly(Return(1));
+  EXPECT_CALL(conn_handler_, getUdpListenerCallbacks(_, _))
+      .Times(2)
+      .WillRepeatedly(Return(Network::UdpListenerCallbacksOptRef{*active_listener_}));
+  active_listener_->post(makeRecvData(2000));
+  EXPECT_TRUE(udp_listener_config_->hot_restart_drain_tracker_->hasPendingWork());
+  Network::ExtraShutdownListenerOptions stop;
+  stop.stop_udp_reading_ = true;
+  // Reads stop and the socket closes for good, even if an overload action pauses or resumes.
+  EXPECT_CALL(*file_event, setEnabled(0));
+  active_listener_->shutdownListener(stop);
+  EXPECT_FALSE(listen_socket_->isOpen());
+  active_listener_->pauseListening();
+  active_listener_->resumeListening();
+  posted();
+  posted = nullptr;
+  active_listener_->post(makeRecvData(2000));
+  posted();
+  posted = nullptr;
+  EXPECT_FALSE(udp_listener_config_->hot_restart_drain_tracker_->hasPendingWork());
 }
 
 TEST_P(ActiveUdpListenerTest, RegularShutdownDestroysListener) {
