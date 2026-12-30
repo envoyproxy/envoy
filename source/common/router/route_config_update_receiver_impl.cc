@@ -12,6 +12,7 @@
 #include "source/common/common/logger.h"
 #include "source/common/common/thread.h"
 #include "source/common/config/resource_name.h"
+#include "source/common/config/xds_resource.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/router/config_impl.h"
 #include "source/common/runtime/runtime_features.h"
@@ -369,6 +370,20 @@ void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
                                                    : base_.route_config_name_;
         const std::string alias =
             VhdsSubscription::domainNameToAlias(route_config_name, for_domain);
+        // The domain comes from the request, so it must name one virtual host. A domain of "*",
+        // or of "%2a" under an xdstp:// route configuration name, would make the alias a glob for
+        // every virtual host of the route configuration, so it is answered as not found. This is
+        // checked before the initial wildcard latch below, which would otherwise queue the alias
+        // and request it once the initial response arrives.
+        if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.on_demand_reject_globs") &&
+            Envoy::Config::XdsResourceIdentifier::isGlobResourceName(alias)) {
+          thread_local_dispatcher.post([route_config_updated_cb] {
+            if (auto callback = route_config_updated_cb.lock()) {
+              (*callback)(false);
+            }
+          });
+          return;
+        }
         if (const auto wildcard_it = requested_vhds_resource_ids_.find(WildcardResourceId);
             wildcard_it != requested_vhds_resource_ids_.end()) {
           if (!wildcard_it->second) {

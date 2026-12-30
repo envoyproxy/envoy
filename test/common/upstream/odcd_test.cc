@@ -465,6 +465,78 @@ TEST_F(ODCDTest, TestKnownMissingAnswerFlushesQueuedCallbacks) {
   EXPECT_EQ(callback_call_count_, 3);
 }
 
+// Check that a requested name that is the wildcard or a glob, plain or xdstp://, is answered as
+// missing without calling into ODCDS, and that nothing is left pending for it.
+TEST_F(ODCDTest, TestGlobClusterNameAnsweredMissingWithoutDiscovery) {
+  EXPECT_CALL(*odcds_, updateOnDemand(_)).Times(0);
+  const std::vector<std::string> names = {
+      "*",
+      "ns/*",
+      "xdstp://auth/envoy.config.cluster.v3.Cluster/*",
+      "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/*",
+      // The xDS muxes decode the id of an xdstp:// name before sending it.
+      "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/%2a",
+      "xdstp://auth/envoy.config.cluster.v3.Cluster/ns%2f%2A",
+  };
+  for (const std::string& name : names) {
+    auto cb = createCallback(ClusterDiscoveryStatus::Missing);
+    auto handle = odcds_handle_->requestOnDemandClusterDiscovery(name, std::move(cb), timeout_);
+    cluster_manager_->notifyExpiredDiscovery(name);
+  }
+  EXPECT_EQ(callback_call_count_, names.size());
+  // No discovery was started, so nothing was left pending to time out.
+  EXPECT_EQ(0, factory_.stats_.counter("cluster_manager.odcds.discovery_attempt").value());
+  EXPECT_EQ(0, factory_.stats_.counter("cluster_manager.odcds.discovery_timeout").value());
+}
+
+// Check that the answer for a glob name also answers a request for it that queued on the same
+// worker while the first one was being answered.
+TEST_F(ODCDTest, TestGlobClusterNameAnswerFlushesQueuedCallbacks) {
+  EXPECT_CALL(*odcds_, updateOnDemand(_)).Times(0);
+
+  // Capture the answer posted back to the worker instead of running it inline; later posts fall
+  // through to the inline-run default.
+  Event::PostCb captured_answer;
+  EXPECT_CALL(factory_.tls_.dispatcher_, post(_)).WillRepeatedly([](Event::PostCb cb) { cb(); });
+  EXPECT_CALL(factory_.tls_.dispatcher_, post(_))
+      .WillOnce([&captured_answer](Event::PostCb cb) { captured_answer = std::move(cb); })
+      .RetiresOnSaturation();
+
+  const std::string name = "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/%2a";
+  auto handle1 = odcds_handle_->requestOnDemandClusterDiscovery(
+      name, createCallback(ClusterDiscoveryStatus::Missing), timeout_);
+  // Queues behind the in-flight request on this worker, does not post to the main thread.
+  auto handle2 = odcds_handle_->requestOnDemandClusterDiscovery(
+      name, createCallback(ClusterDiscoveryStatus::Missing), timeout_);
+  EXPECT_EQ(callback_call_count_, 0);
+
+  ASSERT_TRUE(captured_answer != nullptr);
+  captured_answer();
+  EXPECT_EQ(callback_call_count_, 2);
+}
+
+// Check that the name of one cluster is still discovered, plain or xdstp://, including one with a
+// "*" that is not a glob.
+TEST_F(ODCDTest, TestSingleClusterNameStillDiscovered) {
+  for (const std::string name :
+       {"cluster_foo", "ns/foo*", "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/foo",
+        "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/%2afoo"}) {
+    EXPECT_CALL(*odcds_, updateOnDemand(name));
+    auto handle = odcds_handle_->requestOnDemandClusterDiscovery(name, createCallback(), timeout_);
+  }
+  EXPECT_EQ(callback_call_count_, 0);
+}
+
+TEST_F(ODCDTest, TestGlobClusterNameDiscoveredWithRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.on_demand_reject_globs", "false"}});
+
+  const std::string name = "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/%2a";
+  EXPECT_CALL(*odcds_, updateOnDemand(name));
+  auto handle = odcds_handle_->requestOnDemandClusterDiscovery(name, createCallback(), timeout_);
+  EXPECT_EQ(callback_call_count_, 0);
+}
+
 } // namespace
 } // namespace Upstream
 } // namespace Envoy

@@ -2043,6 +2043,57 @@ TEST_P(OdCdsXdstpIntegrationTest, OnDemandClusterDiscoveryWorksWithClusterHeader
 }
 
 // tests a scenario when:
+//  - making requests whose cluster header is an xdstp:// glob, plain or percent-encoded
+//  - each request gets 503 without a request for the glob
+//  - a request for an unknown cluster is then the first request authority1 receives
+//  - a response contains the cluster and the request is resumed
+TEST_P(OdCdsXdstpIntegrationTest, OnDemandClusterDiscoveryDoesNotRequestGlobClusterName) {
+  initialize();
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  for (const std::string glob_name :
+       {"xdstp://authority1.com/envoy.config.cluster.v3.Cluster/on_demand_clusters/*",
+        "xdstp://authority1.com/envoy.config.cluster.v3.Cluster/on_demand_clusters/%2a"}) {
+    Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                   {":path", "/"},
+                                                   {":scheme", "http"},
+                                                   {":authority", "vhost.first"},
+                                                   {"Pick-This-Cluster", glob_name}};
+    IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(request_headers);
+    ASSERT_TRUE(response->waitForEndStream());
+    verifyResponse(std::move(response), "503", {}, {});
+  }
+  // Neither glob started a discovery.
+  EXPECT_EQ(0, test_server_->counter("cluster_manager.odcds.discovery_attempt")->value());
+
+  const std::string& cluster_name = new_cluster_.name();
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                 {":path", "/"},
+                                                 {":scheme", "http"},
+                                                 {":authority", "vhost.first"},
+                                                 {"Pick-This-Cluster", cluster_name}};
+  IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(request_headers);
+
+  // The first request authority1 receives subscribes to the single cluster only.
+  EXPECT_TRUE(compareDiscoveryRequest(
+      Config::TestTypeUrl::get().Cluster, "", {cluster_name}, {cluster_name}, {}, true,
+      Grpc::Status::WellKnownGrpcStatus::Ok, "", authority1_xds_stream_.get()));
+  sendDiscoveryResponse<envoy::config::cluster::v3::Cluster>(Config::TestTypeUrl::get().Cluster,
+                                                             {new_cluster_}, {new_cluster_}, {},
+                                                             "1", {}, authority1_xds_stream_.get());
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "1", {cluster_name}, {},
+                                      {}, false, Grpc::Status::WellKnownGrpcStatus::Ok, "",
+                                      authority1_xds_stream_.get()));
+
+  waitForNextUpstreamRequest(new_cluster_upstream_idx_);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  verifyResponse(std::move(response), "200", {}, {});
+
+  cleanupUpstreamAndDownstream();
+}
+
+// tests a scenario when:
 //  - making a request to an unknown cluster
 //  - odcds initiates a connection with a request for the cluster
 //  - a response contains the cluster

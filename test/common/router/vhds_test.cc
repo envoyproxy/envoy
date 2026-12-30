@@ -623,6 +623,75 @@ TEST_F(VhdsTest, AliasToDomainName) {
   EXPECT_EQ("", VhdsSubscription::aliasToDomainName(""));
 }
 
+// Requests the virtual host of `domain` from a receiver whose route configuration is named
+// `route_config_name`. If `expected_alias` is set, expects it to be requested on demand and the
+// callback to be held for the answer; otherwise expects nothing to be requested and the callback
+// to be answered with false.
+class VhdsGlobDomainTest : public VhdsTest {
+public:
+  void requestDomain(const std::string& route_config_name, const std::string& domain,
+                     const std::optional<std::string>& expected_alias) {
+    SCOPED_TRACE(absl::StrCat(route_config_name, " ", domain));
+    auto route_config =
+        TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(default_vhds_config_);
+    route_config.set_name(route_config_name);
+    // The factory keeps pointing at the subscription of the previous receiver until it makes one.
+    factory_context_.cluster_manager_.subscription_factory_.subscription_ = nullptr;
+    RouteConfigUpdatePtr receiver = makeRouteConfigUpdate(route_config);
+    Envoy::Config::MockSubscription* subscription =
+        factory_context_.cluster_manager_.subscription_factory_.subscription_;
+    ASSERT_NE(nullptr, subscription);
+
+    testing::MockFunction<void(bool)> cb_fn;
+    auto cb = std::make_shared<Http::RouteConfigUpdatedCallback>(cb_fn.AsStdFunction());
+    if (expected_alias.has_value()) {
+      EXPECT_CALL(*subscription,
+                  requestOnDemandUpdate(absl::flat_hash_set<std::string>{*expected_alias}));
+      EXPECT_CALL(cb_fn, Call(_)).Times(0);
+    } else {
+      EXPECT_CALL(*subscription, requestOnDemandUpdate(_)).Times(0);
+      EXPECT_CALL(cb_fn, Call(false));
+    }
+    // Both dispatcher mocks run their posted callbacks inline.
+    NiceMock<Event::MockDispatcher> worker_dispatcher;
+    receiver->requestVirtualHostsUpdate(domain, worker_dispatcher, cb);
+    ::testing::Mock::VerifyAndClearExpectations(subscription);
+    ::testing::Mock::VerifyAndClearExpectations(&cb_fn);
+  }
+
+  const std::string xdstp_route_config_name_ =
+      "xdstp://auth/envoy.config.route.v3.RouteConfiguration/my_route";
+};
+
+// A domain that would make the alias "my_route/*" is answered as not found without being
+// requested, while a domain that names one virtual host is still requested.
+TEST_F(VhdsGlobDomainTest, GlobDomainIsNotRequested) {
+  requestDomain("my_route", "*", std::nullopt);
+  requestDomain("my_route", "example.com", "my_route/example.com");
+  // A plain alias is sent as it is, so "%2a" names one virtual host.
+  requestDomain("my_route", "%2a", "my_route/%2a");
+  requestDomain("my_route", "*.example.com", "my_route/*.example.com");
+}
+
+// Under an xdstp:// route configuration name the alias is decoded before it is sent, so a
+// percent-encoded "*" or "/" in the domain would also make it a glob.
+TEST_F(VhdsGlobDomainTest, XdstpGlobDomainIsNotRequested) {
+  for (const std::string domain : {"*", "%2a", "%2A", "foo%2f*", "foo%2F%2a"}) {
+    requestDomain(xdstp_route_config_name_, domain, std::nullopt);
+  }
+  requestDomain(xdstp_route_config_name_, "example.com",
+                absl::StrCat(xdstp_route_config_name_, "/example.com"));
+  requestDomain(xdstp_route_config_name_, "%2a.example.com",
+                absl::StrCat(xdstp_route_config_name_, "/%2a.example.com"));
+}
+
+TEST_F(VhdsGlobDomainTest, GlobDomainIsRequestedWithRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.on_demand_reject_globs", "false"}});
+  requestDomain("my_route", "*", "my_route/*");
+  requestDomain(xdstp_route_config_name_, "%2a", absl::StrCat(xdstp_route_config_name_, "/%2a"));
+}
+
 // verify that when RDS and VHDS define virtual hosts with the same name, VHDS takes precedence
 TEST_F(VhdsTest, VhdsOverridesRdsVirtualHostWithSameName) {
   const auto route_config =
@@ -1376,6 +1445,27 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseWildcardWakesMatchedAndFallsThroughUnmatc
       TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(missing_resources);
   EXPECT_CALL(missing_cb_fn, Call(true));
   EXPECT_OK(setup.callbacks->onConfigUpdate(missing_decoded.refvec_, {}, "2"));
+}
+
+// A glob domain is also refused while the initial wildcard request of a route configuration that
+// does not wait for warming is in flight, so it is neither queued nor requested once the initial
+// response arrives.
+TEST_F(VhdsTest, WaitForWarmOnInitFalseGlobDomainIsNotLatchedOrRequested) {
+  auto setup = makeWaitForWarmOnInitFalseReceiver();
+
+  EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(_)).Times(0);
+  testing::MockFunction<void(bool)> cb_fn;
+  auto cb = std::make_shared<Http::RouteConfigUpdatedCallback>(cb_fn.AsStdFunction());
+  EXPECT_CALL(cb_fn, Call(false));
+  NiceMock<Event::MockDispatcher> worker_dispatcher;
+  setup.receiver->requestVirtualHostsUpdate("*", worker_dispatcher, cb);
+  ::testing::Mock::VerifyAndClearExpectations(&cb_fn);
+
+  EXPECT_CALL(cb_fn, Call(_)).Times(0);
+  const Protobuf::RepeatedPtrField<envoy::service::discovery::v3::Resource> empty_added;
+  const auto empty_decoded =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(empty_added);
+  EXPECT_OK(setup.callbacks->onConfigUpdate(empty_decoded.refvec_, {}, "1"));
 }
 
 TEST_F(VhdsTest, WaitForWarmOnInitFalseEmptyInitialResponseFallsThroughToOnDemand) {

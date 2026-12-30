@@ -77,6 +77,16 @@ public:
    * @return bool does resource_name have a xdstp: scheme?
    */
   static bool hasXdsTpScheme(absl::string_view resource_name);
+
+  // Checks whether a resource name stands for more than one resource once it is sent on the wire,
+  // as a name built from a request for an on-demand subscription must not. That holds for the
+  // wildcard "*", for a name that ends in "/*", and for an xdstp: name whose decoded id is "*" or
+  // ends in "/*". The id of an xdstp: name is percent-decoded before the check, since the xDS muxes
+  // decode and re-encode such a name and send "%2a" in the id as "*".
+  //
+  // @param resource_name resource name.
+  // @return bool is resource_name the wildcard or a glob rather than the name of one resource?
+  static bool isGlobResourceName(absl::string_view resource_name);
 };
 
 } // namespace Config

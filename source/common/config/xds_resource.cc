@@ -7,6 +7,7 @@
 #include "source/common/http/utility.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 
@@ -214,6 +215,17 @@ XdsResourceIdentifier::decodeUrl(absl::string_view resource_url) {
 
 bool XdsResourceIdentifier::hasXdsTpScheme(absl::string_view resource_name) {
   return absl::StartsWith(resource_name, "xdstp:");
+}
+
+bool XdsResourceIdentifier::isGlobResourceName(absl::string_view resource_name) {
+  const auto is_glob = [](absl::string_view name) {
+    return name == "*" || absl::EndsWith(name, "/*");
+  };
+  if (!hasXdsTpScheme(resource_name)) {
+    return is_glob(resource_name);
+  }
+  const absl::StatusOr<xds::core::v3::ResourceName> decoded = decodeUrn(resource_name);
+  return decoded.ok() && is_glob(decoded->id());
 }
 
 absl::StatusOr<std::string>
