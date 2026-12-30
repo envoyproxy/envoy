@@ -328,6 +328,27 @@ TEST_P(NewGrpcMuxImplTest, LegacyWildcardAndNamedWatchBeforeStartDropsWildcard) 
   expectSendMessage({.type_url = "foo", .resource_names_unsubscribe = {"x"}});
 }
 
+TEST_P(NewGrpcMuxImplTest, EmptyPrefixGlobOnlyWatchDoesNotSendLegacyWildcard) {
+  // No-op for the legacy mux, which always uses the legacy wildcard.
+  disableExplicitWildcardInterest();
+  setup();
+  InSequence s;
+  auto glob_sub = grpc_mux_->addWatch("foo", {"/*"}, callbacks_, resource_decoder_, {});
+  EXPECT_CALL(*async_client_, startRaw(_, _, _, _)).WillOnce(Return(&async_stream_));
+  // Neither "/*" nor an empty (legacy wildcard) request is sent.
+  EXPECT_CALL(async_stream_, sendMessageRaw_(_, _)).Times(0);
+  grpc_mux_->start();
+  testing::Mock::VerifyAndClearExpectations(&async_stream_);
+
+  expectSendMessage({.type_url = "foo", .resource_names_subscribe = {"x"}});
+  auto x_sub = grpc_mux_->addWatch("foo", {"x"}, callbacks_, resource_decoder_, {});
+
+  expectSendMessage({.type_url = "foo", .resource_names_unsubscribe = {"x"}});
+  x_sub.reset();
+  // Dropping "/*" sends nothing.
+  glob_sub.reset();
+}
+
 TEST_P(NewGrpcMuxImplTest, WildcardWatchRemovedAndAddedAgainOnSameStream) {
   if (!isUnifiedMuxTest()) {
     delete async_client_;

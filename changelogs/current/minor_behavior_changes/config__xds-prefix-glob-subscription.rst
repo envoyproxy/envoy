@@ -11,4 +11,4 @@ lists ``<prefix>/*`` in ``removed_resources`` to tell that the collection is emp
 removes every resource held under it that is not subscribed to by its exact name. See
 :ref:`glob collection subscriptions <xds_protocol_delta_prefix_glob>`. This behavior can be
 reverted by setting the runtime guard ``envoy.restart_features.xds_prefix_glob_subscription`` to
-``false``.
+``false`` at startup.

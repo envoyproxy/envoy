@@ -575,12 +575,8 @@ WatchMap::findAdditions(const absl::flat_hash_set<std::string>& newly_added_to_w
                         Watch* watch) {
   absl::flat_hash_set<std::string> newly_added_to_subscription;
   for (const auto& name : newly_added_to_watch) {
-    if (enable_prefix_glob_subscription_ && name == EmptyPrefixGlob) {
-      // A glob with an empty prefix is invalid, so it is never subscribed to. Config can name it,
-      // so this is not a bug; the watch is left to its initial fetch timeout.
-      ENVOY_LOG(warn, "WatchMap: the \"/*\" glob is invalid and is not subscribed to");
-      continue;
-    }
+    // The invalid empty-prefix glob "/*" is tracked like any other name, so that the delta
+    // subscription state sees it, and it is that state which keeps it off the wire.
     if (enable_prefix_glob_subscription_ && Utility::isPrefixGlob(name)) {
       prefix_glob_interest_[Utility::prefixGlobNamespace(name)].insert(watch);
     }
@@ -603,10 +599,6 @@ WatchMap::findRemovals(const absl::flat_hash_set<std::string>& newly_removed_fro
                        Watch* watch) {
   absl::flat_hash_set<std::string> newly_removed_from_subscription;
   for (const auto& name : newly_removed_from_watch) {
-    if (enable_prefix_glob_subscription_ && name == EmptyPrefixGlob) {
-      // findAdditions() never subscribed to it.
-      continue;
-    }
     if (enable_prefix_glob_subscription_ && Utility::isPrefixGlob(name)) {
       if (auto it = prefix_glob_interest_.find(Utility::prefixGlobNamespace(name));
           it != prefix_glob_interest_.end()) {

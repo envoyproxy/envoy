@@ -35,9 +35,12 @@ void DeltaSubscriptionState::updateSubscriptionInterest(
     const absl::flat_hash_set<std::string>& cur_removed) {
   for (const auto& a : cur_added) {
     if (enable_prefix_glob_subscription_ && a == EmptyPrefixGlob) {
-      // A glob with an empty prefix is invalid, so it is never sent to the server. WatchMap drops
-      // "/*" before it reaches here, so this is an internal invariant.
-      IS_ENVOY_BUG("delta subscription: the \"/*\" glob is invalid and is not subscribed to");
+      // A glob with an empty prefix is invalid, so it is never sent to the server. Config can name
+      // it, so this is not a bug; the watch is left to its initial fetch timeout. It is still a
+      // named interest, so it ends the initial legacy wildcard: a watch named only "/*" must not
+      // ask for every resource of the type.
+      ENVOY_LOG(warn, "delta subscription: the \"/*\" glob is invalid and is not subscribed to");
+      in_initial_legacy_wildcard_ = false;
       continue;
     }
     if (in_initial_legacy_wildcard_ && a != Wildcard) {

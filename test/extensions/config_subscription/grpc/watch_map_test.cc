@@ -1186,7 +1186,7 @@ TEST(WatchMapTest, PrefixGlobDoesNotMatchEmptyId) {
   doDeltaUpdate(watch_map, update, {}, "v1");
 }
 
-TEST(WatchMapTest, EmptyPrefixGlobIsNotSubscribed) {
+TEST(WatchMapTest, EmptyPrefixGlobIsPassedToSubscriptionAsPlainName) {
   MockSubscriptionCallbacks callbacks;
   TestUtility::TestOpaqueResourceDecoderImpl<envoy::config::endpoint::v3::ClusterLoadAssignment>
       resource_decoder("cluster_name");
@@ -1195,16 +1195,21 @@ TEST(WatchMapTest, EmptyPrefixGlobIsNotSubscribed) {
   WatchMap watch_map("ClusterLoadAssignmentType", &config_validators, {}, dispatcher,
                      /*is_delta=*/true);
   Watch* watch = watch_map.addWatch(callbacks, resource_decoder);
-  // Config can name "/*", so it is only logged.
-  AddedRemoved empty_glob_added_removed({}, {});
-  EXPECT_LOG_CONTAINS("warn", "the \"/*\" glob is invalid and is not subscribed to",
-                      empty_glob_added_removed = watch_map.updateWatchInterest(watch, {"/*"}));
-  EXPECT_TRUE(empty_glob_added_removed.added_.empty());
-
-  // Whether or not "/*" was recorded on the watch above, it never reaches the subscription.
-  AddedRemoved added_removed = watch_map.updateWatchInterest(watch, {"ns1/*"});
-  EXPECT_EQ(absl::flat_hash_set<std::string>({"ns1/*"}), added_removed.added_);
+  // The delta subscription state keeps "/*" off the wire.
+  AddedRemoved added_removed = watch_map.updateWatchInterest(watch, {"/*"});
+  EXPECT_EQ(absl::flat_hash_set<std::string>({"/*"}), added_removed.added_);
   EXPECT_TRUE(added_removed.removed_.empty());
+
+  // A watch named only "/*" is not a wildcard watch and matches no "<prefix>/<id>" resource.
+  Protobuf::RepeatedPtrField<Protobuf::Any> update;
+  std::ignore = update.Add()->PackFrom(namedCla("a"));
+  std::ignore = update.Add()->PackFrom(namedCla("ns1/a"));
+  EXPECT_CALL(callbacks, onConfigUpdate(_, _, _)).Times(0);
+  doDeltaUpdate(watch_map, update, {}, "v1");
+
+  added_removed = watch_map.updateWatchInterest(watch, {"ns1/*"});
+  EXPECT_EQ(absl::flat_hash_set<std::string>({"ns1/*"}), added_removed.added_);
+  EXPECT_EQ(absl::flat_hash_set<std::string>({"/*"}), added_removed.removed_);
   watch_map.updateWatchInterest(watch, {});
   watch_map.removeWatch(watch);
 }

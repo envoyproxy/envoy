@@ -979,8 +979,9 @@ Glob collection subscriptions
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Envoy supports single-level glob collection subscriptions for resource names that are not
-``xdstp://`` URIs, following the `xRFC TP4 proposal <https://github.com/cncf/xds/pull/149>`_, which
-is still an open proposal. They are only supported by the incremental xDS protocol variants.
+``xdstp://`` URIs, following the
+`xRFC TP4 proposal <https://github.com/cncf/xds/blob/main/proposals/TP4-plain-name-glob-collections.md>`_.
+They are only supported by the incremental xDS protocol variants.
 
 A client subscribes to the collection ``<prefix>/*`` by listing it in
 :ref:`resource_names_subscribe <envoy_v3_api_field_service.discovery.v3.DeltaDiscoveryRequest.resource_names_subscribe>`.
@@ -1009,8 +1010,8 @@ again. When the client unsubscribes from a glob, Envoy drops the resources it re
 glob, except those still covered by the wildcard or subscribed to by their exact names.
 
 This behavior can be disabled by setting the runtime guard
-``envoy.restart_features.xds_prefix_glob_subscription`` to ``false``, in which case a name ending
-in ``/*`` is a plain resource name.
+``envoy.restart_features.xds_prefix_glob_subscription`` to ``false`` at startup, in which case a
+name ending in ``/*`` is a plain resource name.
 
 .. _extension_envoy.config_subscription.rest:
 

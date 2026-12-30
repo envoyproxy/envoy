@@ -11,6 +11,7 @@
 #include "test/mocks/config/mocks.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/local_info/mocks.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/test_runtime.h"
 
@@ -2009,8 +2010,9 @@ TEST_F(DeltaSubscriptionStateTestBlank, PrefixGlobNamedResourceIsRejected) {
 }
 
 TEST_F(DeltaSubscriptionStateTestBlank, EmptyPrefixGlobIsNotSubscribed) {
-  EXPECT_ENVOY_BUG(updateSubscriptionInterest({"/*"}, {}),
-                   "the \"/*\" glob is invalid and is not subscribed to");
+  EXPECT_LOG_CONTAINS("warn", "the \"/*\" glob is invalid and is not subscribed to",
+                      updateSubscriptionInterest({"/*"}, {}));
+  EXPECT_FALSE(subscriptionUpdatePending());
   updateSubscriptionInterest({"ns1/*"}, {});
   auto req = getNextRequestAckless();
   EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
@@ -2046,6 +2048,21 @@ TEST_F(LegacyWildcardDeltaSubscriptionStateTestBlank,
   req = getNextRequestAckless();
   EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
   EXPECT_THAT(req->initial_resource_versions(), UnorderedElementsAre(Pair("ns1/a", "1")));
+}
+
+TEST_F(LegacyWildcardDeltaSubscriptionStateTestBlank, EmptyPrefixGlobEndsInitialLegacyWildcard) {
+  // Nothing is named yet, so the first request would be the legacy wildcard.
+  EXPECT_TRUE(subscriptionUpdatePending());
+  EXPECT_LOG_CONTAINS("warn", "the \"/*\" glob is invalid and is not subscribed to",
+                      updateSubscriptionInterest({"/*"}, {}));
+  EXPECT_FALSE(subscriptionUpdatePending());
+  // Still no legacy wildcard on a new stream.
+  markStreamFresh(true);
+  EXPECT_FALSE(subscriptionUpdatePending());
+
+  updateSubscriptionInterest({"ns1/*"}, {});
+  auto req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("ns1/*"));
 }
 
 class PrefixGlobDisabledDeltaSubscriptionStateTest : public DeltaSubscriptionStateTestBase {
