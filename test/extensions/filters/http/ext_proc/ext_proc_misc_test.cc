@@ -171,6 +171,16 @@ protected:
     }
   }
 
+  void processResponseBodyMessage() {
+    ProcessingRequest request;
+    ASSERT_TRUE(processor_stream_->waitForGrpcMessage(*dispatcher_, request));
+    ASSERT_TRUE(request.has_response_body());
+    EXPECT_FALSE(request.response_body().end_of_stream());
+    ProcessingResponse response;
+    response.mutable_response_body();
+    processor_stream_->sendGrpcMessage(response);
+  }
+
   void verifyDownstreamResponse(IntegrationStreamDecoder& response, int status_code) {
     ASSERT_TRUE(response.waitForEndStream());
     EXPECT_TRUE(response.complete());
@@ -357,6 +367,72 @@ TEST_P(ExtProcMiscIntegrationTest, WebSocketExtProcStreamedRequestBody) {
 
   // Tunnel data from the upstream reaches the client.
   upstream_request_->encodeData("server-frame", false);
+  response->waitForBodyData(12);
+  EXPECT_EQ("server-frame", response->body());
+
+  cleanupUpstreamAndDownstream();
+}
+
+// With BUFFERED body modes and stream_tunneled_body, a WebSocket upgrade is not held until the
+// stream idle timeout: the handshake reaches the upstream, and tunnel data in both directions is
+// streamed through ext_proc.
+TEST_P(ExtProcMiscIntegrationTest, WebSocketExtProcBufferedBodiesWithStreamTunneledBody) {
+  if (!isEnvoyGrpc()) {
+    return;
+  }
+
+  http_codec_type_ = Http::CodecType::HTTP1;
+  proto_config_.set_stream_tunneled_body(true);
+  proto_config_.mutable_processing_mode()->set_request_body_mode(ProcessingMode::BUFFERED);
+  proto_config_.mutable_processing_mode()->set_response_body_mode(ProcessingMode::BUFFERED);
+
+  auto* allowed_headers = proto_config_.mutable_forward_rules()->mutable_allowed_headers();
+  allowed_headers->add_patterns()->set_exact("upgrade");
+  allowed_headers->add_patterns()->set_exact("connection");
+
+  config_helper_.addConfigModifier(
+      [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+             hcm) { hcm.add_upgrade_configs()->set_upgrade_type("websocket"); });
+
+  initializeConfig();
+  HttpIntegrationTest::initialize();
+
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  Http::TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.addCopy(LowerCaseString("upgrade"), "websocket");
+  headers.addCopy(LowerCaseString("connection"), "Upgrade");
+  auto encoder_decoder =
+      codec_client_->startRequest(withClientWebSocketKey(downstreamProtocol(), headers));
+  request_encoder_ = &encoder_decoder.first;
+  auto response = std::move(encoder_decoder.second);
+
+  processRequestHeadersMessage(*grpc_upstreams_[0], true, std::nullopt);
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+
+  upstream_request_->encodeHeaders(
+      withWebSocketAccept(upstreamProtocol(), upstream_request_->headers(),
+                          Http::TestResponseHeaderMapImpl{{":status", "101"},
+                                                          {"connection", "upgrade"},
+                                                          {"upgrade", "websocket"}}),
+      false);
+  processResponseHeadersMessage(*grpc_upstreams_[0], false, std::nullopt);
+
+  response->waitForHeaders();
+  EXPECT_EQ("101", response->headers().getStatusValue());
+
+  codec_client_->sendData(*request_encoder_, "client-frame", false);
+  processRequestBodyMessage(*grpc_upstreams_[0], false, [](const HttpBody& body, BodyResponse&) {
+    EXPECT_FALSE(body.end_of_stream());
+    return true;
+  });
+  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, 12));
+
+  upstream_request_->encodeData("server-frame", false);
+  processResponseBodyMessage();
   response->waitForBodyData(12);
   EXPECT_EQ("server-frame", response->body());
 

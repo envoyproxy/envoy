@@ -250,6 +250,40 @@ TEST_F(HttpFilterTest, StreamingAllDataInObservabilityMode) {
   EXPECT_EQ(1, config_->stats().streams_closed_.value());
 }
 
+// Observability mode never waits for a body, so stream_tunneled_body leaves a BUFFERED body of an
+// upgrade request as it is there, and no body message goes to the processor.
+TEST_F(HttpFilterTest, StreamTunneledBodyDoesNotApplyInObservabilityMode) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  observability_mode: true
+  stream_tunneled_body: true
+  processing_mode:
+    request_body_mode: "BUFFERED"
+    response_body_mode: "NONE"
+  )EOF");
+  observability_mode_ = true;
+
+  HttpTestUtility::addDefaultHeaders(request_headers_);
+  request_headers_.addCopy(LowerCaseString("connection"), "Upgrade");
+  request_headers_.addCopy(LowerCaseString("upgrade"), "websocket");
+  EXPECT_CALL(decoder_callbacks_, decodingBuffer()).WillRepeatedly(Return(nullptr));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_EQ(1, config_->stats().stream_msgs_sent_.value());
+
+  Buffer::OwnedImpl req_chunk("tunnel bytes");
+  filter_->decodeData(req_chunk, false);
+  EXPECT_EQ(1, config_->stats().stream_msgs_sent_.value());
+
+  deferred_close_timer_ = new Event::MockTimer(&dispatcher_);
+  EXPECT_CALL(*deferred_close_timer_,
+              enableTimer(std::chrono::milliseconds(DEFAULT_DEFERRED_CLOSE_TIMEOUT_MS), _));
+  filter_->onDestroy();
+  deferred_close_timer_->invokeCallback();
+}
+
 } // namespace
 } // namespace ExternalProcessing
 } // namespace HttpFilters

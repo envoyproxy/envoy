@@ -2042,6 +2042,315 @@ TEST_F(HttpFilterTest, PostAndChangeRequestBodyBuffered) {
   EXPECT_EQ(1, config_->stats().streams_closed_.value());
 }
 
+// An upgrade request's body never ends, so with stream_tunneled_body a BUFFERED request body is
+// processed as STREAMED, and the request headers continue once the processor answers them.
+TEST_F(HttpFilterTest, UpgradeRequestBufferedBodyIsStreamed) {
+  initialize(R"EOF(
+  stream_tunneled_body: true
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SKIP"
+    request_body_mode: "BUFFERED"
+    response_body_mode: "NONE"
+    request_trailer_mode: "SKIP"
+    response_trailer_mode: "SKIP"
+  )EOF");
+
+  request_headers_.addCopy(LowerCaseString("connection"), "Upgrade");
+  request_headers_.addCopy(LowerCaseString("upgrade"), "websocket");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  ASSERT_TRUE(last_request_.has_protocol_config());
+  EXPECT_EQ(last_request_.protocol_config().request_body_mode(), ProcessingMode::STREAMED);
+
+  EXPECT_CALL(decoder_callbacks_, injectDecodedHeadersToFilterChain(false));
+  processRequestHeaders(true, std::nullopt);
+
+  Buffer::OwnedImpl got_request_body;
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, false))
+      .WillOnce([&got_request_body](Buffer::Instance& data, bool) { got_request_body.move(data); });
+  Buffer::OwnedImpl req_data("tunnel bytes");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, false));
+  ASSERT_TRUE(last_request_.has_request_body());
+  EXPECT_EQ(last_request_.request_body().body(), "tunnel bytes");
+  EXPECT_FALSE(last_request_.request_body().end_of_stream());
+  processRequestBody(std::nullopt, false);
+  EXPECT_EQ(got_request_body.toString(), "tunnel bytes");
+  filter_->onDestroy();
+}
+
+// The same upgrade request without stream_tunneled_body keeps the BUFFERED body mode, so the
+// request headers stay held after the processor answers them.
+TEST_F(HttpFilterTest, UpgradeRequestBufferedBodyStaysBufferedByDefault) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SKIP"
+    request_body_mode: "BUFFERED"
+    response_body_mode: "NONE"
+    request_trailer_mode: "SKIP"
+    response_trailer_mode: "SKIP"
+  )EOF");
+
+  request_headers_.addCopy(LowerCaseString("connection"), "Upgrade");
+  request_headers_.addCopy(LowerCaseString("upgrade"), "websocket");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  ASSERT_TRUE(last_request_.has_protocol_config());
+  EXPECT_EQ(last_request_.protocol_config().request_body_mode(), ProcessingMode::BUFFERED);
+
+  EXPECT_CALL(decoder_callbacks_, injectDecodedHeadersToFilterChain(_)).Times(0);
+  EXPECT_CALL(decoder_callbacks_, continueDecoding()).Times(0);
+  processRequestHeaders(true, std::nullopt);
+  filter_->onDestroy();
+}
+
+// A CONNECT request's body never ends either, and the processor sees STREAMED for it.
+TEST_F(HttpFilterTest, ConnectRequestBufferedPartialBodyIsStreamed) {
+  initialize(R"EOF(
+  stream_tunneled_body: true
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SKIP"
+    request_body_mode: "BUFFERED_PARTIAL"
+    response_body_mode: "NONE"
+    request_trailer_mode: "SKIP"
+    response_trailer_mode: "SKIP"
+  )EOF");
+
+  request_headers_.setMethod("CONNECT");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  ASSERT_TRUE(last_request_.has_protocol_config());
+  EXPECT_EQ(last_request_.protocol_config().request_body_mode(), ProcessingMode::STREAMED);
+  EXPECT_CALL(decoder_callbacks_, injectDecodedHeadersToFilterChain(false));
+  processRequestHeaders(true, std::nullopt);
+  filter_->onDestroy();
+}
+
+// A request that is not a tunnel keeps its BUFFERED body mode with stream_tunneled_body.
+TEST_F(HttpFilterTest, PlainRequestBufferedBodyStaysBufferedWithStreamTunneledBody) {
+  initialize(R"EOF(
+  stream_tunneled_body: true
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SKIP"
+    request_body_mode: "BUFFERED"
+    response_body_mode: "NONE"
+    request_trailer_mode: "SKIP"
+    response_trailer_mode: "SKIP"
+  )EOF");
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  ASSERT_TRUE(last_request_.has_protocol_config());
+  EXPECT_EQ(last_request_.protocol_config().request_body_mode(), ProcessingMode::BUFFERED);
+  EXPECT_CALL(decoder_callbacks_, injectDecodedHeadersToFilterChain(_)).Times(0);
+  processRequestHeaders(true, std::nullopt);
+  filter_->onDestroy();
+}
+
+// The config of a filter that sends the response headers with a BUFFERED response body, after a
+// request whose headers are skipped.
+std::string bufferedResponseConfig(bool stream_tunneled_body) {
+  return absl::StrCat(stream_tunneled_body ? "  stream_tunneled_body: true\n" : "", R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    response_header_mode: "SEND"
+    request_body_mode: "NONE"
+    response_body_mode: "BUFFERED"
+    request_trailer_mode: "SKIP"
+    response_trailer_mode: "SKIP"
+  )EOF");
+}
+
+// A 101 response's body never ends, so with stream_tunneled_body a BUFFERED response body is
+// processed as STREAMED, and the response headers continue once the processor answers them.
+TEST_F(HttpFilterTest, SwitchingProtocolsResponseBufferedBodyIsStreamed) {
+  initialize(bufferedResponseConfig(true));
+
+  request_headers_.addCopy(LowerCaseString("connection"), "Upgrade");
+  request_headers_.addCopy(LowerCaseString("upgrade"), "websocket");
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+
+  response_headers_.addCopy(LowerCaseString(":status"), "101");
+  response_headers_.addCopy(LowerCaseString("connection"), "Upgrade");
+  response_headers_.addCopy(LowerCaseString("upgrade"), "websocket");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  // The response headers are the stream's first message, so its protocol config shows the switch.
+  ASSERT_TRUE(last_request_.has_protocol_config());
+  EXPECT_EQ(last_request_.protocol_config().response_body_mode(), ProcessingMode::STREAMED);
+  EXPECT_CALL(encoder_callbacks_, injectEncodedHeadersToFilterChain(false));
+  processResponseHeaders(true, std::nullopt);
+
+  Buffer::OwnedImpl got_response_body;
+  EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, false))
+      .WillOnce(
+          [&got_response_body](Buffer::Instance& data, bool) { got_response_body.move(data); });
+  Buffer::OwnedImpl resp_data("server frame");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, false));
+  ASSERT_TRUE(last_request_.has_response_body());
+  EXPECT_FALSE(last_request_.response_body().end_of_stream());
+  processResponseBody(std::nullopt, false);
+  EXPECT_EQ(got_response_body.toString(), "server frame");
+  filter_->onDestroy();
+}
+
+// A 101 response without stream_tunneled_body keeps its BUFFERED body mode.
+TEST_F(HttpFilterTest, SwitchingProtocolsResponseBufferedBodyStaysBufferedByDefault) {
+  initialize(bufferedResponseConfig(false));
+  request_headers_.addCopy(LowerCaseString("connection"), "Upgrade");
+  request_headers_.addCopy(LowerCaseString("upgrade"), "websocket");
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  response_headers_.addCopy(LowerCaseString(":status"), "101");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_CALL(encoder_callbacks_, injectEncodedHeadersToFilterChain(_)).Times(0);
+  processResponseHeaders(true, std::nullopt);
+  filter_->onDestroy();
+}
+
+// A declined upgrade gets an ordinary status, so its response keeps its BUFFERED body mode.
+TEST_F(HttpFilterTest, DeclinedUpgradeResponseBufferedBodyStaysBuffered) {
+  initialize(bufferedResponseConfig(true));
+  request_headers_.addCopy(LowerCaseString("connection"), "Upgrade");
+  request_headers_.addCopy(LowerCaseString("upgrade"), "websocket");
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  response_headers_.addCopy(LowerCaseString(":status"), "200");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_CALL(encoder_callbacks_, injectEncodedHeadersToFilterChain(_)).Times(0);
+  processResponseHeaders(true, std::nullopt);
+  filter_->onDestroy();
+}
+
+// A 101 status after a request that was no upgrade keeps the response's BUFFERED body mode.
+TEST_F(HttpFilterTest, SwitchingProtocolsWithoutUpgradeRequestStaysBuffered) {
+  initialize(bufferedResponseConfig(true));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  response_headers_.addCopy(LowerCaseString(":status"), "101");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_CALL(encoder_callbacks_, injectEncodedHeadersToFilterChain(_)).Times(0);
+  processResponseHeaders(true, std::nullopt);
+  filter_->onDestroy();
+}
+
+// A 200 answer to a CONNECT request opens a tunnel, so its BUFFERED response body is streamed.
+TEST_F(HttpFilterTest, ConnectResponseBufferedBodyIsStreamed) {
+  initialize(bufferedResponseConfig(true));
+  request_headers_.setMethod("CONNECT");
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  response_headers_.addCopy(LowerCaseString(":status"), "200");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_CALL(encoder_callbacks_, injectEncodedHeadersToFilterChain(false));
+  processResponseHeaders(true, std::nullopt);
+  filter_->onDestroy();
+}
+
+// A declined CONNECT request is answered with an ordinary status, so its response keeps BUFFERED.
+TEST_F(HttpFilterTest, DeclinedConnectResponseBufferedBodyStaysBuffered) {
+  initialize(bufferedResponseConfig(true));
+  request_headers_.setMethod("CONNECT");
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  response_headers_.addCopy(LowerCaseString(":status"), "503");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_CALL(encoder_callbacks_, injectEncodedHeadersToFilterChain(_)).Times(0);
+  processResponseHeaders(true, std::nullopt);
+  filter_->onDestroy();
+}
+
+// A processor's mode_override cannot put a tunneled request back into BUFFERED.
+TEST_F(HttpFilterTest, ModeOverrideToBufferedOnUpgradeRequestStaysStreamed) {
+  initialize(R"EOF(
+  stream_tunneled_body: true
+  allow_mode_override: true
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SKIP"
+    request_body_mode: "STREAMED"
+    response_body_mode: "NONE"
+    request_trailer_mode: "SKIP"
+    response_trailer_mode: "SKIP"
+  )EOF");
+
+  request_headers_.addCopy(LowerCaseString("connection"), "Upgrade");
+  request_headers_.addCopy(LowerCaseString("upgrade"), "websocket");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_CALL(decoder_callbacks_, injectDecodedHeadersToFilterChain(false));
+  processRequestHeaders(
+      true, [](const HttpHeaders&, ProcessingResponse& response, HeadersResponse&) {
+        response.mutable_mode_override()->set_request_body_mode(ProcessingMode::BUFFERED);
+      });
+  filter_->onDestroy();
+}
+
+// An upgrade request that ends with its headers has no tunnel body, so it keeps BUFFERED.
+TEST_F(HttpFilterTest, HeaderOnlyUpgradeRequestKeepsBufferedBodyMode) {
+  initialize(R"EOF(
+  stream_tunneled_body: true
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SKIP"
+    request_body_mode: "BUFFERED"
+    response_body_mode: "NONE"
+    request_trailer_mode: "SKIP"
+    response_trailer_mode: "SKIP"
+  )EOF");
+
+  request_headers_.addCopy(LowerCaseString("connection"), "Upgrade");
+  request_headers_.addCopy(LowerCaseString("upgrade"), "websocket");
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, true));
+  ASSERT_TRUE(last_request_.has_protocol_config());
+  EXPECT_EQ(last_request_.protocol_config().request_body_mode(), ProcessingMode::BUFFERED);
+  processRequestHeaders(false, std::nullopt);
+  filter_->onDestroy();
+}
+
+// With the request headers skipped, the first message is the body, and it is streamed.
+TEST_F(HttpFilterTest, UpgradeRequestWithSkippedHeadersStreamsBufferedBody) {
+  initialize(R"EOF(
+  stream_tunneled_body: true
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SKIP"
+    response_header_mode: "SKIP"
+    request_body_mode: "BUFFERED"
+    response_body_mode: "NONE"
+    request_trailer_mode: "SKIP"
+    response_trailer_mode: "SKIP"
+  )EOF");
+
+  request_headers_.addCopy(LowerCaseString("connection"), "Upgrade");
+  request_headers_.addCopy(LowerCaseString("upgrade"), "websocket");
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  Buffer::OwnedImpl req_data("tunnel bytes");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(req_data, false));
+  ASSERT_TRUE(last_request_.has_protocol_config());
+  EXPECT_EQ(last_request_.protocol_config().request_body_mode(), ProcessingMode::STREAMED);
+  ASSERT_TRUE(last_request_.has_request_body());
+  EXPECT_FALSE(last_request_.request_body().end_of_stream());
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, false));
+  processRequestBody(std::nullopt, false);
+  filter_->onDestroy();
+}
+
 // Using a configuration with buffering set for the request body,
 // test the filter with a processor that changes the request body,
 // passing the data in chunks that come before the request callback

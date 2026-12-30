@@ -12,6 +12,7 @@
 #include "envoy/extensions/filters/http/ext_proc/v3/processing_mode.pb.h"
 
 #include "source/common/config/utility.h"
+#include "source/common/http/header_utility.h"
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
@@ -322,6 +323,7 @@ FilterConfig::FilterConfig(const ExternalProcessor& config,
       graceful_grpc_close_(
           Runtime::runtimeFeatureEnabled("envoy.reloadable_features.ext_proc_graceful_grpc_close")),
       allow_content_length_header_(config.allow_content_length_header()),
+      stream_tunneled_body_(config.stream_tunneled_body()),
       emit_client_span_(PROTOBUF_GET_WRAPPED_OR_DEFAULT(config, emit_client_span, true)),
       max_streamed_body_chunk_size_(
           config.has_max_streamed_body_chunk_size()
@@ -997,6 +999,13 @@ FilterHeadersStatus Filter::onHeaders(ProcessorState& state,
 FilterHeadersStatus Filter::decodeHeaders(RequestHeaderMap& headers, bool end_stream) {
   ENVOY_STREAM_LOG(trace, "decodeHeaders: end_stream = {}", *decoder_callbacks_, end_stream);
   mergePerRouteConfig();
+  // Observability mode never waits for the body, so only a mode that holds the stream needs this.
+  if (config_->streamTunneledBody() && !config_->observabilityMode() && !end_stream &&
+      (Http::HeaderUtility::isConnect(headers) || Http::Utility::isUpgrade(headers))) {
+    ENVOY_STREAM_LOG(debug, "Processing the body of a tunneled request as STREAMED",
+                     *decoder_callbacks_);
+    decoding_state_.setBodyIsTunnel();
+  }
 
   // Send headers in observability mode.
   if (decoding_state_.sendHeaders() && config_->observabilityMode()) {
@@ -1445,11 +1454,34 @@ FilterTrailersStatus Filter::decodeTrailers(RequestTrailerMap& trailers) {
   return status;
 }
 
+namespace {
+
+// True for a 101 answer to an upgrade request or a 200 answer to a CONNECT request.
+bool isTunnelResponse(const Http::RequestHeaderMap* request_headers,
+                      const Http::ResponseHeaderMap& response_headers) {
+  if (Http::HeaderUtility::isConnectResponse(request_headers, response_headers)) {
+    return true;
+  }
+  // A 101 answers an upgrade request. A declined upgrade gets an ordinary status and keeps its
+  // body mode.
+  return request_headers != nullptr && Http::Utility::isUpgrade(*request_headers) &&
+         Http::Utility::getResponseStatusOrNullopt(response_headers) ==
+             static_cast<uint64_t>(Http::Code::SwitchingProtocols);
+}
+
+} // namespace
+
 FilterHeadersStatus Filter::encodeHeaders(ResponseHeaderMap& headers, bool end_stream) {
   ENVOY_STREAM_LOG(trace, "encodeHeaders end_stream = {}", *decoder_callbacks_, end_stream);
   // Try to merge the route config again in case the decodeHeaders() is not called when processing
   // local reply.
   mergePerRouteConfig();
+  if (config_->streamTunneledBody() && !config_->observabilityMode() && !end_stream &&
+      isTunnelResponse(encoding_state_.requestHeaders(), headers)) {
+    ENVOY_STREAM_LOG(debug, "Processing the body of a tunneled response as STREAMED",
+                     *decoder_callbacks_);
+    encoding_state_.setBodyIsTunnel();
+  }
 
   if (encoding_state_.sendHeaders() && config_->observabilityMode()) {
     return sendHeadersInObservabilityMode(headers, encoding_state_, end_stream);
