@@ -580,7 +580,7 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
             udp_session_a: UdpSession) -> UdpSession:
         log.info("checking udp sessions during drain")
         udp_session_b = await self._open_udp_session(stack)
-        response = await udp_session_a.request(b"hello")
+        response = await udp_session_a.request(b"after-child-start")
         self.assertTrue(response.endswith(b" via-slow"), response)
         response = await udp_session_b.request(b"hello")
         self.assertTrue(response.endswith(b" via-fast"), response)
@@ -627,7 +627,7 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
             upstream_port=UPSTREAM_SLOW_PORT,
             udp_upstream_port=UPSTREAM_UDP_SLOW_PORT,
             file_path=self.slow_config_path,
-            udp_idle_timeout="5s")
+            udp_idle_timeout=f"{STARTUP_TOLERANCE_SECONDS * 2}s")
         async with contextlib.AsyncExitStack() as stack:
             stack.callback(self.slow_upstream.allow_write_completion.set)
             await self._test_connection_handoffs(stack, terminate_drained_parent=True)
@@ -642,9 +642,10 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         await self._start_hot_restart_child(
             stack, base_id,
             parent_shutdown_time=600 if terminate_drained_parent else STARTUP_TOLERANCE_SECONDS * 2)
+        udp_session_b = await self._assert_udp_sessions_during_drain(stack, udp_session_a)
         await self._assert_new_requests_go_to_fast(
             "new requests after hot restart begins should go to new cluster")
-        udp_session_b = await self._assert_udp_sessions_during_drain(stack, udp_session_a)
+        await self._assert_slow_requests_complete_on_old_instance(slow_responses)
         if terminate_drained_parent:
             for i in range(3):
                 for session, upstream in [(udp_session_a, b" via-slow"),
@@ -653,7 +654,6 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(await session.request(payload, retry=False), payload + upstream)
                 await asyncio.sleep(1)
                 self.assertIsNone(envoy_process_1.returncode)
-        await self._assert_slow_requests_complete_on_old_instance(slow_responses)
         log.info("waiting for parent instance to terminate")
         if terminate_drained_parent:
             returncode = await asyncio.wait_for(envoy_process_1.wait(), timeout=30)
