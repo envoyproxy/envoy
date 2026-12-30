@@ -136,6 +136,9 @@ public:
   // Returns a ParserStatus representing the internal state of the parser.
   virtual ParserStatus getStatus() const PURE;
 
+  // The accessors below describe the message being parsed, so call them from the callbacks:
+  // BalsaParser frees a message's headers once the message is complete.
+
   // Returns the status code stored in the parser structure. For responses only.
   virtual Http::Code statusCode() const PURE;
 

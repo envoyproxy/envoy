@@ -69,6 +69,9 @@ private:
   // Typical use would be `status_ = convertResult(result);`
   ABSL_MUST_USE_RESULT ParserStatus convertResult(CallbackResult result) const;
 
+  // Resets the framer, freeing the header buffer, if the current message is complete.
+  void resetIfMessageDone();
+
   quiche::BalsaFrame framer_;
   quiche::BalsaHeaders headers_;
 
@@ -84,8 +87,6 @@ private:
   bool headers_done_ = false;
   // True once the current message has reported obsolete line folding.
   bool obsolete_line_folding_seen_ = false;
-  // True until the first byte of the second message arrives.
-  bool first_message_ = true;
   ParserStatus status_ = ParserStatus::Ok;
   // An error message, often seemingly arbitrary to match http-parser behavior.
   absl::string_view error_message_;
