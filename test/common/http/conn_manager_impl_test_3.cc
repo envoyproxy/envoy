@@ -1058,6 +1058,7 @@ TEST_P(OverloadRequestRejectionTest, BypassOnlyWhenConfigured) {
   }
   startRequest(true);
   EXPECT_EQ(bypass ? 0U : 1U, stats_.named_.downstream_rq_overload_close_.value());
+  EXPECT_EQ(bypass ? 1U : 0U, stats_.named_.downstream_rq_overload_exempt_.value());
   if (bypass) {
     EXPECT_CALL(response_encoder_, encodeHeaders(_, true));
     expectOnDestroy();
@@ -1066,7 +1067,7 @@ TEST_P(OverloadRequestRejectionTest, BypassOnlyWhenConfigured) {
   }
 }
 
-TEST_P(OverloadRequestRejectionTest, CodecCreationSheddingStillApplies) {
+TEST_F(HttpConnectionManagerImplTest, CodecCreationSheddingStillApplies) {
   Server::MockLoadShedPoint load_shed_point;
   EXPECT_CALL(overload_manager_, getLoadShedPoint(_)).WillRepeatedly(Return(nullptr));
   EXPECT_CALL(overload_manager_,
@@ -1080,6 +1081,37 @@ TEST_P(OverloadRequestRejectionTest, CodecCreationSheddingStillApplies) {
   conn_manager_->onData(fake_input, false);
   delete codec_;
   EXPECT_EQ(1U, stats_.named_.downstream_rq_overload_close_.value());
+}
+
+class OverloadExemptRequestTest : public HttpConnectionManagerImplTest {
+public:
+  bool isOverloadExempt(const RequestHeaderMap&, const StreamInfo::StreamInfo&) const override {
+    return true;
+  }
+};
+
+TEST_F(OverloadExemptRequestTest, ScalingStopAcceptingRequestsIsBypassed) {
+  Server::OverloadActionState stop_accepting_requests(UnitFloat(0.8));
+  ASSERT_EQ(Server::OverloadActionState::Phase::Scaling, stop_accepting_requests.phase());
+  ON_CALL(overload_manager_.overload_state_,
+          getState(Server::OverloadActionNames::get().StopAcceptingRequests))
+      .WillByDefault(ReturnRef(stop_accepting_requests));
+  setup();
+  // A draw of 0.5 would be rejected at a 0.8 shed probability without the exemption.
+  EXPECT_CALL(random_, random())
+      .WillRepeatedly(Return(static_cast<float>(Random::RandomGenerator::max()) * 0.5));
+
+  setupFilterChain(1, 0);
+  EXPECT_CALL(*decoder_filters_[0], decodeHeaders(_, true));
+  startRequest(true);
+
+  EXPECT_EQ(0U, stats_.named_.downstream_rq_overload_close_.value());
+  EXPECT_EQ(1U, stats_.named_.downstream_rq_overload_exempt_.value());
+
+  EXPECT_CALL(response_encoder_, encodeHeaders(_, true));
+  expectOnDestroy();
+  decoder_filters_[0]->callbacks_->encodeHeaders(
+      ResponseHeaderMapPtr{new TestResponseHeaderMapImpl{{":status", "200"}}}, true, "details");
 }
 
 TEST_F(HttpConnectionManagerImplTest, DisableHttp1KeepAliveWhenOverloaded) {

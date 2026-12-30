@@ -273,8 +273,12 @@ connection rejection, codec creation shedding, keepalive disabling and timeout r
 
 The matcher uses the :ref:`unified matching API <arch_overview_matching_api>` with direct source IP
 and request header inputs. It is evaluated after header decoding and before creating HTTP filters,
-when the overload action is active or the load shed point is configured. Other HTTP inputs and
-actions other than ``BypassOverload`` are rejected when configuring the HTTP connection manager.
+when the overload action is active or the load shed point is configured, even when Envoy is not
+currently shedding, so a configured matcher adds per-request matching cost. It runs before the early
+header mutation extensions and internal ``x-envoy-*`` header sanitization. Matching requests are
+counted in the :ref:`downstream_rq_overload_exempt <config_http_conn_man_stats>` statistic. Other
+HTTP inputs and actions other than ``BypassOverload`` are rejected when configuring the HTTP
+connection manager.
 
 For example, the following HTTP connection manager field requires a direct loopback peer and a
 probe marker header:

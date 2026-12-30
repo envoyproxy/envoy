@@ -1119,8 +1119,12 @@ message HttpConnectionManager {
   // creation shedding, keepalive disabling and timeout reduction. A listener with
   // ``bypass_overload_manager`` enabled already bypasses these checks.
   //
-  // The matcher is evaluated after decoding request headers and before running HTTP filters, when
-  // the overload action is active or the load shed point is configured. ``BypassOverload`` is the
+  // The matcher is evaluated after decoding request headers, before the early header mutation
+  // extensions, internal ``x-envoy-*`` header sanitization and HTTP filters have run. It is
+  // evaluated whenever the overload action is active or the load shed point is configured, even
+  // when Envoy is not currently shedding, so a configured matcher adds per-request matching cost on
+  // such connection managers. Requests that match are counted in the
+  // ``downstream_rq_overload_exempt`` statistic. ``BypassOverload`` is the
   // only supported action. Of the HTTP matching inputs, only ``direct_source_ip`` and
   // ``request_headers`` are supported. Unsupported actions and inputs cause configuration
   // rejection.

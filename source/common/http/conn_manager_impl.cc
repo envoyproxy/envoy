@@ -1649,6 +1649,9 @@ void ConnectionManagerImpl::ActiveStream::decodeHeaders(RequestHeaderMapSharedPt
   const bool exempt_from_overload =
       can_shed_request && connection_manager_.config_->isOverloadExempt(
                               *request_headers_, filter_manager_.streamInfo());
+  if (exempt_from_overload) {
+    connection_manager_.stats_.named_.downstream_rq_overload_exempt_.inc();
+  }
   const bool drop_request_due_to_overload =
       !exempt_from_overload &&
       ((connection_manager_.accept_new_http_stream_ != nullptr &&
