@@ -261,6 +261,47 @@ TEST(XdsResourceLocatorTest, AltFragements) {
   }
 }
 
+TEST(XdsResourceIdentifierTest, IsGlobResourceName) {
+  // The wildcard and any name ending in "/*" stand for more than one resource.
+  for (const absl::string_view name : {"*", "/*", "ns/*", "a/b/*", "route_a/*"}) {
+    EXPECT_TRUE(XdsResourceIdentifier::isGlobResourceName(name)) << name;
+  }
+  // A "*" anywhere else is part of one resource's name, and "%2a" is not decoded in a name without
+  // the xdstp: scheme, since such a name is sent as it is.
+  for (const absl::string_view name :
+       {"", "foo", "a*", "*a", "a/*/b", "route_a/", "route_a/vhost1", "ns/%2a", "ns/%2A"}) {
+    EXPECT_FALSE(XdsResourceIdentifier::isGlobResourceName(name)) << name;
+  }
+
+  // An xdstp: glob, including one whose glob or path separator is percent-encoded, which the xDS
+  // muxes decode before sending it.
+  for (const absl::string_view name : {
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/*",
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/*",
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/*?node.id=a",
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/%2a",
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/%2A",
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/%2a",
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/ns%2f*",
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/ns%2F%2A",
+           "xdstp://auth/envoy.config.route.v3.RouteConfiguration/rc/*",
+       }) {
+    EXPECT_TRUE(XdsResourceIdentifier::isGlobResourceName(name)) << name;
+  }
+  // An xdstp: name of one resource, including one whose id holds a "*" that is not a glob.
+  for (const absl::string_view name : {
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/foo",
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/foo?node.id=*",
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/a*",
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/foo%2a",
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/*/b",
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/%2a%2a",
+           "xdstp://auth/envoy.config.cluster.v3.Cluster/ns/%252a",
+       }) {
+    EXPECT_FALSE(XdsResourceIdentifier::isGlobResourceName(name)) << name;
+  }
+}
+
 } // namespace
 } // namespace Config
 } // namespace Envoy

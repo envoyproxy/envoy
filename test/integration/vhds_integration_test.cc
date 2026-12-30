@@ -733,6 +733,38 @@ TEST_P(OnDemandVhdsRecreateStreamRegressionTest,
 
 // VHDS resolves the vhost, but none of its routes match the request: the request gets a 404
 // instead of waiting for VHDS again.
+// A Host of "*" would make the alias the "my_route/*" glob, so it gets a 404 without an on-demand
+// request, and the next on-demand request asks for its own alias only.
+TEST_P(OnDemandVhdsRecreateStreamRegressionTest, VhdsOnDemandGlobHostIsNotRequested) {
+  initialize();
+
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  IntegrationStreamDecoderPtr glob_response =
+      codec_client_->makeHeaderOnlyRequest(Http::TestRequestHeaderMapImpl{
+          {":method", "GET"}, {":path", "/"}, {":scheme", "http"}, {":authority", "*"}});
+  ASSERT_TRUE(glob_response->waitForEndStream());
+  EXPECT_EQ("404", glob_response->headers().getStatusValue());
+
+  IntegrationStreamDecoderPtr response =
+      codec_client_->makeHeaderOnlyRequest(Http::TestRequestHeaderMapImpl{
+          {":method", "GET"}, {":path", "/"}, {":scheme", "http"}, {":authority", "vhost.first"}});
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost,
+                                           {vhdsRequestResourceName("vhost.first")}, {},
+                                           vhds_stream_.get()));
+  sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+      Config::TestTypeUrl::get().VirtualHost, {buildVirtualHost2()}, {}, "2", vhds_stream_.get(),
+      {"my_route/vhost.first"});
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                           vhds_stream_.get()));
+
+  waitForNextUpstreamRequest(1);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  cleanupUpstreamAndDownstream();
+}
+
 TEST_P(OnDemandVhdsRecreateStreamRegressionTest, VhdsOnDemandUpdateNoMatchingRouteReturns404) {
   runVhdsOnDemandNoMatchingRoute();
   cleanupUpstreamAndDownstream();

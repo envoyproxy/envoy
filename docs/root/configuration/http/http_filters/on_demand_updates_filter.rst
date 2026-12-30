@@ -24,6 +24,11 @@ request to be created, :ref:`odcds <envoy_v3_api_field_extensions.filters.http.o
 must be specified and a header specified in :ref:`cluster_header <envoy_v3_api_field_config.route.v3.RouteAction.cluster_header>`
 action must be present in the HTTP request.
 
+An on-demand VHDS or CDS request names exactly one virtual host or cluster. A *Host* or cluster header value that would
+make the requested name the wildcard ``*`` or a glob, one that ends in ``/*`` or, for an ``xdstp://`` name, whose
+percent-decoded id is ``*`` or ends in ``/*``, is answered as not found without asking the server. This can be turned
+off by setting the runtime guard ``envoy.reloadable_features.on_demand_reject_globs`` to ``false``.
+
 On-demand VHDS and on-demand S/RDS can not be used at the same time at this point.
 
 On-demand CDS can also be enabled or disabled per virtual host or route. Specifying an extension config

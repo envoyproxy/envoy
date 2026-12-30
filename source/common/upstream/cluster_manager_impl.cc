@@ -1871,6 +1871,33 @@ ClusterManagerImpl::requestOnDemandClusterDiscovery(uint64_t config_source_key, 
       return;
     }
 
+    if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.on_demand_reject_globs") &&
+        Config::XdsResourceIdentifier::isGlobResourceName(name)) {
+      // The name usually comes from the request, and the wildcard or a glob would subscribe to a
+      // whole collection of clusters rather than one, so it is answered as missing without asking
+      // the server.
+      ENVOY_LOG(debug,
+                "cm odcds: the requested cluster name {} is not the name of one cluster, posting "
+                "missing to {}",
+                name, worker_dispatcher.name());
+      worker_dispatcher.post([invoker = std::move(invoker)] {
+        invoker.invokeAllCallbacks(ClusterDiscoveryStatus::Missing);
+      });
+      return;
+    }
+    if (Config::XdsResourceIdentifier::hasXdsTpScheme(name) &&
+        !Config::XdsResourceIdentifier::decodeUrn(name).ok()) {
+      // An xdstp: name that does not decode names no cluster, and the xDS muxes cannot subscribe
+      // to it, so it is answered as missing without asking the server.
+      ENVOY_LOG(debug,
+                "cm odcds: the requested cluster name {} is not a valid xdstp name, posting "
+                "missing to {}",
+                name, worker_dispatcher.name());
+      worker_dispatcher.post([invoker = std::move(invoker)] {
+        invoker.invokeAllCallbacks(ClusterDiscoveryStatus::Missing);
+      });
+      return;
+    }
     if (pending_cluster_creations_.contains(name)) {
       ENVOY_LOG(debug, "cm odcds: on-demand discovery for cluster {} is already in progress", name);
       // We already began the discovery process for this cluster, nothing to do. If we got here,
