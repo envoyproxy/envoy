@@ -1,12 +1,10 @@
 #include "source/common/common/hex.h"
 
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <string>
 #include <vector>
-
-#include "source/common/common/fmt.h"
-#include "source/common/common/utility.h"
 
 namespace Envoy {
 std::string Hex::encode(absl::Span<const uint8_t> data) {
@@ -28,18 +26,18 @@ std::vector<uint8_t> Hex::decode(const std::string& hex_string) {
     return {};
   }
 
-  std::vector<uint8_t> segment;
-  for (size_t i = 0; i < hex_string.size(); i += 2) {
-    std::string hex_byte = hex_string.substr(i, 2);
-    uint64_t out;
-    if (!StringUtil::atoull(hex_byte.c_str(), out, 16)) {
+  std::vector<uint8_t> bytes(hex_string.size() / 2);
+  const char* begin = hex_string.data();
+  for (uint8_t& byte : bytes) {
+    const char* end = begin + 2;
+    const auto [ptr, ec] = std::from_chars(begin, end, byte, 16);
+    if (ec != std::errc{} || ptr != end) {
       return {};
     }
-
-    segment.push_back(out);
+    begin = end;
   }
 
-  return segment;
+  return bytes;
 }
 
 std::string Hex::uint64ToHex(uint64_t value) {

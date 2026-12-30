@@ -1,7 +1,6 @@
+#include <numeric>
 #include <string>
 #include <vector>
-
-#include "envoy/common/exception.h"
 
 #include "source/common/common/hex.h"
 
@@ -14,10 +13,8 @@ TEST(Hex, SimpleEncode) {
 }
 
 TEST(Hex, RoundTrip) {
-  std::vector<uint8_t> bytes;
-  for (uint8_t i = 0; i < UINT8_MAX; i++) {
-    bytes.push_back(i);
-  }
+  std::vector<uint8_t> bytes(UINT8_MAX + 1);
+  std::iota(bytes.begin(), bytes.end(), 0);
 
   std::string hex = Hex::encode(bytes);
   std::vector<uint8_t> decoded = Hex::decode(hex);
@@ -25,7 +22,12 @@ TEST(Hex, RoundTrip) {
   EXPECT_EQ(bytes, decoded);
 }
 
-TEST(Hex, BadHex) { EXPECT_EQ(0, Hex::decode("abcde").size()); }
+TEST(Hex, BadHex) {
+  EXPECT_TRUE(Hex::decode("abcde").empty());
+  EXPECT_TRUE(Hex::decode(" A").empty());
+  EXPECT_TRUE(Hex::decode("ab1g").empty());
+  EXPECT_TRUE(Hex::decode(std::string("ab1\0", 4)).empty());
+}
 
 TEST(Hex, DecodeUppercase) { EXPECT_EQ(4, Hex::decode("ABCDEFAB").size()); }
 

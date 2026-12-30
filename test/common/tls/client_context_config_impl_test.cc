@@ -108,18 +108,20 @@ TEST_F(ClientContextConfigImplTest, AutoSniSanValidationWithoutTrustedCa) {
 
 // Validate that values other than a hex-encoded SHA-256 fail config validation.
 TEST_F(ClientContextConfigImplTest, InvalidCertificateHash) {
-  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls_context;
-  NiceMock<Server::Configuration::MockTransportSocketFactoryContext> factory_context;
-  tls_context.mutable_common_tls_context()
-      ->mutable_validation_context()
-      // This is valid hex-encoded string, but it doesn't represent SHA-256 (80 vs 64 chars).
-      ->add_verify_certificate_hash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-  auto client_context_config = *ClientContextConfigImpl::create(tls_context, factory_context);
-  EXPECT_THAT(manager_.createSslClientContext(*store_.rootScope(), *client_context_config)
-                  .status()
-                  .message(),
-              testing::MatchesRegex("Invalid hex-encoded SHA-256 .*"));
+  // Valid hex with the wrong length, and a 64-character hash with whitespace in the last byte.
+  for (const auto& hash : {std::string(80, 'a'), std::string(62, 'a') + " a"}) {
+    SCOPED_TRACE(hash);
+    envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls_context;
+    NiceMock<Server::Configuration::MockTransportSocketFactoryContext> factory_context;
+    tls_context.mutable_common_tls_context()
+        ->mutable_validation_context()
+        ->add_verify_certificate_hash(hash);
+    auto client_context_config = *ClientContextConfigImpl::create(tls_context, factory_context);
+    EXPECT_THAT(manager_.createSslClientContext(*store_.rootScope(), *client_context_config)
+                    .status()
+                    .message(),
+                testing::MatchesRegex("Invalid hex-encoded SHA-256 .*"));
+  }
 }
 
 // Validate that values other than a base64-encoded SHA-256 fail config validation.
