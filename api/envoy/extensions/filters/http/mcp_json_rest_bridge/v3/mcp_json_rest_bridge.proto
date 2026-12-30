@@ -40,8 +40,9 @@ enum CacheScope {
 //
 // Main functionalities:
 //
-// 1. Transcoding: Converts JSON-RPC request payload to HTTP REST request, and maps JSON response
-//    back to JSON-RPC.
+// 1. Transcoding: Converts JSON-RPC request payloads to HTTP REST requests, and maps HTTP
+//    responses (including JSON and Server-Sent Events ``text/event-stream`` responses for
+//    ``tools/call``) back to JSON-RPC.
 // 2. Session negotiation: Handles MCP connection prerequisites.
 //
 // The core logic transforms "tools/call" request into HTTP request following the ``HttpRule``
@@ -320,12 +321,18 @@ message ToolConfig {
 
   // Enables streaming transcoding for unstructured text responses (``content`` field of a result).
   //
-  // When enabled, the response body is streamed directly to the client without buffering. Each
-  // chunk is JSON escaped as it arrives and wrapped with a pre-built JSON-RPC prefix and suffix.
+  // When disabled (default), the full response body is buffered (up to
+  // ``max_response_body_size``) and validated as UTF-8 before transcoding. For Server-Sent Events
+  // (SSE) responses (``text/event-stream`` content type), complete SSE event payloads are
+  // extracted from the buffered body and each event payload is wrapped as a distinct text content
+  // item in the JSON-RPC ``content`` array (or an empty ``content`` array if no data events are
+  // present).
   //
-  // For Server-Sent Events (SSE) responses (i.e. ``text/event-stream`` content type), Envoy parses
-  // the stream and wraps each extracted complete event payload into a distinct text content item
-  // within the JSON-RPC ``content`` array on the fly.
+  // When enabled, the response body is streamed directly to the client without buffering the
+  // entire response. Each chunk is JSON escaped as it arrives and wrapped with a pre-built
+  // JSON-RPC prefix and suffix. For Server-Sent Events (SSE) responses (``text/event-stream``
+  // content type), complete SSE event payloads are parsed and emitted as distinct text content
+  // items within the JSON-RPC ``content`` array on the fly.
   //
   // Streaming flow:
   //
