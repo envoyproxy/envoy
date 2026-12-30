@@ -37,7 +37,28 @@ using Envoy::Protobuf::Any;
 using Envoy::Protobuf::MapPair;
 using namespace std::chrono_literals;
 
-// ExtProcIntegrationTest::
+ExtProcIntegrationTest::ExtProcIntegrationTest()
+    : HttpIntegrationTest(Http::CodecType::HTTP2, ipVersion()),
+      ext_proc_callback_observer_(simTime()) {
+  on_server_ready_function_ = [this](IntegrationTestServer& server) {
+    ext_proc_callback_observer_.install(server.server().clusterManager());
+  };
+}
+
+ExtProcIntegrationTest::~ExtProcIntegrationTest() = default;
+
+void ExtProcIntegrationTest::sendGrpcResponse(FakeStream& stream,
+                                              const ProcessingResponse& response) {
+  ASSERT_TRUE(ext_proc_callback_observer_.sendResponse(stream, response));
+}
+
+void ExtProcIntegrationTest::startGrpcStream(FakeStream& stream, bool send_headers) {
+  ASSERT_TRUE(ext_proc_callback_observer_.startStream(stream, send_headers));
+}
+
+void ExtProcIntegrationTest::finishGrpcStream(FakeStream& stream, Grpc::Status::GrpcStatus status) {
+  ASSERT_TRUE(ext_proc_callback_observer_.finishStream(stream, status));
+}
 
 void ExtProcIntegrationTest::createUpstreams() {
   HttpIntegrationTest::createUpstreams();
@@ -58,6 +79,11 @@ void ExtProcIntegrationTest::TearDown() {
     ASSERT_TRUE(processor_connection_1_->waitForDisconnect());
   }
 
+  if (processor_connection_2_) {
+    ASSERT_TRUE(processor_connection_2_->close());
+    ASSERT_TRUE(processor_connection_2_->waitForDisconnect());
+  }
+
   cleanupUpstreamAndDownstream();
 }
 
@@ -66,6 +92,11 @@ void ExtProcIntegrationTest::addDownstreamExtProcFilter(
     envoy::extensions::filters::http::ext_proc::v3::ExternalProcessor proto_config,
     const std::string& ext_proc_filter_name) {
   setGrpcService(*proto_config.mutable_grpc_service(), cluster_name, grpc_upstream->localAddress());
+  // Same default message timeout as initializeConfig() gives the single filter, see the comment
+  // there.
+  if (!proto_config.has_message_timeout()) {
+    proto_config.mutable_message_timeout()->set_seconds(5);
+  }
   envoy::extensions::filters::network::http_connection_manager::v3::HttpFilter ext_proc_filter;
   ext_proc_filter.set_name(ext_proc_filter_name);
   std::ignore = ext_proc_filter.mutable_typed_config()->PackFrom(proto_config);
@@ -74,8 +105,6 @@ void ExtProcIntegrationTest::addDownstreamExtProcFilter(
 
 void ExtProcIntegrationTest::initializeConfig(
     ConfigOptions config_option, const std::vector<std::pair<int, int>>& cluster_endpoints) {
-  scoped_runtime_.mergeValues(
-      {{"envoy.reloadable_features.ext_proc_inject_data_with_state_update", "true"}});
   int total_cluster_endpoints = 0;
   std::for_each(
       cluster_endpoints.begin(), cluster_endpoints.end(),
@@ -104,14 +133,6 @@ void ExtProcIntegrationTest::initializeConfig(
       }
     }
 
-    // The filter's default message timeout (200ms) is shorter than a round trip through the
-    // fake ext_proc server can take under the sanitizers. A timeout fails the request with a 504
-    // (or passes it through unprocessed with failure_mode_allow), and the test then fails on
-    // whatever it expected next. Tests of the timeout itself set their own.
-    if (!proto_config_.has_message_timeout()) {
-      proto_config_.mutable_message_timeout()->set_seconds(5);
-    }
-
     const std::string valid_grpc_cluster_name = "ext_proc_server_0";
     std::string ext_proc_filter_name = "envoy.filters.http.ext_proc";
     if (!two_ext_proc_filters_) {
@@ -120,6 +141,14 @@ void ExtProcIntegrationTest::initializeConfig(
         // stanza pointing to the cluster that we just made
         setGrpcService(*proto_config_.mutable_grpc_service(), valid_grpc_cluster_name,
                        grpc_upstreams_[0]->localAddress());
+        if (per_try_timeout_enabled_) {
+          auto* retry_policy = proto_config_.mutable_grpc_service()->mutable_retry_policy();
+          retry_policy->mutable_num_retries()->set_value(2);
+          retry_policy->mutable_per_try_timeout()->set_seconds(2);
+          auto* back_off = retry_policy->mutable_retry_back_off();
+          back_off->mutable_base_interval()->set_seconds(1);
+          back_off->mutable_max_interval()->set_seconds(2);
+        }
       } else {
         // Set up the gRPC service with wrong cluster name and address.
         setGrpcService(*proto_config_.mutable_grpc_service(), "ext_proc_wrong_server",
@@ -416,12 +445,12 @@ void ExtProcIntegrationTest::processGenericMessage(
   }
   ASSERT_TRUE(processor_stream_->waitForGrpcMessage(*dispatcher_, request));
   if (first_message) {
-    processor_stream_->startGrpcStream();
+    startGrpcStream(*processor_stream_);
   }
   ProcessingResponse response;
   const bool sendReply = !cb || (*cb)(request, response);
   if (sendReply) {
-    processor_stream_->sendGrpcMessage(response);
+    sendGrpcResponse(*processor_stream_, response);
   }
 }
 
@@ -437,13 +466,13 @@ void ExtProcIntegrationTest::processRequestHeadersMessage(
   ASSERT_TRUE(request.has_request_headers());
   protocolConfigEncoding(request);
   if (first_message) {
-    processor_stream_->startGrpcStream();
+    startGrpcStream(*processor_stream_);
   }
   ProcessingResponse response;
   auto* headers = response.mutable_request_headers();
   const bool sendReply = !cb || (*cb)(request.request_headers(), *headers);
   if (sendReply) {
-    processor_stream_->sendGrpcMessage(response);
+    sendGrpcResponse(*processor_stream_, response);
   }
 }
 
@@ -458,13 +487,13 @@ void ExtProcIntegrationTest::processRequestTrailersMessage(
   ASSERT_TRUE(processor_stream_->waitForGrpcMessage(*dispatcher_, request));
   ASSERT_TRUE(request.has_request_trailers());
   if (first_message) {
-    processor_stream_->startGrpcStream();
+    startGrpcStream(*processor_stream_);
   }
   ProcessingResponse response;
   auto* body = response.mutable_request_trailers();
   const bool sendReply = !cb || (*cb)(request.request_trailers(), *body);
   if (sendReply) {
-    processor_stream_->sendGrpcMessage(response);
+    sendGrpcResponse(*processor_stream_, response);
   }
 }
 
@@ -481,13 +510,13 @@ void ExtProcIntegrationTest::processResponseHeadersMessage(
   protocolConfigEncoding(request);
 
   if (first_message) {
-    processor_stream_->startGrpcStream();
+    startGrpcStream(*processor_stream_);
   }
   ProcessingResponse response;
   auto* headers = response.mutable_response_headers();
   const bool sendReply = !cb || (*cb)(request.response_headers(), *headers);
   if (sendReply) {
-    processor_stream_->sendGrpcMessage(response);
+    sendGrpcResponse(*processor_stream_, response);
   }
 }
 
@@ -505,7 +534,7 @@ void ExtProcIntegrationTest::processRequestBodyMessage(
   protocolConfigEncoding(request);
 
   if (first_message) {
-    processor_stream_->startGrpcStream();
+    startGrpcStream(*processor_stream_);
   }
 
   if (check_downstream_flow_control) {
@@ -520,7 +549,7 @@ void ExtProcIntegrationTest::processRequestBodyMessage(
   auto* body = response.mutable_request_body();
   const bool sendReply = !cb || (*cb)(request.request_body(), *body);
   if (sendReply) {
-    processor_stream_->sendGrpcMessage(response);
+    sendGrpcResponse(*processor_stream_, response);
   }
 }
 
@@ -537,13 +566,31 @@ void ExtProcIntegrationTest::processResponseBodyMessage(
   protocolConfigEncoding(request);
 
   if (first_message) {
-    processor_stream_->startGrpcStream();
+    startGrpcStream(*processor_stream_);
   }
   ProcessingResponse response;
   auto* body = response.mutable_response_body();
   const bool sendReply = !cb || (*cb)(request.response_body(), *body);
   if (sendReply) {
-    processor_stream_->sendGrpcMessage(response);
+    sendGrpcResponse(*processor_stream_, response);
+  }
+}
+
+void ExtProcIntegrationTest::processStreamedResponseBodyAs(absl::string_view body) {
+  bool end_stream = false;
+  bool first_chunk = true;
+  while (!end_stream) {
+    processResponseBodyMessage(*grpc_upstreams_[0], false,
+                               [&](const HttpBody& chunk, BodyResponse& body_resp) {
+                                 end_stream = chunk.end_of_stream();
+                                 body_resp.mutable_response()->mutable_body_mutation()->set_body(
+                                     first_chunk ? std::string(body) : "");
+                                 first_chunk = false;
+                                 return true;
+                               });
+    if (testing::Test::HasFatalFailure()) {
+      return;
+    }
   }
 }
 
@@ -558,13 +605,13 @@ void ExtProcIntegrationTest::processResponseTrailersMessage(
   ASSERT_TRUE(processor_stream_->waitForGrpcMessage(*dispatcher_, request));
   ASSERT_TRUE(request.has_response_trailers());
   if (first_message) {
-    processor_stream_->startGrpcStream();
+    startGrpcStream(*processor_stream_);
   }
   ProcessingResponse response;
   auto* body = response.mutable_response_trailers();
   const bool sendReply = !cb || (*cb)(request.response_trailers(), *body);
   if (sendReply) {
-    processor_stream_->sendGrpcMessage(response);
+    sendGrpcResponse(*processor_stream_, response);
   }
 }
 
@@ -578,14 +625,14 @@ void ExtProcIntegrationTest::processAndRespondImmediately(
   }
   ASSERT_TRUE(processor_stream_->waitForGrpcMessage(*dispatcher_, request));
   if (first_message) {
-    processor_stream_->startGrpcStream();
+    startGrpcStream(*processor_stream_);
   }
   ProcessingResponse response;
   auto* immediate = response.mutable_immediate_response();
   if (cb) {
     (*cb)(*immediate);
   }
-  processor_stream_->sendGrpcMessage(response);
+  sendGrpcResponse(*processor_stream_, response);
 }
 
 void ExtProcIntegrationTest::packTwoResponsesInOneMessage(
@@ -595,7 +642,7 @@ void ExtProcIntegrationTest::packTwoResponsesInOneMessage(
   ASSERT_TRUE(grpc_upstream.waitForHttpConnection(*dispatcher_, processor_connection_));
   ASSERT_TRUE(processor_connection_->waitForNewStream(*dispatcher_, processor_stream_));
   ASSERT_TRUE(processor_stream_->waitForGrpcMessage(*dispatcher_, request));
-  processor_stream_->startGrpcStream();
+  startGrpcStream(*processor_stream_);
 
   ProcessingResponse response1;
   if (immediate_response) {
@@ -625,7 +672,7 @@ void ExtProcIntegrationTest::serverSendNewTimeout(const uint64_t timeout_ms) {
   } else {
     response.mutable_override_message_timeout()->set_seconds(timeout_ms / 1000);
   }
-  processor_stream_->sendGrpcMessage(response);
+  sendGrpcResponse(*processor_stream_, response);
 }
 
 void ExtProcIntegrationTest::newTimeoutWrongConfigTest(const uint64_t timeout_ms) {
@@ -646,10 +693,15 @@ void ExtProcIntegrationTest::newTimeoutWrongConfigTest(const uint64_t timeout_ms
   processRequestHeadersMessage(*grpc_upstreams_[0], true,
                                [&](const HttpHeaders&, HeadersResponse&) {
                                  serverSendNewTimeout(timeout_ms);
-                                 // ext_proc server stays idle for 300ms before sending back the
-                                 // response.
-                                 timeSystem().advanceTimeWaitImpl(300ms);
-                                 return true;
+                                 // 300ms passes the original 200ms deadline; an ignored override
+                                 // must not extend it.
+                                 simTime().advanceTimeWait(300ms);
+                                 // Preserve the late reply, but do not wait for delivery on the
+                                 // side stream that the timeout has already reset.
+                                 ProcessingResponse late_response;
+                                 late_response.mutable_request_headers();
+                                 processor_stream_->sendGrpcMessage(late_response);
+                                 return false;
                                });
   // Verify the new timer is not started and the original timer timeouts,
   // and downstream receives 504.
@@ -746,14 +798,8 @@ void ExtProcIntegrationTest::testGetAndCloseStream() {
   ProcessingRequest request_headers_msg;
   waitForFirstMessage(*grpc_upstreams_[0], request_headers_msg);
   // Just close the stream without doing anything
-  processor_stream_->startGrpcStream();
-  processor_stream_->finishGrpcStream(Grpc::Status::Ok);
-
-  // finishGrpcStream() only posts the response on the fake upstream's dispatcher. In
-  // observability mode, the main stream does not wait for the ext_proc stream, so wait until Envoy
-  // has processed the close before allowing the main response to complete and consume its logging
-  // info.
-  test_server_->waitForCounter("http.config_test.ext_proc.server_half_closed", Ge(1));
+  startGrpcStream(*processor_stream_);
+  finishGrpcStream(*processor_stream_, Grpc::Status::Ok);
 
   handleUpstreamRequest();
   verifyDownstreamResponse(*response, 200);
@@ -955,7 +1001,7 @@ uint32_t ExtProcIntegrationTest::serverReceiveBodyDuplexStreamed(absl::string_vi
 
 void ExtProcIntegrationTest::serverSendHeaderResp(bool first_message, bool response) {
   if (first_message) {
-    processor_stream_->startGrpcStream();
+    startGrpcStream(*processor_stream_);
   }
   ProcessingResponse response_header;
   HeadersResponse* header_resp;
@@ -970,12 +1016,12 @@ void ExtProcIntegrationTest::serverSendHeaderResp(bool first_message, bool respo
   sh->mutable_append()->set_value(false);
   header->set_key("x-new-header");
   header->set_raw_value("new");
-  processor_stream_->sendGrpcMessage(response_header);
+  sendGrpcResponse(*processor_stream_, response_header);
 }
 
 void ExtProcIntegrationTest::server1SendHeaderResp(bool first_message, bool response) {
   if (first_message) {
-    processor_stream_1_->startGrpcStream();
+    startGrpcStream(*processor_stream_1_);
   }
   ProcessingResponse response_header;
   HeadersResponse* header_resp;
@@ -990,7 +1036,7 @@ void ExtProcIntegrationTest::server1SendHeaderResp(bool first_message, bool resp
   sh->mutable_append()->set_value(false);
   header->set_key("x-new-header_1");
   header->set_raw_value("new_1");
-  processor_stream_1_->sendGrpcMessage(response_header);
+  sendGrpcResponse(*processor_stream_1_, response_header);
 }
 
 void ExtProcIntegrationTest::serverSendBodyRespDuplexStreamed(uint32_t total_resp_body_msg,
@@ -1151,6 +1197,46 @@ void ExtProcIntegrationTest::initializeLogConfig(std::string& access_log_path) {
   });
 }
 
+void ExtProcIntegrationTest::initializeDownstreamPushbackConfig(
+    envoy::extensions::filters::http::ext_proc::v3::ProcessingMode_BodySendMode body_mode,
+    bool send_headers, bool send_trailers) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"},
+       {"envoy.reloadable_features.grpc_side_stream_flow_control_3", "true"}});
+
+  config_helper_.setBufferLimits(1024, 1024);
+  auto* processing_mode = proto_config_.mutable_processing_mode();
+  processing_mode->set_request_header_mode(ProcessingMode::SKIP);
+  processing_mode->set_request_body_mode(body_mode);
+  processing_mode->set_request_trailer_mode(send_trailers ? ProcessingMode::SEND
+                                                          : ProcessingMode::SKIP);
+  processing_mode->set_response_header_mode(send_headers ? ProcessingMode::SEND
+                                                         : ProcessingMode::SKIP);
+  processing_mode->set_response_body_mode(body_mode);
+  processing_mode->set_response_trailer_mode(send_trailers ? ProcessingMode::SEND
+                                                           : ProcessingMode::SKIP);
+
+  initializeConfig();
+  HttpIntegrationTest::initialize();
+}
+
+void ExtProcIntegrationTest::verifyUpstreamAndSidestreamFlowControlPaused(
+    bool expect_sidestream_paused) {
+  test_server_->waitForCounter("cluster.cluster_0.upstream_flow_control_paused_reading_total",
+                               testing::Ge(1));
+
+  if (expect_sidestream_paused) {
+    test_server_->waitForCounter(
+        "cluster.ext_proc_server_0.upstream_flow_control_paused_reading_total", testing::Ge(1));
+  } else {
+    EXPECT_EQ(test_server_
+                  ->counter("cluster.ext_proc_server_0.upstream_flow_control_"
+                            "paused_reading_total")
+                  ->value(),
+              0);
+  }
+}
+
 void ExtProcIntegrationTest::performStandAloneModeOverrideNormal(
     envoy::extensions::filters::http::ext_proc::v3::ProcessingMode_BodySendMode initial_body_mode,
     bool delay_header_response) {
@@ -1178,7 +1264,9 @@ void ExtProcIntegrationTest::performStandAloneModeOverrideNormal(
   EXPECT_TRUE(request.request_body().end_of_stream());
 
   if (delay_header_response) {
-    timeSystem().advanceTimeWaitImpl(400ms);
+    // 400ms is twice the caller's 200ms timeout: FULL_DUPLEX_STREAMED must have disabled
+    // the message timer even while the header response is still pending.
+    simTime().advanceTimeWait(400ms);
   }
 
   // The server sends back the header response first:

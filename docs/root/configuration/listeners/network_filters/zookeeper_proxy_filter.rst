@@ -25,10 +25,11 @@ Configuration
 The ZooKeeper proxy filter should be chained with the TCP proxy filter as shown
 in the configuration snippet below:
 
-.. literalinclude:: _include/zookeeper-filter-proxy.yaml
-   :language: yaml
-   :linenos:
-   :caption: :download:`zookeeper-filter-proxy.yaml <_include/zookeeper-filter-proxy.yaml>`
+.. yamlinclude:: _include/zookeeper-filter-proxy.yaml
+   :path:
+      static_resources.listeners[name=main]
+      filter_chains[0]
+      filters
 
 .. _config_network_filters_zookeeper_proxy_stats:
 

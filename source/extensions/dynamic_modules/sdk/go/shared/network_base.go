@@ -6,9 +6,10 @@ package shared
 type NetworkBuffer interface {
 	// GetChunks returns the current buffer as Envoy-owned chunks.
 	//
-	// For a read buffer, the chunks are valid after the first OnRead callback for the lifetime of
-	// the connection. For a write buffer, they are valid after the first OnWrite callback for the
-	// lifetime of the connection. Copy the data if you need to retain it after the current callback.
+	// For a read buffer, this works after the first OnRead callback for the lifetime of the
+	// connection. For a write buffer, it works only during OnWrite. The chunks stay valid until the
+	// current callback returns or a call removes their bytes, such as Drain or ContinueReading,
+	// which runs later filters, so copy the data to retain it.
 	GetChunks() []UnsafeEnvoyBuffer
 
 	// GetSize returns the total size of the current buffer in bytes.
@@ -109,6 +110,7 @@ type NetworkFilterHandle interface {
 	// InjectReadData injects data into the read filter chain after this filter.
 	//
 	// The injected bytes continue through later read filters as if they had just been received.
+	// This starts the later filters if they have not started yet.
 	InjectReadData(data []byte, endStream bool)
 
 	// InjectWriteData injects data into the write filter chain after this filter.
@@ -116,8 +118,8 @@ type NetworkFilterHandle interface {
 	// The injected bytes continue through later write filters as if they had just been produced.
 	InjectWriteData(data []byte, endStream bool)
 
-	// ContinueReading resumes filter iteration after OnNewConnection, OnRead, or OnWrite previously
-	// returned NetworkFilterStatusStop.
+	// ContinueReading resumes filter iteration after OnNewConnection or OnRead previously returned
+	// NetworkFilterStatusStop.
 	ContinueReading()
 
 	// Close closes the connection using the supplied close behavior.
@@ -260,7 +262,10 @@ type NetworkFilterHandle interface {
 	HasUpstreamHost() bool
 
 	// StartUpstreamSecureTransport upgrades the upstream connection into secure mode when the
-	// transport socket supports StartTLS-style promotion.
+	// transport socket supports StartTLS-style promotion. Before the first switch, writing buffered
+	// clear-text bytes can run connection callbacks and close the connection. A false return means
+	// that no switch happened and is final when the connection was closed. See
+	// envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport.
 	StartUpstreamSecureTransport() bool
 
 	// GetConnectionState returns the current connection state.
@@ -292,11 +297,27 @@ type NetworkFilterHandle interface {
 	// AboveHighWatermark reports whether the write buffer is currently above the high watermark.
 	AboveHighWatermark() bool
 
+	// GetConnectionWriteBufferLength returns the number of bytes in the connection's own write
+	// buffer that it has not yet handed to its transport socket. Unlike the buffer
+	// NetworkFilter.OnWrite sees, this is the connection's buffer. Bytes a write filter is still
+	// holding, and the kernel's send buffer, are not counted. The bool is false if the connection
+	// doesn't report it, such as a QUIC connection, or once it has closed, which discards whatever
+	// was unwritten.
+	GetConnectionWriteBufferLength() (uint64, bool)
+
+	// EnableWriteBufferDrainedEvents asks Envoy to call NetworkFilter.OnWriteBufferDrained after
+	// writes to the transport socket leave the connection's write buffer empty. Calling it again
+	// has no further effect. A buffer that is already empty raises no event, so check
+	// GetConnectionWriteBufferLength after enabling. It returns false if the connection doesn't
+	// report its write buffer, such as a QUIC connection, or has closed.
+	EnableWriteBufferDrainedEvents() bool
+
 	// GetScheduler retrieves the scheduler related to this network filter for asynchronous
 	// operations.
 	//
-	// NOTE: This MUST only be called during network filter callbacks. But then the returned
-	// Scheduler can be used later even outside of the callbacks and at other threads.
+	// NOTE: This MUST only be called on the worker thread that processes the connection, i.e.
+	// during network filter callbacks. But then the returned Scheduler can be used later even
+	// outside of the callbacks and at other threads.
 	GetScheduler() Scheduler
 
 	// GetWorkerIndex returns the worker index assigned to the current filter instance.
@@ -340,7 +361,15 @@ type NetworkFilterConfigHandle interface {
 	RecordHistogramValue(id MetricID, value uint64) MetricsResult
 
 	// GetScheduler retrieves a scheduler for deferred task execution in the config context.
-	// This should be called only during the plugin configuration phase, and the returned
-	// Scheduler can be used later even outside of the callbacks and at other threads.
+	// This MUST only be called on the main thread, e.g. during the plugin configuration phase.
+	// But then the returned Scheduler can be used later even outside of the callbacks and at
+	// other threads.
 	GetScheduler() Scheduler
+
+	// GetLoadShedPoint returns a load shed point of the overload manager by name, to shed load at
+	// the plugin's own point of the connection processing. It returns nil if the overload manager
+	// has no load shed point with the name or the listener of the filter bypasses the overload
+	// manager. Filters of a filter chain that FCDS delivers do not see the bypass and get the load
+	// shed point.
+	GetLoadShedPoint(name string) LoadShedPoint
 }

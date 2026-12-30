@@ -762,6 +762,35 @@ build --@envoy//bazel:test_pch=@your_repo//:custom_test_pch
 These replace the older `repository = "@envoy"` macro workaround and should be preferred when a
 consumer needs to substitute its own implementation target.
 
+### Check extensions for untrusted downstream traffic
+
+Choose the report for the binary you ship. Pass the same `--override_repository`
+option you use for the build, if any.
+
+For `//source/exe:envoy-static`, check the configured extensions and the required
+core extensions, including any contrib entries selected in your override:
+
+```console
+bazel build //tools/extensions:security_profile
+cat bazel-bin/tools/extensions/security_profile.json
+```
+
+For `//contrib/exe:envoy-static`, also include the extensions in `CONTRIB_EXTENSIONS`:
+
+```console
+bazel build //tools/extensions:security_profile_contrib
+cat bazel-bin/tools/extensions/security_profile_contrib.json
+```
+
+Both reports assume trusted upstreams. They list the name, Bazel target and security
+posture of each extension that requires trusted downstreams or has an unknown,
+missing or unrecognized posture. Findings do not fail the build or change the configuration.
+
+The reports check names before platform exclusions, including the architecture and SSL
+skip lists (`*_SKIP_CONTRIB_TARGETS`). They can therefore flag extensions that your
+platform omits. They do not inspect transitive dependencies, linked factories,
+dynamic modules or runtime settings.
+
 ## Extra extensions
 
 If you are building your own Envoy extensions or custom Envoy builds and encounter visibility

@@ -112,60 +112,45 @@ String Matcher (Exact)
 
 Matches a request attribute against an exact string.
 
-.. code-block:: yaml
-
-  predicate:
-    single_predicate:
-      input:
-        name: envoy.matching.inputs.request_headers
-        typed_config:
-          "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
-          header_name: "x-user-role"
-      value_match:
-        exact: "guest"
+.. yamlinclude:: _include/proto-api-scrubber-filter.yaml
+    :path:
+       static_resources.listeners[name=scrub_matchers]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.proto_api_scrubber]
+       typed_config.restrictions.method_restrictions."/bank.BankingService/GetTransaction"
+       response_field_restrictions.transaction_id
+       matcher.matcher_list.matchers[0].predicate
 
 String Matcher (Regex)
 ^^^^^^^^^^^^^^^^^^^^^^
 
 Matches a request attribute against a regular expression.
 
-.. code-block:: yaml
-
-  predicate:
-    single_predicate:
-      input:
-        name: envoy.matching.inputs.request_headers
-        typed_config:
-          "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
-          header_name: "user-agent"
-      value_match:
-        safe_regex:
-          google_re2: {}
-          regex: ".*(Bot|Crawler).*"
+.. yamlinclude:: _include/proto-api-scrubber-filter.yaml
+    :path:
+       static_resources.listeners[name=scrub_matchers]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.proto_api_scrubber]
+       typed_config.restrictions.method_restrictions."/bank.BankingService/GetTransaction"
+       response_field_restrictions.raw_credit_card_data
+       matcher.matcher_list.matchers[0].predicate
 
 CEL Matcher
 ^^^^^^^^^^^
 
 Evaluates a Common Expression Language (CEL) expression. Note that this filter requires the pre-parsed expression tree (``cel_expr_parsed``).
 
-.. code-block:: yaml
-
-  predicate:
-    single_predicate:
-      input:
-        name: envoy.matching.inputs.cel_data_input
-        typed_config:
-          "@type": type.googleapis.com/xds.type.matcher.v3.HttpAttributesCelMatchInput
-      custom_match:
-        name: envoy.matching.matchers.cel_matcher
-        typed_config:
-          "@type": type.googleapis.com/xds.type.matcher.v3.CelMatcher
-          expr_match:
-            cel_expr_parsed:
-              expr:
-                id: 1
-                const_expr:
-                  bool_value: true # Example: Always match
+.. yamlinclude:: _include/proto-api-scrubber-filter.yaml
+    :path:
+       static_resources.listeners[name=scrub_matchers]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.proto_api_scrubber]
+       typed_config.restrictions.method_restrictions."/bank.BankingService/GetTransaction"
+       response_field_restrictions.details
+       matcher.matcher_list.matchers[0].predicate
 
 Configuration Examples
 ----------------------
@@ -212,109 +197,51 @@ Example 1: Scrubbing a Response Field based on Header
 
 In this scenario, we remove the ``raw_credit_card_data`` field from the ``GetTransaction`` response **unless** the downstream user has the header ``x-user-role: admin``.
 
-.. code-block:: yaml
-
-  name: envoy.filters.http.proto_api_scrubber
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.ProtoApiScrubberConfig
-    descriptor_set:
-      filename: "/etc/envoy/descriptors/bank.pb"
-    filtering_mode: OVERRIDE
-    restrictions:
-      method_restrictions:
-        # Key is the fully qualified method name
-        "/bank.BankingService/GetTransaction":
-          response_field_restrictions:
-            # Key is the field path within the response message
-            "raw_credit_card_data":
-              matcher:
-                matcher_list:
-                  matchers:
-                  - predicate:
-                      # This CEL expression evaluates true if role is NOT admin.
-                      single_predicate: { ... }
-                    on_match:
-                      action:
-                        name: remove
-                        typed_config:
-                          "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.RemoveFieldAction
+.. yamlinclude:: _include/proto-api-scrubber-filter.yaml
+    :path:
+       static_resources.listeners[name=scrub_header]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.proto_api_scrubber]
 
 Example 2: Scrubbing a Specific Enum Value
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 Remove the ``category`` field only if its value is ``INTERNAL``.
 
-.. code-block:: yaml
-
-  restrictions:
-    method_restrictions:
-      "/bank.BankingService/GetTransaction":
-        response_field_restrictions:
-          "category.INTERNAL":
-            matcher:
-              matcher_list:
-                matchers:
-                - predicate:
-                    single_predicate:
-                      # Logic: true (always remove if value is INTERNAL)
-                      cel_expr_parsed: { ... }
-                  on_match:
-                    action:
-                      typed_config:
-                        "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.RemoveFieldAction
+.. yamlinclude:: _include/proto-api-scrubber-filter.yaml
+    :path:
+       static_resources.listeners[name=scrub_enum]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.proto_api_scrubber]
+       typed_config.restrictions
 
 Example 3: Message-Level Scrubbing (Handling ``google.protobuf.Any``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The filter will automatically unpack the ``Any`` field, check its type, and apply relevant **Message Restrictions**. Here we scrub ``admin_user`` from any instance of ``SensitiveAuditLog``.
 
-.. code-block:: yaml
-
-  restrictions:
-    message_restrictions:
-      # Key is the fully qualified message type name
-      "bank.SensitiveAuditLog":
-        field_restrictions:
-          "admin_user":
-            matcher:
-              matcher_list:
-                matchers:
-                - predicate:
-                    single_predicate:
-                      # Logic: true (unconditionally scrub)
-                      cel_expr_parsed: { ... }
-                  on_match:
-                    action:
-                      typed_config:
-                        "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.RemoveFieldAction
+.. yamlinclude:: _include/proto-api-scrubber-filter.yaml
+    :path:
+       static_resources.listeners[name=scrub_message]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.proto_api_scrubber]
+       typed_config.restrictions
 
 Example 4: Blocking a Method entirely
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 You can block a method entirely based on a condition. If the matcher evaluates to true, the request is rejected immediately via early rejection with a 403 Forbidden.
 
-.. code-block:: yaml
-
-  restrictions:
-    method_restrictions:
-      "/bank.BankingService/GetTransaction":
-        method_restriction:
-          matcher:
-            matcher_list:
-              matchers:
-              - predicate:
-                  single_predicate:
-                    input:
-                      name: request-header-match
-                      typed_config:
-                        "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
-                        header_name: "x-block-method"
-                    value_match:
-                      exact: "true"
-                on_match:
-                  action:
-                    typed_config:
-                      "@type": type.googleapis.com/envoy.extensions.filters.http.proto_api_scrubber.v3.RemoveFieldAction
+.. yamlinclude:: _include/proto-api-scrubber-filter.yaml
+    :path:
+       static_resources.listeners[name=scrub_method]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.proto_api_scrubber]
+       typed_config.restrictions
 
 Observability
 -------------

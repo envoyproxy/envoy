@@ -128,7 +128,7 @@ HTTP/3 statistics with the form of ``http3.downstream.<stat_prefix>.``:
    :widths: 1, 1, 2
 
    ``<tx/rx>.quic_connection_close_error_code_<error_code>``, Counter, A collection of counters that are lazily initialized to record each quic connection close error code that's present.
-   ``<tx/rx>.quic_reset_stream_error_code_<error_code>``, Counter, A collection of counters that that lazily initialized to record quic stream reset error codes.
+   ``<tx/rx>.quic_reset_stream_error_code_<error_code>``, Counter, A collection of counters that are lazily initialized to record quic stream reset error codes.
 
 
 .. _config_http_conn_man_stats_per_codec:
@@ -151,6 +151,7 @@ On the upstream side all http1 statistics are rooted at ``cluster.<name>.http1.`
 
    ``dropped_headers_with_underscores``, Counter, Total number of dropped headers with names containing underscores. This action is configured by setting the :ref:`headers_with_underscores_action config setting <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.headers_with_underscores_action>`.
    ``metadata_not_supported_error``, Counter, Total number of metadata dropped during HTTP/1 encoding
+   ``obsolete_line_folding``, Counter, Total number of messages in which the HTTP/1 parser found obsolete line folding in the headers or trailers. It counts whether or not :ref:`reject_obsolete_line_folding <envoy_v3_api_field_config.core.v3.Http1ProtocolOptions.reject_obsolete_line_folding>` rejected them.
    ``response_flood``, Counter, Total number of connections closed due to response flooding
    ``requests_rejected_with_underscores_in_headers``, Counter, Total numbers of rejected requests due to header names containing underscores. This action is configured by setting the :ref:`headers_with_underscores_action config setting <envoy_v3_api_field_config.core.v3.HttpProtocolOptions.headers_with_underscores_action>`.
 

@@ -1,11 +1,34 @@
 #include "source/server/admin/admin_filter.h"
 
+#include "source/common/runtime/runtime_features.h"
 #include "source/server/admin/utils.h"
 
 namespace Envoy {
 namespace Server {
 
-AdminFilter::AdminFilter(const Admin& admin) : admin_(admin) {}
+AdminFilter::AdminFilter(const Admin& admin)
+    : admin_(admin), yield_between_chunks_(Runtime::runtimeFeatureEnabled(
+                         "envoy.reloadable_features.admin_filter_yield_between_chunks")) {}
+
+void AdminFilter::setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) {
+  PassThroughFilter::setDecoderFilterCallbacks(callbacks);
+  const auto connection = decoder_callbacks_->connection();
+  if (!connection.has_value() || connection->bufferLimit() == 0) {
+    return;
+  }
+  // The connection buffer limit is only meant to bound admin responses. The stream's filter buffer
+  // limit is derived from it and decodeData() buffers the whole request body, so lift that limit
+  // to keep request bodies unbounded as without a buffer limit.
+  decoder_callbacks_->setBufferLimit(0);
+  if (!yield_between_chunks_) {
+    return;
+  }
+  // Stop producing chunks while the client has not drained the response buffered so far.
+  // If the downstream is already above its high watermark, registering immediately calls
+  // onAboveWriteBufferHighWatermark(), so the response may start paused.
+  watermark_callbacks_registered_ = true;
+  decoder_callbacks_->addDownstreamWatermarkCallbacks(*this);
+}
 
 Http::FilterHeadersStatus AdminFilter::decodeHeaders(Http::RequestHeaderMap& headers,
                                                      bool end_stream) {
@@ -37,9 +60,16 @@ Http::FilterTrailersStatus AdminFilter::decodeTrailers(Http::RequestTrailerMap&)
 }
 
 void AdminFilter::onDestroy() {
+  destroyed_ = true;
+  next_chunk_cb_.reset();
+  if (watermark_callbacks_registered_) {
+    watermark_callbacks_registered_ = false;
+    decoder_callbacks_->removeDownstreamWatermarkCallbacks(*this);
+  }
   for (const auto& callback : on_destroy_callbacks_) {
     callback();
   }
+  request_.reset();
 }
 
 void AdminFilter::addOnDestroyCallback(std::function<void()> cb) {
@@ -92,18 +122,86 @@ void AdminFilter::onComplete() {
   decoder_callbacks_->encodeHeaders(std::move(header_map), false,
                                     StreamInfo::ResponseCodeDetails::get().AdminFilterResponse);
 
-  // TODO(#31087): use high/lower watermarks to apply flow-control to the admin http port.
-  bool more_data;
-  do {
-    Buffer::OwnedImpl response;
-    more_data = handler->nextChunk(response);
-    bool end_stream = end_stream_on_complete_ && !more_data;
-    ENVOY_LOG_MISC(debug, "nextChunk: response.length={} more_data={} end_stream={}",
-                   response.length(), more_data, end_stream);
-    if (response.length() > 0 || end_stream) {
-      decoder_callbacks_->encodeData(response, end_stream);
+  if (destroyed_) {
+    return;
+  }
+  request_ = std::move(handler);
+  if (!yield_between_chunks_) {
+    while (encodeNextChunk()) {
     }
-  } while (more_data);
+    return;
+  }
+  // The write buffer is shared by the whole connection, so it may already be above its high
+  // watermark before this response starts, e.g. with a previous response on the same HTTP/1
+  // connection or another HTTP/2 stream's response still not drained. The low watermark schedules
+  // the first chunk then.
+  if (paused()) {
+    return;
+  }
+  // A chunk that pushes the downstream above its high watermark stops here; the low watermark
+  // schedules the next one.
+  const bool more_data = encodeNextChunk();
+  if (!more_data || paused()) {
+    return;
+  }
+  scheduleNextChunk();
+}
+
+void AdminFilter::onAboveWriteBufferHighWatermark() {
+  ENVOY_STREAM_LOG(debug, "admin response paused by downstream backpressure", *decoder_callbacks_);
+  above_high_watermark_count_++;
+}
+
+void AdminFilter::onBelowWriteBufferLowWatermark() {
+  ASSERT(above_high_watermark_count_ > 0);
+  above_high_watermark_count_--;
+  if (paused() || request_ == nullptr || destroyed_) {
+    return;
+  }
+  ENVOY_STREAM_LOG(debug, "admin response resumed", *decoder_callbacks_);
+  // This is called from the codec's write path, so continue on the next event loop iteration
+  // rather than encoding inline.
+  scheduleNextChunk();
+}
+
+bool AdminFilter::encodeNextChunk() {
+  ASSERT(request_ != nullptr);
+  Buffer::OwnedImpl response;
+  const bool more_data = request_->nextChunk(response);
+  const bool end_stream = end_stream_on_complete_ && !more_data;
+  ENVOY_LOG_MISC(debug, "nextChunk: response.length={} more_data={} end_stream={}",
+                 response.length(), more_data, end_stream);
+  if (response.length() > 0 || end_stream) {
+    // This may complete or reset the stream, which calls onDestroy().
+    decoder_callbacks_->encodeData(response, end_stream);
+  }
+  if (destroyed_) {
+    return false;
+  }
+  if (!more_data) {
+    request_.reset();
+    return false;
+  }
+  return true;
+}
+
+void AdminFilter::scheduleNextChunk() {
+  if (next_chunk_cb_ == nullptr) {
+    next_chunk_cb_ = decoder_callbacks_->dispatcher().createSchedulableCallback([this]() {
+      // A low watermark during the last chunk may have scheduled this after the request is done.
+      if (request_ == nullptr || paused()) {
+        return;
+      }
+      const bool more_data = encodeNextChunk();
+      if (!more_data || paused()) {
+        return;
+      }
+      scheduleNextChunk();
+    });
+  }
+  // Yield to the event loop before the next chunk, so other main thread work like health checks
+  // and xDS updates can run in between.
+  next_chunk_cb_->scheduleCallbackNextIteration();
 }
 
 } // namespace Server

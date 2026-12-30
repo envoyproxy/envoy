@@ -20,25 +20,24 @@ namespace Http {
 namespace Http3 {
 namespace {
 
-// Assuming here that happy eyeballs sorting results in the first address being
-// a different address family than the second, make a best effort attempt to
-// return a secondary address family.
+// Return the primary host address, or if `secondary_address_family` is true, make a best effort
+// attempt to return the first address of a different IP address family.
 Network::Address::InstanceConstSharedPtr
 getHostAddress(std::shared_ptr<const Upstream::HostDescription> host,
                bool secondary_address_family) {
   if (!secondary_address_family) {
     return host->address();
   }
-  Upstream::HostDescription::SharedConstAddressVector list_or_null = host->addressListOrNull();
-  if (!list_or_null || list_or_null->size() < 2 || !(*list_or_null)[0]->ip() ||
-      !(*list_or_null)[1]->ip()) {
-    // This function is only called if the parallel address checks in conn_pool_grid.cc
-    // already passed so it should not return here, but if there was a DNS
-    // re-resolve between checking the address list in the grid and checking
-    // here, we'll fail over here rather than fast-fail the connection.
-    return host->address();
+  if (Network::Address::InstanceConstSharedPtr alternate_address =
+          findAlternateFamilyAddress(*host);
+      alternate_address != nullptr) {
+    return alternate_address;
   }
-  return (*list_or_null)[1];
+  // This function is only called if the parallel address checks in conn_pool_grid.cc
+  // already passed so it should not return here, but if there was a DNS
+  // re-resolve between checking the address list in the grid and checking
+  // here, we'll fail over here rather than fast-fail the connection.
+  return host->address();
 }
 
 uint32_t getMaxStreams(const Upstream::ClusterInfo& cluster) {
@@ -48,6 +47,22 @@ uint32_t getMaxStreams(const Upstream::ClusterInfo& cluster) {
 }
 
 } // namespace
+
+Network::Address::InstanceConstSharedPtr
+findAlternateFamilyAddress(const Upstream::HostDescription& host) {
+  Upstream::HostDescription::SharedConstAddressVector list_or_null = host.addressListOrNull();
+  if (!list_or_null || list_or_null->size() < 2 || !(*list_or_null)[0]->ip()) {
+    return nullptr;
+  }
+  const Network::Address::IpVersion primary_version = (*list_or_null)[0]->ip()->version();
+  for (size_t i = 1; i < list_or_null->size(); ++i) {
+    const auto& address = (*list_or_null)[i];
+    if (address->ip() && address->ip()->version() != primary_version) {
+      return address;
+    }
+  }
+  return nullptr;
+}
 
 std::string effectiveSni(const Network::TransportSocketOptionsConstSharedPtr& options,
                          const Upstream::HostDescription& host) {
@@ -95,15 +110,27 @@ ActiveClient::ActiveClient(Envoy::Http::HttpConnPoolImplBase& parent,
 void ActiveClient::onMaxStreamsChanged(uint32_t num_streams) {
   updateCapacity(num_streams);
   if (state() == ActiveClient::State::Busy && currentUnusedCapacity() != 0) {
-    ENVOY_BUG(hasHandshakeCompleted(), "Received MAX_STREAM frame before handshake completed.");
-    parent_.transitionActiveClientState(*this, ActiveClient::State::Ready);
-    // If there's waiting streams, make sure the pool will now serve them.
-    parent_.onUpstreamReady();
+    if (!hasHandshakeCompleted()) {
+      // Handshake transport parameters increased stream capacity in FinishHandshake() before
+      // OnTlsHandshakeComplete() raises Connected. Move out of Busy so Connected transitions
+      // the client to Ready and dispatches pending streams via onUpstreamReady(), and suppress
+      // early-data dispatch on the follow-up onMaxStreamsChanged() in OnTlsHandshakeComplete().
+      early_data_capacity_initialized_ = true;
+      parent_.transitionActiveClientState(*this, ActiveClient::State::ReadyForEarlyData);
+    } else {
+      parent_.transitionActiveClientState(*this, ActiveClient::State::Ready);
+      // If there's waiting streams, make sure the pool will now serve them.
+      parent_.onUpstreamReady();
+    }
   } else if (state() == ActiveClient::State::ReadyForEarlyData) {
+    const bool should_dispatch_early_data = !early_data_capacity_initialized_;
+    early_data_capacity_initialized_ = true;
     if (currentUnusedCapacity() == 0) {
-      // With HTTP/3 this can only happen during a rejected 0-RTT handshake.
+      // With HTTP/3 this happens on a rejected 0-RTT handshake, or on a stream limit of zero
+      // resumed from cached transport parameters.
       parent_.transitionActiveClientState(*this, ActiveClient::State::Busy);
-    } else if (Runtime::runtimeFeatureEnabled(
+    } else if (should_dispatch_early_data &&
+               Runtime::runtimeFeatureEnabled(
                    "envoy.reloadable_features.fix_http3_early_data_timing")) {
       parent_.onUpstreamReadyForEarlyData(*this);
     }
@@ -224,7 +251,9 @@ allocateConnPool(Event::Dispatcher& dispatcher, Random::RandomGenerator& random_
         bool auto_connect = false;
         CodecClientPtr codec = std::make_unique<CodecClientProd>(
             CodecType::HTTP3, std::move(data.connection_), data.host_description_,
-            pool->dispatcher(), pool->randomGenerator(), pool->transportSocketOptions(),
+            pool->dispatcher(), pool->randomGenerator(),
+            data.transport_socket_options_ ? data.transport_socket_options_
+                                           : pool->transportSocketOptions(),
             auto_connect);
         return codec;
       },

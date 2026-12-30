@@ -20,19 +20,33 @@ std::string HotRestartingChild::UdpForwardingContext::key(absl::string_view netw
 void HotRestartingChild::UdpForwardingContext::registerListener(
     Network::Address::InstanceConstSharedPtr address,
     std::shared_ptr<Network::UdpListenerConfig> listener_config) {
+  // TODO(filipcacky): A listener replaced by a non-filter-chain-only LDS update isn't registered,
+  // as the old entry keeps its address. It can't replace the entry here, as addSocketFactory()
+  // registers before update failures and warming. Maybe register when it is added to the workers
+  // instead.
   const bool inserted =
       listener_map_
           .try_emplace(key(address->networkNamespace().value_or(""), address->asString()),
-                       ForwardEntry{address, listener_config})
+                       WeakForwardEntry{address, listener_config})
           .second;
   ASSERT(inserted, "Two udp listeners on the same address shouldn't be possible");
+}
+
+HotRestartingChild::UdpForwardingContext::ListenerMap::iterator
+HotRestartingChild::UdpForwardingContext::findListener(const std::string& map_key) {
+  auto it = listener_map_.find(map_key);
+  if (it != listener_map_.end() && it->second.second.expired()) {
+    listener_map_.erase(it);
+    return listener_map_.end();
+  }
+  return it;
 }
 
 std::optional<HotRestartingChild::UdpForwardingContext::ForwardEntry>
 HotRestartingChild::UdpForwardingContext::getListenerForDestination(
     const Network::Address::Instance& address) {
   const std::string ns = address.networkNamespace().value_or("");
-  auto it = listener_map_.find(key(ns, address.asString()));
+  auto it = findListener(key(ns, address.asString()));
   if (it == listener_map_.end()) {
     // If no listener on the specific address was found, check for a default route.
     // If the address is IPv6, check default route IPv6 only, otherwise check default
@@ -40,11 +54,11 @@ HotRestartingChild::UdpForwardingContext::getListenerForDestination(
     // packet.
     uint32_t port = address.ip()->port();
     if (address.ip()->version() == Network::Address::IpVersion::v6) {
-      it = listener_map_.find(key(ns, absl::StrCat("[::]:", port)));
+      it = findListener(key(ns, absl::StrCat("[::]:", port)));
     } else {
-      it = listener_map_.find(key(ns, absl::StrCat("0.0.0.0:", port)));
+      it = findListener(key(ns, absl::StrCat("0.0.0.0:", port)));
       if (it == listener_map_.end()) {
-        it = listener_map_.find(key(ns, absl::StrCat("[::]:", port)));
+        it = findListener(key(ns, absl::StrCat("[::]:", port)));
         if (it != listener_map_.end() && it->second.first->ip()->ipv6()->v6only()) {
           // If there is a default IPv6 route but it's set v6only, don't use it.
           it = listener_map_.end();
@@ -55,7 +69,7 @@ HotRestartingChild::UdpForwardingContext::getListenerForDestination(
   if (it == listener_map_.end()) {
     return std::nullopt;
   }
-  return it->second;
+  return ForwardEntry{it->second.first, it->second.second.lock()};
 }
 
 // If restart_epoch is 0 there is no parent, so it's effectively already
@@ -121,7 +135,10 @@ void HotRestartingChild::onForwardedUdpPacket(uint32_t worker_index,
     // We send to the worker index from the parent instance.
     // In the case that the number of workers changes between instances,
     // or the quic connection id generator changes how it selects worker
-    // ids, the hot restart packet transfer will fail.
+    // ids, packets may reach a different worker than the one this instance
+    // would have picked. A parent index this instance does not have (the
+    // parent ran more workers) is mapped by the router onto index % concurrency
+    // rather than read past its workers.
     //
     // One option would be to dispatch an onData call to have the receiving
     // worker forward the packet if the calculated destination differs from
@@ -322,6 +339,52 @@ HotRestartingChild::sendParentAdminShutdownRequest() {
       static_cast<time_t>(
           wrapped_reply->reply().shutdown_admin().original_start_time_unix_seconds()),
       wrapped_reply->reply().shutdown_admin().enable_reuse_port_default()};
+}
+
+std::optional<bool> HotRestartingChild::parentReadyToTerminate() {
+  if (parent_terminated_ || parent_unresponsive_ || parent_lacks_drain_status_) {
+    return std::nullopt;
+  }
+
+  bool stop_udp_listeners;
+  {
+    absl::MutexLock lock(registry_mu_);
+    stop_udp_listeners = parent_drained_;
+  }
+  HotRestartMessage wrapped_request;
+  wrapped_request.mutable_request()->mutable_drain_status()->set_stop_udp_listeners(
+      stop_udp_listeners);
+  // A parent that already exited must not take the child down with it.
+  switch (main_rpc_stream_.trySendHotRestartMessage(parent_address_, wrapped_request)) {
+  case RpcStream::SendResult::Sent:
+    break;
+  case RpcStream::SendResult::ConnectionRefused:
+    onParentGone("its socket refused the drain status request");
+    return std::nullopt;
+  case RpcStream::SendResult::TimedOut:
+    onParentUnreachable("the drain status request timed out");
+    return std::nullopt;
+  }
+
+  std::unique_ptr<HotRestartMessage> wrapped_reply = waitForParentReply();
+  if (wrapped_reply == nullptr) {
+    return std::nullopt;
+  }
+  if (!main_rpc_stream_.replyIsExpectedType(wrapped_reply.get(),
+                                            HotRestartMessage::Reply::kDrainStatus)) {
+    ENVOY_LOG(warn,
+              "hot restart parent does not report drain status; waiting for its shutdown time");
+    parent_lacks_drain_status_ = true;
+    return std::nullopt;
+  }
+  const HotRestartMessage::Reply::DrainStatus& status = wrapped_reply->reply().drain_status();
+  if (status.udp_listeners_drained() && !stop_udp_listeners) {
+    allDrainsImplicitlyComplete();
+    // Now that we read the inherited UDP sockets, ask the parent to stop reading them.
+    return parentReadyToTerminate();
+  }
+  // Deliver the packets the parent forwarded before it replied.
+  return status.ready_to_terminate() && onSocketEventUdpForwarding().ok();
 }
 
 void HotRestartingChild::sendParentTerminateRequest() {

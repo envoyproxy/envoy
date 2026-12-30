@@ -225,6 +225,10 @@ public:
    * This is done when upstream connection's transport socket is of startTLS type. At the moment
    * it is the only transport socket type which can be programmatically converted from non-secure
    * mode to secure mode.
+   *
+   * Before the first switch, the upstream connection writes any buffered clear-text bytes, which
+   * can run its callbacks and close it. See Network::Connection::startSecureTransport() for the
+   * return value and refusal cases.
    */
   virtual bool startUpstreamSecureTransport() PURE;
 
@@ -297,6 +301,10 @@ public:
    * Method is called by the filter manager to convert upstream's connection transport socket
    * from non-secure mode to secure mode. Only terminal filters are aware of upstream connection and
    * non-terminal filters should not implement startUpstreamSecureTransport.
+   *
+   * A filter that switches an upstream connection returns the result of its
+   * Network::Connection::startSecureTransport(). Before the first switch, writing buffered
+   * clear-text bytes can run connection callbacks and close the connection.
    */
   virtual bool startUpstreamSecureTransport() { return false; }
 };
@@ -765,6 +773,11 @@ public:
 class UdpListenerReadFilter {
 public:
   virtual ~UdpListenerReadFilter() = default;
+
+  // Called on the listener's worker during hot restart drain checks. Stateful filters must account
+  // for all sessions and buffered work. Once true, no new work may start for this drain. Returning
+  // false defers early termination; never reporting drained falls back to --parent-shutdown-time-s.
+  virtual bool isDrained() const { return false; }
 
   /**
    * Called when a new data packet is received on a UDP listener.

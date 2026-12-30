@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 
 #include "envoy/buffer/buffer.h"
@@ -16,7 +17,8 @@ namespace Extensions {
 namespace Bootstrap {
 namespace ReverseConnection {
 
-// Forward declaration.
+// Forward declarations.
+class DownstreamSocketThreadLocal;
 class ReverseConnectionIOHandle;
 
 /**
@@ -59,17 +61,30 @@ public:
   const Network::ConnectionSocket& getSocket() const { return *owned_socket_; }
 
   /**
-   * Key the parent IOHandle uses to track this tunnel (the local address of the outbound TCP
-   * socket at handoff time). Passed to the parent on drain/close so it can drop the tunnel from
-   * tracking and dial a replacement.
+   * Key the parent IOHandle uses to track this tunnel (the per-connection reverse tunnel UUID).
+   * Passed to the parent on drain/close so it can drop the tunnel from tracking and dial a
+   * replacement.
    */
   const std::string& connectionKey() const { return connection_key_; }
+
+  /**
+   * Remember that the parent listener stopped accepting during teardown. A drain on a running
+   * listener only stops tunnel initiation and does not set this flag.
+   */
+  void onListenerStopped() { listener_stopped_ = true; }
+  bool listenerStopped() const { return listener_stopped_; }
+
+  // Whether the parent can still dial a replacement, including during an in-place update.
+  bool canInitiateConnections() const;
 
   /**
    * Called by the parent ReverseConnectionIOHandle when it is destroyed, so a surviving tunnel
    * clears its back-pointer instead of retaining a dangling parent pointer.
    */
-  void detachParent() { parent_ = nullptr; }
+  void detachParent() {
+    onListenerStopped();
+    parent_ = nullptr;
+  }
 
   /**
    * Notify the parent that this tunnel has begun draining so it can drop the key from tracking
@@ -79,11 +94,26 @@ public:
    */
   void markTunnelDrainingAndDialReplacement();
 
+  /**
+   * @return the parent's source identifiers cached at construction, used as the
+   * /reverse_tunnel/tunnels admin key. Safe to call after detachParent().
+   */
+  std::string connectionInfo() const;
+
+  /**
+   * Propagate the reverse tunnel's connection key into the accepted listener socket's filter
+   * state so downstream filters and access logs can correlate the accepted connection with the
+   * initiator's reverse connection ID.
+   */
+  void mergeStateInto(envoy::config::core::v3::Metadata& metadata,
+                      StreamInfo::FilterState& filter_state) override;
+
 private:
   // The socket that this IOHandle owns and manages lifetime for.
   Network::ConnectionSocketPtr owned_socket_;
   // Pointer to parent ReverseConnectionIOHandle for connection lifecycle management.
   ReverseConnectionIOHandle* parent_;
+  bool listener_stopped_{false};
   // Connection key for tracking this specific connection.
   std::string connection_key_;
   // The initiator's per-connection identifier, reported to the parent on close.
@@ -91,6 +121,11 @@ private:
   // Bytes the responder coalesced with the handshake response, served before the socket. Null once
   // nothing is left to replay.
   Buffer::InstancePtr residual_bytes_;
+  // Cached parent source identifiers ("<node>:<cluster>:<tenant>"), safe after detachParent().
+  std::string connection_info_;
+  // Weak reference to the worker-local registry where this handle registered at construction,
+  // ensuring unregistration in the destructor even if detachParent() cleared parent_.
+  std::weak_ptr<DownstreamSocketThreadLocal> local_registry_;
 };
 
 } // namespace ReverseConnection

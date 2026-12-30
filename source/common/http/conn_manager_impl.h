@@ -330,6 +330,7 @@ private:
     void setRoute(Router::RouteConstSharedPtr route) override;
     OptRef<const Router::Route> route(const Router::RouteCallback& cb) override;
     Router::RouteConstSharedPtr routeSharedPtr(const Router::RouteCallback& cb) override;
+    Router::RouteConstSharedPtr findRoute(const RequestHeaderMap& headers) const override;
     void clearRouteCache() override;
     void refreshRouteConfigSnapshot() override;
     void refreshRouteCluster() override;
@@ -497,6 +498,9 @@ private:
     DownstreamFilterManager filter_manager_;
 
     Tracing::SpanPtr active_span_;
+    // See Tracing::Decision::parent_sampling_allowed. Only computed on the first pass of the
+    // stream, so it stays false for internally created streams such as internal redirects.
+    bool tracing_parent_sampling_allowed_{false};
     ResponseEncoder* response_encoder_{};
     Stats::TimespanPtr request_response_timespan_;
     // Per-stream idle timeout. This timer gets reset whenever activity occurs on the stream, and,
@@ -702,6 +706,8 @@ private:
   bool proactive_drain_{false};
   // When set to true, add Connection:close response header to nudge downstream client to reconnect.
   bool soft_drain_http1_{false};
+  // Whether the connection has carried no stream since the drain sequence started.
+  bool idle_since_drain_start_{false};
   Random::RandomGenerator& random_generator_;
   Runtime::Loader& runtime_;
   const LocalInfo::LocalInfo& local_info_;

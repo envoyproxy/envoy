@@ -41,6 +41,9 @@ COMPOSE_SERVICE="envoy-build"
 if [[ -n "$ENVOY_DOCKER_IN_DOCKER" ]]; then
     ENVOY_BUILD_VARIANT=docker
     COMPOSE_SERVICE="envoy-build-dind"
+elif [[ -n "$ENVOY_DOCKER_BPF" ]]; then
+    ENVOY_BUILD_VARIANT=ci
+    COMPOSE_SERVICE="envoy-build-bpf"
 elif [[ -n "$ENVOY_DOCKER_DEVTOOLS" ]]; then
     ENVOY_BUILD_VARIANT=devtools
 elif [[ -n "$ENVOY_DOCKER_CI" || -n "$GITHUB_ACTIONS" ]]; then

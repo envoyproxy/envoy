@@ -34,6 +34,7 @@
 #include "source/common/network/drain_close_util.h"
 #include "source/common/network/filter_impl.h"
 #include "source/common/network/hash_policy.h"
+#include "source/common/network/hot_restart_drain_tracker.h"
 #include "source/common/network/utility.h"
 #include "source/common/stream_info/stream_info_impl.h"
 #include "source/common/tcp_proxy/upstream.h"
@@ -62,6 +63,7 @@ constexpr absl::string_view ReceiveBeforeConnectKey = "envoy.tcp_proxy.receive_b
  */
 #define ALL_TCP_PROXY_STATS(COUNTER, GAUGE)                                                        \
   COUNTER(downstream_cx_drain_close)                                                               \
+  COUNTER(downstream_cx_closed_without_data)                                                       \
   COUNTER(downstream_cx_no_route)                                                                  \
   COUNTER(downstream_cx_overload_close)                                                            \
   COUNTER(downstream_cx_rx_bytes_total)                                                            \
@@ -181,9 +183,9 @@ public:
   }
 
   const Envoy::Router::FilterConfig& routerFilterConfig() const override { return router_config_; }
-  void
-  propagateResponseHeaders(Http::ResponseHeaderMapPtr&& headers,
-                           const StreamInfo::FilterStateSharedPtr& filter_state) const override;
+  void propagateResponseHeaders(Http::ResponseHeaderMapPtr&& headers,
+                                const StreamInfo::FilterStateSharedPtr& filter_state,
+                                bool tunnel_established) const override;
   void
   propagateResponseTrailers(Http::ResponseTrailerMapPtr&& trailers,
                             const StreamInfo::FilterStateSharedPtr& filter_state) const override;
@@ -247,6 +249,9 @@ public:
     SharedConfig(const envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy& config,
                  Server::Configuration::FactoryContext& context);
     const TcpProxyStats& stats() { return stats_; }
+    std::shared_ptr<Network::HotRestartDrainTracker> hotRestartDrainTracker() const {
+      return hot_restart_drain_tracker_;
+    }
     const std::optional<std::chrono::milliseconds>& idleTimeout() { return idle_timeout_; }
     bool flushAccessLogOnConnected() const { return flush_access_log_on_connected_; }
     bool flushAccessLogOnStart() const { return flush_access_log_on_start_; }
@@ -301,6 +306,7 @@ public:
     // Hold a Scope for the lifetime of the configuration because connections in
     // the UpstreamDrainManager can live longer than the listener.
     const Stats::ScopeSharedPtr stats_scope_;
+    const std::shared_ptr<Network::HotRestartDrainTracker> hot_restart_drain_tracker_;
 
     const TcpProxyStats stats_;
     bool flush_access_log_on_connected_ : 1;
@@ -638,6 +644,9 @@ public:
     }
     void addDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
     void removeDownstreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
+    void addSidestreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
+    void removeSidestreamWatermarkCallbacks(Http::DownstreamWatermarkCallbacks&) override {}
+    bool downstreamAboveHighWatermark() const override { return false; }
     void addUpstreamWatermarkCallbacks(Http::UpstreamWatermarkCallbacks&) override {}
     void removeUpstreamWatermarkCallbacks(Http::UpstreamWatermarkCallbacks&) override {}
     void setBufferLimit(uint64_t) override {}
@@ -778,6 +787,8 @@ protected:
   // The upstream handle (either TCP or HTTP). This is set in onGenericPoolReady and should persist
   // until either the upstream or downstream connection is terminated.
   std::unique_ptr<GenericUpstream> upstream_;
+  // HTTP upstreams account for bytes through their codec; raw TCP upstreams rely on this filter.
+  bool upstream_accounts_for_bytes_{false};
   // The connection pool used to set up |upstream_|.
   // This will be non-null from when an upstream connection is attempted until
   // it either succeeds or fails.
@@ -834,6 +845,7 @@ public:
   Event::Dispatcher& dispatcher();
 
 private:
+  Network::HotRestartDrainTracker::Scope hot_restart_drain_tracker_;
   UpstreamDrainManager& parent_;
   std::shared_ptr<Filter::UpstreamCallbacks> callbacks_;
   Tcp::ConnectionPool::ConnectionDataPtr upstream_conn_data_;

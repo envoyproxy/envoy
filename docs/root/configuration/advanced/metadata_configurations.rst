@@ -52,52 +52,18 @@ enabling a minimal set of stats on high-cardinality resources to reduce memory a
 
 Cluster example:
 
-.. code-block:: yaml
-
-  clusters:
-  - name: my_cluster
-    connect_timeout: 0.25s
-    type: STATIC
-    lb_policy: ROUND_ROBIN
-    metadata:
-      typed_filter_metadata:
-        envoy.stats_matcher:
-          "@type": type.googleapis.com/envoy.config.metrics.v3.StatsMatcher
-          inclusion_list:
-            patterns:
-            - prefix: "cluster.my_cluster.upstream_cx"
-    load_assignment:
-      cluster_name: my_cluster
-      endpoints:
-      - lb_endpoints:
-        - endpoint:
-            address:
-              socket_address:
-                address: 127.0.0.1
-                port_value: 10001
+.. yamlinclude:: _include/metadata-configurations-stats-matcher.yaml
+    :path: static_resources.clusters[name=my_cluster]
+    :emphasize: metadata
 
 In this example, only stats whose names start with ``cluster.my_cluster.upstream_cx`` are created
 for ``my_cluster``, all other cluster stats are suppressed.
 
 Listener example:
 
-.. code-block:: yaml
-
-  listeners:
-  - name: my_listener
-    address:
-      socket_address:
-        address: 0.0.0.0
-        port_value: 8080
-    stat_prefix: my_listener
-    metadata:
-      typed_filter_metadata:
-        envoy.stats_matcher:
-          "@type": type.googleapis.com/envoy.config.metrics.v3.StatsMatcher
-          inclusion_list:
-            patterns:
-            - prefix: "listener.my_listener.downstream_cx"
-    filter_chains: []
+.. yamlinclude:: _include/metadata-configurations-stats-matcher.yaml
+    :path: static_resources.listeners[name=my_listener]
+    :emphasize: metadata
 
 In this example, only stats whose names start with ``listener.my_listener.downstream_cx`` are
 created for ``my_listener``, all other listener stats are suppressed.

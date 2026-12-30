@@ -23,12 +23,8 @@ Example
 
 A sample filter configuration could be:
 
-.. code-block:: yaml
-
-  listener_filters:
-  - name: tls_inspector
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+.. yamlinclude:: _include/tls-inspector.yaml
+    :path: static_resources.listeners[name=listener_0].listener_filters
 
 Statistics
 ----------

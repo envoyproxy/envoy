@@ -22,12 +22,12 @@ At the same time, it will also rewrite the ``model`` field in the JSON response 
 At the response path, the filter is configured to extract the ``completion_tokens`` and ``prompt_tokens``
 fields from the JSON response body and add them as response headers.
 
-.. literalinclude:: _include/transform_filter.yaml
-    :language: yaml
-    :lines: 42-69
-    :lineno-start: 42
-    :linenos:
-    :caption: :download:`transform_filter.yaml <_include/transform_filter.yaml>`
+.. yamlinclude:: _include/transform_filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=transform]
 
 Per-route configuration
 -----------------------
@@ -38,12 +38,14 @@ field of route configuration.
 The following example configuration will override the global filter configuration to keep
 only the request headers transformation.
 
-.. literalinclude:: _include/transform_filter.yaml
-    :language: yaml
-    :lines: 26-35
-    :lineno-start: 26
-    :linenos:
-    :caption: :download:`transform_filter.yaml <_include/transform_filter.yaml>`
+.. yamlinclude:: _include/transform_filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       typed_per_filter_config
 
 Enhanced substitution format
 ----------------------------

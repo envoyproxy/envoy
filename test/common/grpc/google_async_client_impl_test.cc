@@ -11,6 +11,7 @@
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/tracing/mocks.h"
 #include "test/proto/helloworld.pb.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/test_time.h"
 #include "test/test_common/utility.h"
 
@@ -196,6 +197,55 @@ TEST_F(EnvoyGoogleAsyncClientImplTest, RequestHttpStartFail) {
   EXPECT_TRUE(grpc_request == nullptr);
 }
 
+// Validate that the request span is marked as not sampled when the caller opts out of sampling.
+TEST_F(EnvoyGoogleAsyncClientImplTest, RequestSpanNotSampled) {
+  initialize();
+
+  EXPECT_CALL(*stub_factory_.stub_, PrepareCall_(_, _, _)).WillOnce(Return(nullptr));
+  MockAsyncRequestCallbacks<helloworld::HelloReply> grpc_callbacks;
+  EXPECT_CALL(grpc_callbacks, onCreateInitialMetadata(_));
+  EXPECT_CALL(grpc_callbacks, onFailure(Status::WellKnownGrpcStatus::Unavailable, "", _));
+  helloworld::HelloRequest request_msg;
+
+  Tracing::MockSpan active_span;
+  Tracing::MockSpan* child_span{new Tracing::MockSpan()};
+  EXPECT_CALL(active_span, spawnChild_(_, "async helloworld.Greeter.SayHello egress", _))
+      .WillOnce(Return(child_span));
+  EXPECT_CALL(*child_span, setTag(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*child_span, finishSpan());
+  EXPECT_CALL(*child_span, injectContext(_, _));
+  EXPECT_CALL(*child_span, setSampled(false));
+
+  auto* grpc_request =
+      grpc_client_->send(*method_descriptor_, request_msg, grpc_callbacks, active_span,
+                         Http::AsyncClient::RequestOptions().setSampled(false));
+  EXPECT_TRUE(grpc_request == nullptr);
+}
+
+// Validate that the sampling decision of the parent is not overridden with default options.
+TEST_F(EnvoyGoogleAsyncClientImplTest, RequestSpanDefaultSampling) {
+  initialize();
+
+  EXPECT_CALL(*stub_factory_.stub_, PrepareCall_(_, _, _)).WillOnce(Return(nullptr));
+  MockAsyncRequestCallbacks<helloworld::HelloReply> grpc_callbacks;
+  EXPECT_CALL(grpc_callbacks, onCreateInitialMetadata(_));
+  EXPECT_CALL(grpc_callbacks, onFailure(Status::WellKnownGrpcStatus::Unavailable, "", _));
+  helloworld::HelloRequest request_msg;
+
+  Tracing::MockSpan active_span;
+  Tracing::MockSpan* child_span{new Tracing::MockSpan()};
+  EXPECT_CALL(active_span, spawnChild_(_, "async helloworld.Greeter.SayHello egress", _))
+      .WillOnce(Return(child_span));
+  EXPECT_CALL(*child_span, setTag(_, _)).Times(testing::AnyNumber());
+  EXPECT_CALL(*child_span, finishSpan());
+  EXPECT_CALL(*child_span, injectContext(_, _));
+  EXPECT_CALL(*child_span, setSampled(_)).Times(0);
+
+  auto* grpc_request = grpc_client_->send(*method_descriptor_, request_msg, grpc_callbacks,
+                                          active_span, Http::AsyncClient::RequestOptions());
+  EXPECT_TRUE(grpc_request == nullptr);
+}
+
 class EnvoyGoogleLessMockedAsyncClientImplTest : public EnvoyGoogleAsyncClientImplTest {
 public:
   void initialize() override {
@@ -253,6 +303,31 @@ TEST_F(EnvoyGoogleLessMockedAsyncClientImplTest, AsyncRequestDetach) {
   grpc_request->detach();
 
   grpc_request->cancel();
+}
+
+TEST_F(EnvoyGoogleLessMockedAsyncClientImplTest, ClientDestroyedWhileWaitingForGracefulClose) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.ext_proc_graceful_grpc_close", "true"}});
+  RawAsyncClientPtr grpc_client_impl = std::make_unique<GoogleAsyncClientImpl>(
+      *dispatcher_, *tls_, real_stub_factory_, scope_, config_, context_, stat_names_);
+  auto grpc_client_ptr =
+      std::make_unique<AsyncClient<helloworld::HelloRequest, helloworld::HelloReply>>(
+          std::move(grpc_client_impl));
+
+  {
+    NiceMock<MockAsyncStreamCallbacks<helloworld::HelloReply>> grpc_callbacks;
+    AsyncStream<helloworld::HelloRequest> grpc_stream = grpc_client_ptr->start(
+        *method_descriptor_, grpc_callbacks, Http::AsyncClient::RequestOptions());
+
+    grpc_stream.waitForRemoteCloseAndDelete();
+    // At this point both the stream and callback are deleted.
+  }
+
+  // Simulate the AsyncGrpcClient deletion. This can happen if it is getting evicted from a
+  // its cache in the cluster manager.
+  // There is no way to verify that the queue was cancelled, the test can only check that nothing is
+  // crashing.
+  grpc_client_ptr.reset();
 }
 
 } // namespace

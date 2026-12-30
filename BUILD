@@ -3,6 +3,7 @@ licenses(["notice"])  # Apache 2
 exports_files([
     "VERSION.txt",
     "API_VERSION.txt",
+    "Cargo.Bazel.envoy.lock",
     "MODULE.bazel",
     "MODULE.bazel.lock",
     ".bazelrc",
@@ -48,7 +49,10 @@ package_group(
         "//test/server",
         "//test/server/config_validation",
         "//test/tools/...",
+        "//tools/config_load_check",
         "//tools/extensions/...",
+        "//tools/router_check",
+        "//tools/schema_validator",
     ],
 )
 

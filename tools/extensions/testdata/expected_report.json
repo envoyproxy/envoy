@@ -1,0 +1,22 @@
+[
+  {
+    "name": "a",
+    "target": "//shared:config",
+    "security_posture": "unknown"
+  },
+  {
+    "name": "contrib",
+    "target": "//contrib:config",
+    "security_posture": "requires_trusted_downstream_and_upstream"
+  },
+  {
+    "name": "future",
+    "target": "//future:config",
+    "security_posture": "new_posture"
+  },
+  {
+    "name": "z",
+    "target": "//z:config",
+    "security_posture": "missing"
+  }
+]

@@ -28,6 +28,7 @@
 #include "source/common/version/api_version.h"
 #include "source/common/version/api_version_struct.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "udpa/type/v1/typed_struct.pb.h"
 #include "xds/type/v3/typed_struct.pb.h"
 
@@ -284,10 +285,10 @@ public:
   }
 
   /**
-   * Get type URL from a typed config.
+   * Get type URL from a typed config without throwing on malformed TypedStruct payloads.
    * @param typed_config for the extension config.
    */
-  static std::string getFactoryType(const Protobuf::Any& typed_config) {
+  static absl::StatusOr<std::string> getFactoryTypeOrStatus(const Protobuf::Any& typed_config) {
     static const std::string typed_struct_type(
         xds::type::v3::TypedStruct::default_instance().GetTypeName());
     static const std::string legacy_typed_struct_type(
@@ -297,16 +298,24 @@ public:
     auto type = std::string(TypeUtil::typeUrlToDescriptorFullName(typed_config.type_url()));
     if (type == typed_struct_type) {
       xds::type::v3::TypedStruct typed_struct;
-      THROW_IF_NOT_OK(MessageUtil::unpackTo(typed_config, typed_struct));
+      RETURN_IF_NOT_OK(MessageUtil::unpackTo(typed_config, typed_struct));
       // Not handling nested structs or typed structs in typed structs
       return std::string(TypeUtil::typeUrlToDescriptorFullName(typed_struct.type_url()));
     } else if (type == legacy_typed_struct_type) {
       udpa::type::v1::TypedStruct typed_struct;
-      THROW_IF_NOT_OK(MessageUtil::unpackTo(typed_config, typed_struct));
+      RETURN_IF_NOT_OK(MessageUtil::unpackTo(typed_config, typed_struct));
       // Not handling nested structs or typed structs in typed structs
       return std::string(TypeUtil::typeUrlToDescriptorFullName(typed_struct.type_url()));
     }
     return type;
+  }
+
+  /**
+   * Get type URL from a typed config.
+   * @param typed_config for the extension config.
+   */
+  static std::string getFactoryType(const Protobuf::Any& typed_config) {
+    return THROW_OR_RETURN_VALUE(getFactoryTypeOrStatus(typed_config), std::string);
   }
 
   /**
@@ -436,6 +445,28 @@ public:
                                               const std::string& filter_chain_type,
                                               bool is_terminal_filter,
                                               bool last_filter_in_current_config);
+
+  // Validates an explicitly set ResourceCollection for an xDS subscription. At least one resource
+  // must be set across individual_resources and collection_resources. Individual resources must
+  // be non-empty and must not be '*' or end in '/*'. Collection resources must be the wildcard '*'
+  // or a '<prefix>/*' glob collection with a non-empty prefix; list collections are not supported
+  // yet. Entries must be unique and '*' must be the only entry across both lists if present.
+  static absl::Status validateResourceCollection(
+      const envoy::config::core::v3::ResourceCollection& resource_collection);
+
+  /**
+   * @param resource_collection the ResourceCollection to check.
+   * @return true if the collection consists solely of the wildcard ``*``.
+   */
+  static bool isWildcardResourceCollection(
+      const envoy::config::core::v3::ResourceCollection& resource_collection);
+
+  /**
+   * @param resource_collection the ResourceCollection to read.
+   * @return the union of the individual and collection resource names, as sent on the wire.
+   */
+  static absl::flat_hash_set<std::string>
+  resourceCollectionNames(const envoy::config::core::v3::ResourceCollection& resource_collection);
 
   /**
    * Prepares the DNS failure refresh backoff strategy given the cluster configuration.

@@ -36,8 +36,43 @@ initiated:
   header.
 * By an internal service via the :ref:`config_http_conn_man_headers_x-envoy-force-trace`
   header.
-* Randomly sampled via the :ref:`random_sampling <config_http_conn_man_runtime_random_sampling>`
-  runtime setting.
+* By :ref:`random sampling <arch_overview_tracing_sampling>`.
+* By a sampled parent span context, such as a ``traceparent`` header, when the OpenTelemetry tracer
+  sets :ref:`honor_parent_sampling_decision
+  <envoy_v3_api_field_config.trace.v3.OpenTelemetryConfig.honor_parent_sampling_decision>` and
+  random sampling did not select the request.
+
+.. _arch_overview_tracing_sampling:
+
+Sampling precedence
+-------------------
+When Envoy uses the request ID for trace sampling, it starts with the sampling percentages
+from the :ref:`HTTP connection manager <envoy_v3_api_msg_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.Tracing>`.
+Each percentage defaults to 100%.
+
+If the matched route has a :ref:`tracing configuration <envoy_v3_api_msg_config.route.v3.Tracing>`,
+Envoy uses that configuration for all three percentages. Omitted fields default to 100%.
+For example, if the route sets only ``overall_sampling``, its ``random_sampling`` is 100%
+even if the HTTP connection manager sets it to 20%.
+
+Each runtime setting overrides only its corresponding percentage across routes.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Sampling field
+     - Runtime override
+   * - ``client_sampling``
+     - :ref:`config_http_conn_man_runtime_client_enabled`
+   * - ``random_sampling``
+     - :ref:`config_http_conn_man_runtime_random_sampling`
+   * - ``overall_sampling``
+     - :ref:`config_http_conn_man_runtime_global_enabled`
+
+For example, if the HTTP connection manager sets ``random_sampling`` to 100% and the
+route sets it to 50%, Envoy uses 50% for random sampling by default. Setting
+``tracing.random_sampling`` to 10% at runtime changes that rate to 10%.
+Envoy still applies the overall sampling limit after the random sampling decision.
 
 .. _arch_overview_tracing_context_propagation:
 
@@ -69,6 +104,8 @@ to be correlated.
 .. attention::
 
   The sampling policy for Envoy is determined by the value of :ref:`x-request-id <config_http_conn_man_headers_x-request-id>` by default.
+  The default UUID extension uses the first eight hexadecimal digits of the request ID for sampling.
+  If the ID is shorter or any of those characters is not a hexadecimal digit, Envoy skips tracing.
   However, such a sampling policy is only valid for a fleet of Envoys. If a service proxy
   that is not Envoy is present in the fleet, sampling is performed without considering the policy of that proxy.
   For meshes consisting of multiple service proxies such as this, it is more effective to
@@ -98,7 +135,8 @@ Alternatively the trace context can be manually propagated by the service:
   :ref:`config_http_conn_man_headers_x-b3-flags`). The :ref:`config_http_conn_man_headers_x-b3-sampled`
   header can also be supplied by an external client to either enable or disable tracing for a particular
   request. In addition, the single :ref:`config_http_conn_man_headers_b3` header propagation format is
-  supported, which is a more compressed format.
+  supported, which is a more compressed format. In both formats, use only hexadecimal digits for
+  trace, span, and parent span IDs. Omit the ``0x`` prefix.
 
   The Zipkin tracer can optionally be configured to support both B3 and W3C trace context formats
   for improved interoperability. This is controlled by the
@@ -112,6 +150,22 @@ Alternatively the trace context can be manually propagated by the service:
 
   This option is disabled by default (``USE_B3``) to maintain backward compatibility, where only
   B3 headers are used for both extraction and injection.
+
+* When using the OpenTelemetry tracer, Envoy relies on the service to propagate the W3C trace
+  context headers (:ref:`traceparent <config_http_conn_man_headers_traceparent>` and
+  :ref:`tracestate <config_http_conn_man_headers_tracestate>`) by default. The tracer can also
+  extract and inject B3 headers, using the single :ref:`config_http_conn_man_headers_b3` header or
+  the multiple ``x-b3-*`` headers. This is controlled by the
+  :ref:`incoming_trace_context <envoy_v3_api_field_config.trace.v3.OpenTelemetryConfig.incoming_trace_context>`
+  and :ref:`outgoing_trace_context <envoy_v3_api_field_config.trace.v3.OpenTelemetryConfig.outgoing_trace_context>`
+  configuration options:
+
+  - For downstream requests: Extract trace context from the first configured format whose headers
+    are present and valid.
+  - For upstream requests: Inject trace context in every configured format.
+
+  Configuring the formats separately supports migrations between formats, for example accepting
+  both W3C and B3 headers while only injecting W3C headers.
 
 * When using the Datadog tracer, Envoy relies on the service to propagate the
   Datadog-specific HTTP headers (

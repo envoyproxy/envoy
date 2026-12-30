@@ -29,37 +29,12 @@ Example
 
 A sample filter configuration could be:
 
-.. code-block:: yaml
-
-  filters:
-    - name: envoy.filters.network.ext_authz
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.ext_authz.v3.ExtAuthz
-        stat_prefix: ext_authz
-        grpc_service:
-          envoy_grpc:
-            cluster_name: ext-authz
-        include_peer_certificate: true
-        # Optional: Send TLS alert on denial for better client diagnostics.
-        send_tls_alert_on_denial: true
-
-  clusters:
-    - name: ext-authz
-      type: static
-      typed_extension_protocol_options:
-        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
-          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
-          explicit_http_config:
-            http2_protocol_options: {}
-      load_assignment:
-        cluster_name: ext-authz
-        endpoints:
-        - lb_endpoints:
-          - endpoint:
-              address:
-                socket_address:
-                  address: 127.0.0.1
-                  port_value: 10003
+.. yamlinclude:: _include/ext-authz-network.yaml
+    :path: static_resources
+    :emphasize:
+       listeners[name=listener_0].filter_chains[0]
+          filters[name=envoy.filters.network.ext_authz]
+       clusters[name=ext-authz]
 
 A sample request body to the specified auth service looks like
 
@@ -172,25 +147,8 @@ TCP proxy filter to delay upstream connection establishment using
 
 Example configuration:
 
-.. code-block:: yaml
-
-  filter_chains:
-  - filters:
-    - name: envoy.filters.network.ext_authz
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.ext_authz.v3.ExtAuthz
-        stat_prefix: ext_authz
-        grpc_service:
-          envoy_grpc:
-            cluster_name: ext-authz
-        include_peer_certificate: true
-    - name: envoy.filters.network.tcp_proxy
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-        stat_prefix: tcp
-        cluster: backend
-        upstream_connect_mode: ON_DOWNSTREAM_DATA
-        max_early_data_bytes: 8192
+.. yamlinclude:: _include/ext-authz-network-tcp-proxy.yaml
+    :path: static_resources.listeners[name=listener_0].filter_chains
 
 In this configuration:
 
@@ -207,8 +165,53 @@ provides access to client certificates when using :ref:`include_peer_certificate
 .. attention::
 
   The ``ON_DOWNSTREAM_DATA`` mode is not suitable for server-first protocols where the server sends
-  the initial greeting (e.g., SMTP, MySQL, POP3). For such protocols, use the default ``IMMEDIATE``
-  mode and accept that upstream connections may be established before authorization completes.
+  the initial greeting (e.g., SMTP, MySQL, POP3). To authorize these connections before opening
+  an upstream connection, use ``check_on_new_connection`` as described below.
+
+Authorization-driven routing for server-first protocols
+-------------------------------------------------------
+
+Enable :ref:`check_on_new_connection
+<envoy_v3_api_field_extensions.filters.network.ext_authz.v3.ExtAuthz.check_on_new_connection>`
+to authorize before TCP proxy selects its route, without waiting for downstream application data.
+
+For dynamic cluster selection, configure the filters in this order:
+
+* Network external authorization with ``check_on_new_connection: true``.
+* :ref:`Set filter state <config_network_filters_set_filter_state>` with ``on_new_connection``
+  copying the authorization response metadata into ``envoy.tcp_proxy.cluster``.
+* TCP proxy with ``upstream_connect_mode: IMMEDIATE`` (the default).
+
+For example, if the authorization service returns a string ``cluster`` in its dynamic metadata,
+the set-filter-state configuration is:
+
+.. validated-code-block:: yaml
+  :type-name: envoy.extensions.filters.network.set_filter_state.v3.Config
+
+  on_new_connection:
+  - object_key: envoy.tcp_proxy.cluster
+    format_string:
+      text_format_source:
+        inline_string: "%DYNAMIC_METADATA(envoy.filters.network.ext_authz:cluster)%"
+      omit_empty_values: true
+    skip_if_empty: true
+
+Choose an appropriate TCP proxy fallback cluster for connections allowed without routing metadata,
+such as when authorization is disabled or fails open.
+
+.. attention::
+
+  Authorization does not wait for the downstream TLS handshake to complete, even when
+  :ref:`include_peer_certificate
+  <envoy_v3_api_field_extensions.filters.network.ext_authz.v3.ExtAuthz.include_peer_certificate>`
+  is enabled. Do not use this option with policies that require authenticated client certificate
+  attributes, such as the source principal or peer certificate.
+
+  Metadata from subsequent network filters is also unavailable.
+
+This option sets ``envoy.tcp_proxy.receive_before_connect`` to allow downstream reads, including
+TLS handshake progress. An existing boolean ``true`` is preserved; ``false`` or an incorrectly
+typed value closes the connection.
 
 Metadata Context
 ----------------
@@ -225,20 +228,11 @@ or listener filters to the authorization service for decision making.
 For example, if the proxy protocol listener filter extracts TLV metadata from PROXY protocol headers,
 you can pass that metadata to the authorization service:
 
-.. code-block:: yaml
-
-  filters:
-  - name: envoy.filters.network.ext_authz
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.network.ext_authz.v3.ExtAuthz
-      stat_prefix: ext_authz
-      grpc_service:
-        envoy_grpc:
-          cluster_name: ext-authz
-      metadata_context_namespaces:
-      - envoy.filters.listener.proxy_protocol
-      typed_metadata_context_namespaces:
-      - envoy.filters.listener.proxy_protocol
+.. yamlinclude:: _include/ext-authz-network-metadata-context.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.ext_authz]
 
 The ``metadata_context_namespaces`` field passes untyped metadata as ``protobuf::Struct``, while
 ``typed_metadata_context_namespaces`` passes typed metadata as ``protobuf::Any`` for type-safe

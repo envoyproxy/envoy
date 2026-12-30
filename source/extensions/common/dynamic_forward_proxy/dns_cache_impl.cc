@@ -1,9 +1,12 @@
 #include "source/extensions/common/dynamic_forward_proxy/dns_cache_impl.h"
 
+#include <limits>
+
 #include "envoy/extensions/common/dynamic_forward_proxy/v3/dns_cache.pb.h"
 
 #include "source/common/common/dns_utils.h"
 #include "source/common/common/stl_helpers.h"
+#include "source/common/common/utility.h"
 #include "source/common/config/utility.h"
 #include "source/common/http/utility.h"
 #include "source/common/network/dns_resolver/dns_factory_util.h"
@@ -14,6 +17,14 @@ namespace Envoy {
 namespace Extensions {
 namespace Common {
 namespace DynamicForwardProxy {
+
+namespace {
+
+// A DNS TTL is a 32-bit value and resolvers report it unclamped, so any value up to this can have
+// been stored; the bound keeps the time arithmetic on a loaded entry in range.
+constexpr uint64_t MaxDnsTtlSeconds = std::numeric_limits<uint32_t>::max();
+
+} // namespace
 
 absl::StatusOr<std::shared_ptr<DnsCacheImpl>> DnsCacheImpl::createDnsCacheImpl(
     Server::Configuration::ServerFactoryContext& server_context,
@@ -356,10 +367,12 @@ void DnsCacheImpl::removeHost(const std::string& host, const PrimaryHostInfo& pr
 
 void DnsCacheImpl::forceRefreshHosts() {
   ENVOY_LOG(debug, "beginning DNS cache force refresh");
+  dns_refresh_stopped_ = false;
   // Tell the underlying resolver to reset itself since we likely just went through a network
   // transition and parameters may have changed.
   resolver_->resetNetworking();
 
+  const MonotonicTime now = main_thread_dispatcher_.timeSource().monotonicTime();
   absl::ReaderMutexLock reader_lock{primary_hosts_lock_};
   for (auto& primary_host : primary_hosts_) {
     // Avoid holding the lock for longer than necessary by just triggering the refresh timer for
@@ -377,6 +390,9 @@ void DnsCacheImpl::forceRefreshHosts() {
     if (timeout_interval_.count() > 0) {
       ASSERT(!primary_host.second->timeout_timer_->enabled());
     }
+    // The addresses predate the refresh, so they are marked expired; if stop() interrupts the
+    // refresh, restart() then re-resolves right away instead of waiting out the old TTL.
+    primary_host.second->host_info_->updateStale(now, std::chrono::seconds(0));
     primary_host.second->refresh_timer_->enableTimer(std::chrono::milliseconds(0), nullptr);
     ENVOY_LOG_EVENT(debug, "force_refresh_host", "force refreshing host='{}'", primary_host.first);
   }
@@ -394,6 +410,7 @@ std::optional<Network::Address::IpVersion> DnsCacheImpl::getIpVersionToRemove() 
 
 void DnsCacheImpl::stop() {
   ENVOY_LOG(debug, "stopping DNS cache");
+  dns_refresh_stopped_ = true;
   // Tell the underlying resolver to reset itself since we likely just went through a network
   // transition and parameters may have changed.
   resolver_->resetNetworking();
@@ -413,6 +430,43 @@ void DnsCacheImpl::stop() {
     primary_host.second->refresh_timer_->disableTimer();
     ENVOY_LOG_EVENT(debug, "stop_host", "stop host='{}'", primary_host.first);
   }
+}
+
+bool DnsCacheImpl::restart() {
+  ASSERT(main_thread_dispatcher_.isThreadSafe());
+  if (!dns_refresh_stopped_) {
+    return false;
+  }
+  ENVOY_LOG(debug, "restarting DNS cache");
+  dns_refresh_stopped_ = false;
+  // stop() reset the resolver while the network was unavailable, so reset it again before lookups
+  // resume.
+  resolver_->resetNetworking();
+
+  const MonotonicTime now = main_thread_dispatcher_.timeSource().monotonicTime();
+  absl::ReaderMutexLock reader_lock{primary_hosts_lock_};
+  for (auto& primary_host : primary_hosts_) {
+    // A host added while stopped can have a lookup in flight; it re-arms the timer itself.
+    if (primary_host.second->active_query_ != nullptr) {
+      continue;
+    }
+    // When disable_dns_refresh_on_failure is set, failed hosts with no cached address resolve on
+    // demand and never had a refresh timer running. A host which keeps a cached address after a
+    // failed refresh is not marked failed and is re-armed below.
+    if (config_.disable_dns_refresh_on_failure() &&
+        primary_host.second->host_info_->firstResolveComplete() &&
+        primary_host.second->host_info_->resolutionStatus() ==
+            Network::DnsResolver::ResolutionStatus::Failure) {
+      continue;
+    }
+    // Refresh when the current addresses expire: right away if there are none (the lookup was
+    // cancelled or failed) or they already expired.
+    const auto time_until_stale = std::chrono::duration_cast<std::chrono::milliseconds>(
+        primary_host.second->host_info_->staleAtTime() - now);
+    primary_host.second->refresh_timer_->enableTimer(
+        std::max(time_until_stale, std::chrono::milliseconds(0)), nullptr);
+  }
+  return true;
 }
 
 void DnsCacheImpl::startResolve(const std::string& host, PrimaryHostInfo& host_info) {
@@ -729,9 +783,8 @@ void DnsCacheImpl::addCacheEntry(
   if (!key_value_store_ || address_list.empty()) {
     return;
   }
-  MonotonicTime now = main_thread_dispatcher_.timeSource().monotonicTime();
-  uint64_t seconds_since_epoch =
-      std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch()).count();
+  // Wall-clock time, unlike the monotonic clock, survives a restart of the process or the host.
+  const uint64_t seconds_since_epoch = DateUtil::nowToSeconds(main_thread_dispatcher_.timeSource());
   std::string value = absl::StrJoin(address_list, "\n", [&](std::string* out, const auto& addr) {
     absl::StrAppend(out, addr->asString(), "|", ttl.count(), "|", seconds_since_epoch);
   });
@@ -745,8 +798,8 @@ void DnsCacheImpl::removeCacheEntry(const std::string& host) {
   key_value_store_->remove(host);
 }
 
-std::optional<Network::DnsResponse>
-DnsCacheImpl::parseValue(absl::string_view value, std::optional<MonotonicTime>& resolution_time) {
+std::optional<Network::DnsResponse> DnsCacheImpl::parseValue(absl::string_view value,
+                                                             uint64_t& resolved_at_seconds) {
   Network::Address::InstanceConstSharedPtr address;
   const auto parts = StringUtil::splitToken(value, "|");
   std::chrono::seconds ttl(0);
@@ -759,23 +812,18 @@ DnsCacheImpl::parseValue(absl::string_view value, std::optional<MonotonicTime>& 
     ENVOY_LOG(warn, "{} is not a valid address", parts[0]);
   }
   uint64_t ttl_int;
-  if (absl::SimpleAtoi(parts[1], &ttl_int) && ttl_int != 0) {
+  if (absl::SimpleAtoi(parts[1], &ttl_int) && ttl_int != 0 && ttl_int <= MaxDnsTtlSeconds) {
     ttl = std::chrono::seconds(ttl_int);
   } else {
     ENVOY_LOG(warn, "{} is not a valid ttl", parts[1]);
   }
   uint64_t epoch_int;
-  if (absl::SimpleAtoi(parts[2], &epoch_int)) {
-    MonotonicTime now = main_thread_dispatcher_.timeSource().monotonicTime();
-    const std::chrono::seconds seconds_since_epoch =
-        std::chrono::duration_cast<std::chrono::seconds>(now.time_since_epoch());
-    resolution_time = main_thread_dispatcher_.timeSource().monotonicTime() -
-                      (seconds_since_epoch - std::chrono::seconds(epoch_int));
-  }
-  if (address == nullptr || ttl == std::chrono::seconds(0) || !resolution_time.has_value()) {
+  const bool valid_time = absl::SimpleAtoi(parts[2], &epoch_int);
+  if (address == nullptr || ttl == std::chrono::seconds(0) || !valid_time) {
     ENVOY_LOG(warn, "Unable to parse cache line '{}'", value);
     return {};
   }
+  resolved_at_seconds = epoch_int;
   return Network::DnsResponse(address, ttl);
 }
 
@@ -789,11 +837,11 @@ void DnsCacheImpl::loadCacheEntries(
   key_value_store_ = factory.createStore(config.key_value_config(), validation_visitor_,
                                          main_thread_dispatcher_, file_system_);
   KeyValueStore::ConstIterateCb load = [this](const std::string& key, const std::string& value) {
-    std::optional<MonotonicTime> resolution_time;
+    uint64_t resolved_at_seconds = 0;
     std::list<Network::DnsResponse> responses;
     const auto addresses = StringUtil::splitToken(value, "\n");
     for (absl::string_view address_line : addresses) {
-      std::optional<Network::DnsResponse> response = parseValue(address_line, resolution_time);
+      std::optional<Network::DnsResponse> response = parseValue(address_line, resolved_at_seconds);
       if (!response.has_value()) {
         return KeyValueStore::Iterate::Break;
       }
@@ -802,6 +850,17 @@ void DnsCacheImpl::loadCacheEntries(
     if (responses.empty()) {
       return KeyValueStore::Iterate::Break;
     }
+    // The stored time is wall-clock, so the age is known even if the host restarted. A stored
+    // time in the future (the clock moved back, or the entry is corrupt) has an unknown age and
+    // is loaded as older than any TTL. Entries written by earlier versions stored monotonic time,
+    // which reads as a time long ago.
+    const uint64_t now_seconds = DateUtil::nowToSeconds(main_thread_dispatcher_.timeSource());
+    const uint64_t age_seconds =
+        resolved_at_seconds <= now_seconds
+            ? std::min(now_seconds - resolved_at_seconds, MaxDnsTtlSeconds + 1)
+            : MaxDnsTtlSeconds + 1;
+    const MonotonicTime resolution_time =
+        main_thread_dispatcher_.timeSource().monotonicTime() - std::chrono::seconds(age_seconds);
     createHost(key, responses.front().addrInfo().address_->ip()->port());
     ENVOY_LOG_EVENT(
         debug, "dns_cache_load_finished", "persistent dns cache load complete for host '{}': {}",
@@ -854,6 +913,8 @@ bool DnsCacheImpl::DnsHostInfoImpl::isStale() {
   return parent_.main_thread_dispatcher_.timeSource().monotonicTime() >
          static_cast<MonotonicTime>(stale_at_time_);
 }
+
+MonotonicTime DnsCacheImpl::DnsHostInfoImpl::staleAtTime() const { return stale_at_time_.load(); }
 
 void DnsCacheImpl::DnsHostInfoImpl::setAddresses(
     std::vector<Network::Address::InstanceConstSharedPtr>&& list, absl::string_view details,

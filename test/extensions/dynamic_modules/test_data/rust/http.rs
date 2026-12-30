@@ -94,10 +94,23 @@ fn new_http_filter_config_fn<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
     "cluster_callbacks" => Some(Box::new(ClusterCallbacksFilterConfig {})),
     "send_response" => Some(Box::new(SendResponseFilterConfig {})),
     "dynamic_metadata_callbacks" => Some(Box::new(DynamicMetadataCallbacksFilterConfig {})),
+    "nested_metadata_callbacks" => Some(Box::new(NestedMetadataCallbacksFilterConfig {})),
     "filter_state_callbacks" => Some(Box::new(FilterStateCallbacksFilterConfig {})),
     "body_callbacks" => Some(Box::new(BodyCallbacksFilterConfig {})),
     "response_flags_callbacks" => Some(Box::new(ResponseFlagsCallbacksFilterConfig {})),
     "config_init_failure" => None,
+    "config_rejection_message" => {
+      envoy_filter_config.set_rejection_message("rejected by the module");
+      None
+    },
+    "config_empty_rejection_message" => {
+      envoy_filter_config.set_rejection_message("");
+      None
+    },
+    "config_rejection_message_accepted" => {
+      envoy_filter_config.set_rejection_message("not used");
+      Some(Box::new(HeaderCallbacksFilterConfig {}))
+    },
     _ => panic!("Unknown filter name: {name}"),
   }
 }
@@ -786,6 +799,8 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for SpanCallbacksFilter {
       span.set_baggage("key", "value");
       let _ = span.get_trace_id();
       let _ = span.get_span_id();
+      let sampled: &[u8] = if span.is_sampled() { b"true" } else { b"false" };
+      envoy_filter.set_request_header("x-span-sampled", sampled);
       if let Some(mut child) = span.spawn_child("child") {
         child.set_tag("child-key", "child-value");
         child.finish();
@@ -864,6 +879,137 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for ClusterCallbacksFilter {
     assert_eq!(counts.degraded, 1);
     assert!(envoy_filter.set_upstream_override_host("127.0.0.1:1", false));
     envoy_filter.set_request_header("x-cluster-callbacks", b"true");
+    abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue
+  }
+}
+
+/// An HTTP filter configuration for testing nested metadata callbacks.
+struct NestedMetadataCallbacksFilterConfig {}
+
+impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for NestedMetadataCallbacksFilterConfig {
+  fn new_http_filter(&self, _envoy: &mut EHF) -> Box<dyn HttpFilter<EHF>> {
+    Box::new(NestedMetadataCallbacksFilter {})
+  }
+}
+
+struct NestedMetadataCallbacksFilter {}
+
+impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for NestedMetadataCallbacksFilter {
+  fn on_request_headers(
+    &self,
+    envoy_filter: &mut EHF,
+    _end_of_stream: bool,
+  ) -> abi::envoy_dynamic_module_type_on_http_filter_request_headers_status {
+    use abi::envoy_dynamic_module_type_metadata_source::{Dynamic, Route};
+    let ns = "envoy.filters.http.jwt_authn";
+    // The returned buffer borrows Envoy's metadata, not the temporary path strings.
+    let subject = {
+      let payload_key = String::from("claims");
+      let claim_key = String::from("sub");
+      envoy_filter
+        .get_metadata_nested_string(Dynamic, ns, &metadata_path![&payload_key, &claim_key])
+        .unwrap()
+    };
+    assert_eq!(subject.as_slice(), b"user-123");
+    assert_eq!(
+      envoy_filter
+        .get_metadata_nested_string(Route, ns, &metadata_path!["claims", "sub"])
+        .unwrap()
+        .as_slice(),
+      b"route-subject"
+    );
+    assert_eq!(
+      envoy_filter
+        .get_metadata_nested_string(Dynamic, ns, &metadata_path!["claims", ""])
+        .unwrap()
+        .as_slice(),
+      b"empty-key"
+    );
+    // Nine components exercise the SDK's heap-backed path storage.
+    assert_eq!(
+      envoy_filter
+        .get_metadata_nested_string(
+          Dynamic,
+          ns,
+          &metadata_path!["claims", "a", "b", "c", "d", "e", "f", "g", "role.name"]
+        )
+        .unwrap()
+        .as_slice(),
+      b"admin"
+    );
+    assert_eq!(
+      envoy_filter.get_metadata_nested_number(Dynamic, ns, &metadata_path!["claims", "exp"]),
+      Some(123.0)
+    );
+    assert_eq!(
+      envoy_filter.get_metadata_nested_bool(Dynamic, ns, &metadata_path!["claims", "active"]),
+      Some(false)
+    );
+    assert_eq!(
+      envoy_filter.get_metadata_nested_bool(Dynamic, ns, &metadata_path!["claims", "verified"]),
+      Some(true)
+    );
+    let path = &metadata_path!["claims", "values"];
+    assert_eq!(
+      envoy_filter.get_metadata_nested_list_size(Dynamic, ns, path),
+      Some(4)
+    );
+    assert_eq!(
+      envoy_filter
+        .get_metadata_nested_string(Dynamic, ns, &metadata_path!["claims", "values", 0])
+        .unwrap()
+        .as_slice(),
+      b"admin"
+    );
+    assert_eq!(
+      envoy_filter.get_metadata_nested_number(Dynamic, ns, &metadata_path!["claims", "values", 1]),
+      Some(42.0)
+    );
+    assert_eq!(
+      envoy_filter.get_metadata_nested_bool(Dynamic, ns, &metadata_path!["claims", "values", 2]),
+      Some(false)
+    );
+    assert!(envoy_filter
+      .get_metadata_nested_string(Dynamic, ns, &metadata_path!["claims", "values", 1])
+      .is_none());
+    assert!(envoy_filter
+      .get_metadata_nested_number(Dynamic, ns, &metadata_path!["claims", "values", 2])
+      .is_none());
+    assert!(envoy_filter
+      .get_metadata_nested_bool(Dynamic, ns, &metadata_path!["claims", "values", 0])
+      .is_none());
+    assert_eq!(
+      envoy_filter
+        .get_metadata_nested_string(
+          Dynamic,
+          ns,
+          &metadata_path!["claims", "values", 3, "items", 0, 0]
+        )
+        .unwrap()
+        .as_slice(),
+      b"nested"
+    );
+    assert!(envoy_filter
+      .get_metadata_nested_string(Dynamic, ns, &metadata_path!["claims", "values", usize::MAX])
+      .is_none());
+    for path in [
+      &metadata_path![][..],
+      &metadata_path!["claims", "missing"],
+      &metadata_path!["claims", "sub", "child"],
+    ] {
+      assert!(envoy_filter
+        .get_metadata_nested_string(Dynamic, ns, path)
+        .is_none());
+      assert!(envoy_filter
+        .get_metadata_nested_number(Dynamic, ns, path)
+        .is_none());
+      assert!(envoy_filter
+        .get_metadata_nested_bool(Dynamic, ns, path)
+        .is_none());
+      assert!(envoy_filter
+        .get_metadata_nested_list_size(Dynamic, ns, path)
+        .is_none());
+    }
     abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue
   }
 }
@@ -1001,6 +1147,14 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for DynamicMetadataCallbacksFilter {
     );
     assert!(ns_req_body.is_some());
     assert_eq!(ns_req_body.unwrap().as_slice(), b"value");
+    // An empty string value is present.
+    envoy_filter.set_dynamic_metadata_string("ns_req_body", "empty_key", "");
+    let empty = envoy_filter.get_metadata_string(
+      abi::envoy_dynamic_module_type_metadata_source::Dynamic,
+      "ns_req_body",
+      "empty_key",
+    );
+    assert!(empty.is_some_and(|v| v.as_slice().is_empty()));
     // Try getting a string as number.
     let ns_req_body = envoy_filter.get_metadata_number(
       abi::envoy_dynamic_module_type_metadata_source::Dynamic,
@@ -1256,19 +1410,36 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for FilterStateCallbacksFilter {
     envoy_filter: &mut EHF,
     _end_of_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_http_filter_request_headers_status {
-    let typed_before =
-      envoy_filter.get_filter_state_typed(b"envoy.test.http_typed_object_for_rust");
+    let typed_before = envoy_filter.get_filter_state_typed(b"envoy.test.http_typed_object_for_sdk");
     assert!(typed_before.is_none());
     let ok =
-      envoy_filter.set_filter_state_typed(b"envoy.test.http_typed_object_for_rust", b"typed_value");
+      envoy_filter.set_filter_state_typed(b"envoy.test.http_typed_object_for_sdk", b"typed_value");
     assert!(ok);
-    let result = envoy_filter.get_filter_state_typed(b"envoy.test.http_typed_object_for_rust");
+    let result = envoy_filter.get_filter_state_typed(b"envoy.test.http_typed_object_for_sdk");
     assert!(result.is_some());
     assert_eq!(result.unwrap().as_slice(), b"typed_value");
+    let key = b"envoy.test.http_typed_object_for_sdk";
+    assert_eq!(
+      envoy_filter
+        .get_filter_state_field_string(key, b"value")
+        .unwrap()
+        .as_slice(),
+      b"typed_value"
+    );
+    assert_eq!(
+      envoy_filter.get_filter_state_field_int(key, b"length"),
+      Some(b"typed_value".len() as i64)
+    );
+    assert!(envoy_filter
+      .get_filter_state_field_int(key, b"value")
+      .is_none());
+    assert!(envoy_filter
+      .get_filter_state_field_string(key, b"missing")
+      .is_none());
     let ok = envoy_filter.set_filter_state_typed(b"no.such.factory", b"value");
     assert!(!ok);
 
-    assert!(envoy_filter.has_filter_state(b"envoy.test.http_typed_object_for_rust"));
+    assert!(envoy_filter.has_filter_state(b"envoy.test.http_typed_object_for_sdk"));
     assert!(!envoy_filter.has_filter_state(b"nonexistent_key"));
 
     envoy_filter.set_filter_state_bytes(b"req_header_key", b"req_header_value");
@@ -1305,6 +1476,10 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for FilterStateCallbacksFilter {
     assert_eq!(filter_state.unwrap().as_slice(), b"req_body_value");
     let filter_state = envoy_filter.get_filter_state_bytes(b"key");
     assert!(filter_state.is_none());
+    // An empty value is present.
+    envoy_filter.set_filter_state_bytes(b"req_body_empty_key", b"");
+    let empty = envoy_filter.get_filter_state_bytes(b"req_body_empty_key");
+    assert!(empty.is_some_and(|v| v.as_slice().is_empty()));
     abi::envoy_dynamic_module_type_on_http_filter_request_body_status::Continue
   }
 

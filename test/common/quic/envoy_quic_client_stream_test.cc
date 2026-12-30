@@ -183,7 +183,8 @@ public:
   // have already enabled envoy.reloadable_features.quic_support_web_transport. After this,
   // SupportsWebTransport() is true so QUICHE will create a session for a WebTransport CONNECT.
   void negotiateWebTransport() {
-    EXPECT_TRUE(quic_session_.OnSettingsFrame(webTransportSettings()));
+    EXPECT_TRUE(quic_session_.OnSettingsFrame(webTransportSettings(),
+                                              /*wire_order=*/{}));
     ASSERT_TRUE(quic_session_.SupportsWebTransport());
   }
 
@@ -967,7 +968,7 @@ TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectDeferredUntilSettings) {
 
   // Receiving the peer SETTINGS negotiates WebTransport and flushes the buffered request, which is
   // now written; QUICHE creates the upstream WebTransport session as part of writing it.
-  EXPECT_TRUE(quic_session_.OnSettingsFrame(webTransportSettings()));
+  EXPECT_TRUE(quic_session_.OnSettingsFrame(webTransportSettings(), /*wire_order=*/{}));
   EXPECT_GT(quic_stream_->bytesMeter()->decompressedHeaderBytesSent(), 0);
   EXPECT_NE(nullptr, quic_stream_->web_transport());
 
@@ -997,7 +998,7 @@ TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectNotDeferredAfterSettings) {
   scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
 
   // Negotiate WebTransport up front so SETTINGS are already received when the CONNECT is encoded.
-  EXPECT_TRUE(quic_session_.OnSettingsFrame(webTransportSettings()));
+  EXPECT_TRUE(quic_session_.OnSettingsFrame(webTransportSettings(), /*wire_order=*/{}));
   ASSERT_TRUE(quic_session_.settings_received());
 
   Http::TestRequestHeaderMapImpl wt_headers = {
@@ -1036,14 +1037,15 @@ TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectResetWhilePending) {
 
   // A subsequent SETTINGS frame (even one negotiating WebTransport) must not flush the now-reset
   // request: nothing is written and no WebTransport session is created.
-  EXPECT_TRUE(quic_session_.OnSettingsFrame(webTransportSettings()));
+  EXPECT_TRUE(quic_session_.OnSettingsFrame(webTransportSettings(), /*wire_order=*/{}));
   EXPECT_EQ(0, quic_stream_->bytesMeter()->decompressedHeaderBytesSent());
   EXPECT_EQ(nullptr, quic_stream_->web_transport());
 }
 
 // Once WebTransport is negotiated, QUICHE creates the upstream session when the WebTransport
 // CONNECT is written. On a 2xx response, mayInitializeWebTransportState() consults the response
-// decoder for the paired downstream session; with none available it must NOT install a bridge.
+// decoder for the paired downstream session; with none available it must NOT install a bridge, and
+// installs a visitor which refuses server-initiated streams instead.
 TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectResponseWithoutDownstreamDoesNotBridge) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
@@ -1057,6 +1059,36 @@ TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectResponseWithoutDownstreamDo
   // downstream session. The decoder reports none, so no bridge is installed.
   EXPECT_CALL(stream_decoder_, downstreamWebTransportSession())
       .WillOnce(testing::Return(OptRef<Http::WebTransportSession>{}));
+  EXPECT_CALL(stream_decoder_, decodeHeaders_(_, /*end_stream=*/false));
+  receiveWebTransportResponse("200");
+
+  // Deliver a server-initiated unidirectional WebTransport stream (type 0x54 = varint {0x40, 0x54})
+  // for this session; the rejecting visitor must accept and close it via STOP_SENDING.
+  const quic::QuicStreamId uni_stream_id = 15;
+  ASSERT_LT(stream_id_, 64u);
+  const std::string wt_uni_header = {0x40, 0x54, static_cast<char>(stream_id_)};
+  quic_session_.OnStreamFrame(
+      quic::QuicStreamFrame(uni_stream_id, /*fin=*/false, 0, wt_uni_header));
+  EXPECT_TRUE(quic_session_.IsClosedStream(uni_stream_id));
+  EXPECT_EQ(nullptr, quic_stream_->web_transport()->AcceptIncomingUnidirectionalStream());
+
+  // The connection is closed in TearDown() while the stream is still open, which resets it.
+  EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
+}
+
+TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectResponseWithDeadDownstreamDoesNotBridge) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
+
+  negotiateWebTransport();
+  EXPECT_NE(writeWebTransportConnect(), nullptr);
+
+  // The downstream session exists but its QUICHE session is gone: nothing to bridge to.
+  NiceMock<Http::MockWebTransportSession> downstream_session;
+  ON_CALL(downstream_session, rawWebTransportSession()).WillByDefault(testing::Return(nullptr));
+  EXPECT_CALL(downstream_session, setWebTransportVisitor(_)).Times(0);
+  EXPECT_CALL(stream_decoder_, downstreamWebTransportSession())
+      .WillOnce(testing::Return(OptRef<Http::WebTransportSession>(downstream_session)));
   EXPECT_CALL(stream_decoder_, decodeHeaders_(_, /*end_stream=*/false));
   receiveWebTransportResponse("200");
 
@@ -1092,6 +1124,29 @@ TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectResponseBridgesDownstream) 
 
   // The connection is closed in TearDown() while the stream is still open, which resets it.
   EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
+}
+
+TEST_F(EnvoyQuicClientStreamTest, WebTransportConnectResponseResetDuringBridgeSkipsDecodeHeaders) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
+
+  negotiateWebTransport();
+  EXPECT_NE(writeWebTransportConnect(), nullptr);
+
+  NiceMock<Http::MockWebTransportSession> downstream_session;
+  NiceMock<Http::MockRawWebTransportSession> downstream_raw;
+  ON_CALL(downstream_session, rawWebTransportSession())
+      .WillByDefault(testing::Return(&downstream_raw));
+  EXPECT_CALL(stream_callbacks_, onResetStream(_, _));
+  EXPECT_CALL(downstream_session, setWebTransportVisitor(_))
+      .WillOnce([this](std::unique_ptr<webtransport::SessionVisitor>) {
+        quic_stream_->resetStream(Http::StreamResetReason::LocalReset);
+      });
+
+  EXPECT_CALL(stream_decoder_, downstreamWebTransportSession())
+      .WillOnce(testing::Return(OptRef<Http::WebTransportSession>(downstream_session)));
+  EXPECT_CALL(stream_decoder_, decodeHeaders_(_, _)).Times(0);
+  receiveWebTransportResponse("200");
 }
 
 #endif

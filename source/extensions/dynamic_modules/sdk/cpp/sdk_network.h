@@ -102,7 +102,8 @@ public:
   virtual void write(std::string_view data, bool end_stream) = 0;
 
   /**
-   * Injects data into the read filter chain after this filter.
+   * Injects data into the read filter chain after this filter. This starts the later filters if
+   * they have not started yet.
    * @param data The bytes to inject.
    * @param end_stream Whether this is the final read-side data.
    */
@@ -115,7 +116,7 @@ public:
    */
   virtual void injectWriteData(std::string_view data, bool end_stream) = 0;
 
-  /** Resumes iteration after a previous Stop result. */
+  /** Resumes iteration after a previous Stop result from onNewConnection() or onRead(). */
   virtual void continueReading() = 0;
 
   /** Closes the connection using the supplied close behavior. */
@@ -264,7 +265,12 @@ public:
   /** Returns true when an upstream host has been selected. */
   virtual bool hasUpstreamHost() = 0;
 
-  /** Attempts to promote the upstream transport into secure mode. */
+  /**
+   * Attempts to promote the upstream transport into secure mode. Before the first switch, writing
+   * buffered clear-text bytes can run connection callbacks and close the connection. A false
+   * return means that no switch happened and is final when the connection was closed. See
+   * envoy_dynamic_module_callback_network_filter_start_upstream_secure_transport.
+   */
   virtual bool startUpstreamSecureTransport() = 0;
 
   /** Returns the current connection state. */
@@ -290,6 +296,24 @@ public:
 
   /** Returns true when the write buffer is currently above the high watermark. */
   virtual bool aboveHighWatermark() = 0;
+
+  /**
+   * Returns the number of bytes in the connection's own write buffer that it has not yet handed
+   * to its transport socket. Unlike the buffer NetworkFilter::onWrite sees, this is the
+   * connection's buffer. Bytes a write filter is still holding, and the kernel's send buffer, are
+   * not counted. Returns std::nullopt if the connection doesn't report it, such as a QUIC
+   * connection, or once it has closed, which discards whatever was unwritten.
+   */
+  virtual std::optional<uint64_t> getConnectionWriteBufferLength() = 0;
+
+  /**
+   * Asks Envoy to call NetworkFilter::onWriteBufferDrained after writes to the transport socket
+   * leave the connection's write buffer empty. Calling it again has no further effect. A buffer
+   * that is already empty raises no event, so check getConnectionWriteBufferLength after enabling.
+   * Returns false if the connection doesn't report its write buffer, such as a QUIC connection, or
+   * has closed.
+   */
+  virtual bool enableWriteBufferDrainedEvents() = 0;
 
   /**
    * Returns a scheduler tied to this filter's worker thread.
@@ -328,6 +352,16 @@ public:
    */
   virtual std::shared_ptr<Scheduler> getScheduler() = 0;
 
+  /**
+   * Returns a load shed point of the overload manager by name, to shed load at the module's own
+   * point of the connection processing.
+   * @param name The name of the load shed point.
+   * @return The load shed point, or nullptr if the overload manager has no load shed point with the
+   * name or the listener of the filter bypasses the overload manager. Filters of a filter chain
+   * that FCDS delivers do not see the bypass and get the load shed point.
+   */
+  virtual std::unique_ptr<LoadShedPoint> getLoadShedPoint(std::string_view name) = 0;
+
   /** Returns whether Envoy logging is enabled for the supplied level. */
   virtual bool logEnabled(LogLevel level) = 0;
 
@@ -340,10 +374,33 @@ class NetworkFilter {
 public:
   virtual ~NetworkFilter();
 
-  /** Called when a new TCP connection has been established. */
+  /**
+   * Called when a new TCP connection has been established.
+   * @return Stop to keep the later filters waiting. They start when the filter calls
+   * NetworkFilterHandle::continueReading() or NetworkFilterHandle::injectReadData(), or returns
+   * Continue from onRead(). They also start when an earlier filter continues with an empty buffer,
+   * for example after it consumed all the data, since onRead() is not called for an empty buffer
+   * before the end of the stream.
+   *
+   * A filter that waits for a decision returns Stop from onRead() until it has the decision. When
+   * the decision arrives outside onRead(), the filter then calls continueReading(), since Envoy
+   * does not call onRead() when the decision arrives. Such a filter is placed first in the chain. A
+   * later filter such as the TCP proxy can keep reads disabled at least until it starts, so
+   * onRead() may not be called while the later filters wait, and a decision that needs data from
+   * the connection may never come.
+   */
   virtual NetworkFilterStatus onNewConnection() = 0;
 
-  /** Called for downstream -> upstream data. */
+  /**
+   * Called for downstream -> upstream data.
+   * @return Continue to invoke the later filters, also when onNewConnection() returned Stop. After
+   * Stop, data from the connection that the filter leaves in the buffer stays there, and the next
+   * call sees it again, but there is no next call until more data or the end of the stream arrives,
+   * reads are enabled again, or an earlier filter continues or injects data. Outside onRead(),
+   * NetworkFilterHandle::continueReading() passes the data on without waiting. Envoy does not keep
+   * data that an earlier filter injected, so the filter copies what it needs of it before it
+   * returns Stop.
+   */
   virtual NetworkFilterStatus onRead(NetworkBuffer& data, bool end_stream) = 0;
 
   /** Called for upstream -> downstream data. */
@@ -361,6 +418,19 @@ public:
   /** Called when the write buffer drops below the low watermark after being above high watermark.
    */
   virtual void onBelowWriteBufferLowWatermark() {}
+
+  /**
+   * Called after a write to the transport socket leaves the connection's own write buffer empty,
+   * once NetworkFilterHandle::enableWriteBufferDrainedEvents has been called. Bytes a write filter
+   * is still holding are not in that buffer.
+   *
+   * Envoy delivers it on the worker thread from its event loop, after the write and any callback it
+   * ran inside have returned, so it never runs inside another callback of this filter. Writes that
+   * empty the buffer before it runs raise it once. It is called only if, when it runs, the buffer
+   * is still empty and the connection is still open, and not once both directions have ended, as
+   * far as this filter has seen.
+   */
+  virtual void onWriteBufferDrained() {}
 };
 
 class NetworkFilterFactory {

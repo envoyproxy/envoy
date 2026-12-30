@@ -57,6 +57,15 @@ TEST_F(ChecksumFilterTest, RejectsUnmatched) {
             filter_->decodeHeaders(request_headers, true));
 }
 
+// A CONNECT request has no path.
+TEST_F(ChecksumFilterTest, RejectsRequestWithoutPath) {
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, "no_checksum_for_path"));
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "CONNECT"},
+                                                 {":authority", "example.com:443"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers, false));
+}
+
 TEST_F(ChecksumFilterTest, RejectsMatchedNoData) {
   EXPECT_CALL(encoder_callbacks_, sendLocalReply(_, _, _, _, "checksum_but_no_body"));
   Http::TestRequestHeaderMapImpl request_headers{{":path", "/123"}};

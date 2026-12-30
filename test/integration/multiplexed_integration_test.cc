@@ -18,6 +18,7 @@
 #include "source/common/http/header_map_impl.h"
 #include "source/common/network/socket_option_impl.h"
 
+#include "test/integration/downstream_connection_tracker.h"
 #include "test/integration/filters/stop_and_continue_filter_config.pb.h"
 #include "test/integration/http_protocol_integration.h"
 #include "test/integration/utility.h"
@@ -73,6 +74,45 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, MultiplexedIntegrationTestWithSimulatedTime
                          testing::ValuesIn(HttpProtocolIntegrationTest::getProtocolTestParams(
                              {Http::CodecType::HTTP2}, {Http::CodecType::HTTP2})),
                          HttpProtocolIntegrationTest::protocolTestParamsToString);
+
+TEST_P(MultiplexedIntegrationTestWithSimulatedTime, SingleRequest) { testRouterNotFound(); }
+
+TEST_P(MultiplexedIntegrationTestWithSimulatedTime, NetworkWaitsDoNotAdvanceTime) {
+  DownstreamConnectionTracker downstream_connections(config_helper_, *dispatcher_);
+  initialize();
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt,
+                                        std::nullopt, /*wait_till_connected=*/false);
+  const auto start_time = timeSystem().monotonicTime();
+  bool timer_fired = false;
+  auto timer = dispatcher_->createTimer([&timer_fired] { timer_fired = true; });
+  timer->enableTimer(std::chrono::milliseconds(1));
+
+  ASSERT_TRUE(downstream_connections.waitForConnection());
+  EXPECT_EQ(start_time, timeSystem().monotonicTime());
+  EXPECT_FALSE(timer_fired);
+  const auto timeout_result =
+      downstream_connections.waitForConnection(2, std::chrono::milliseconds(10));
+  EXPECT_FALSE(timeout_result);
+  EXPECT_THAT(timeout_result.message(), HasSubstr("10ms of real time"));
+  EXPECT_THAT(timeout_result.message(), HasSubstr("downstream connection acceptance"));
+  EXPECT_THAT(timeout_result.message(), HasSubstr("expected 2 connections, observed 1"));
+
+  dispatcher_->post([this] { codec_client_->close(); });
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+  EXPECT_EQ(start_time, timeSystem().monotonicTime());
+  EXPECT_FALSE(timer_fired);
+}
+
+TEST_P(MultiplexedIntegrationTestWithSimulatedTime, RouterRequestAndResponseWithBodyNoBuffer) {
+  testRouterRequestAndResponseWithBody(1024, 512, false, false);
+}
+
+#ifdef ENVOY_ENABLE_QUIC
+TEST_P(MultiplexedIntegrationTestWithSimulatedTime, Http3UpstreamRequestAndResponseWithBody) {
+  setUpstreamProtocol(Http::CodecType::HTTP3);
+  testRouterRequestAndResponseWithBody(128 * 1024, 128 * 1024, false, false);
+}
+#endif
 
 TEST_P(MultiplexedIntegrationTest, RouterRequestAndResponseWithBodyNoBuffer) {
   testRouterRequestAndResponseWithBody(1024, 512, false, false);
@@ -171,6 +211,43 @@ TEST_P(MultiplexedIntegrationTest, RouterUpstreamResponseBeforeRequestComplete) 
 
 TEST_P(MultiplexedIntegrationTest, RouterUpstreamResponseWithErrorBeforeRequestComplete) {
   testRouterUpstreamResponseBeforeRequestComplete(500);
+}
+
+// The upstream sends a complete response that does not fit in the client window while the request
+// is still open, so Envoy resets the stream with DATA frames still queued. The client must still
+// receive the whole body. See https://github.com/envoyproxy/envoy/issues/28329.
+TEST_P(MultiplexedIntegrationTest, LargeUpstreamResponseBeforeRequestCompleteSmallWindow) {
+  if (downstreamProtocol() != Http::CodecType::HTTP2) {
+    return;
+  }
+  // Let Envoy read the whole upstream response without upstream back pressure.
+  config_helper_.setBufferLimits(32 * 1024 * 1024, 32 * 1024 * 1024);
+  initialize();
+
+  envoy::config::core::v3::Http2ProtocolOptions http2_options =
+      ::Envoy::Http2::Utility::initializeAndValidateOptions(
+          envoy::config::core::v3::Http2ProtocolOptions())
+          .value();
+  http2_options.mutable_initial_stream_window_size()->set_value(65535);
+  http2_options.mutable_initial_connection_window_size()->set_value(65535);
+  codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), http2_options);
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_);
+  auto response = std::move(encoder_decoder.second);
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+
+  // The client dispatcher does not run until waitForAnyTermination(), so the client sends no
+  // WINDOW_UPDATE before Envoy has handled the end of the upstream response.
+  const uint64_t size = 4 * 1024 * 1024;
+  upstream_request_->encodeHeaders(default_response_headers_, false);
+  upstream_request_->encodeData(size, true);
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+
+  ASSERT_TRUE(response->waitForAnyTermination());
+  EXPECT_EQ(size, response->body().size());
+  EXPECT_TRUE(response->complete());
+  codec_client_->close();
 }
 TEST_P(MultiplexedIntegrationTest, Retry) { testRetry(); }
 
@@ -2615,7 +2692,7 @@ TEST_P(SocketSwappableMultiplexedIntegrationTest, BackedUpDownstreamConnectionCl
   // Stop writes to the downstream.
   write_matcher_->setSourcePort(lookupPort("http"));
   codec_client_ = makeHttpConnection(lookupPort("http"));
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   auto response_decoder = codec_client_->makeRequestWithBody(default_request_headers_, 10);
 
@@ -2646,7 +2723,7 @@ TEST_P(SocketSwappableMultiplexedIntegrationTest, BackedUpUpstreamConnectionClos
 
   // Stop writes to the upstream.
   write_matcher_->setDestinationPort(fake_upstreams_[0]->localAddress()->ip()->port());
-  write_matcher_->setWriteReturnsEgain();
+  write_matcher_->setWriteReturnsEagain();
 
   codec_client_ = makeHttpConnection(lookupPort("http"));
   auto [request_encoder, response_decoder] = codec_client_->startRequest(default_request_headers_);

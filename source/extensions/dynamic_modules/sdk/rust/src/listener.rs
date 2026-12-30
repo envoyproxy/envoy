@@ -3,11 +3,13 @@ use crate::{
   abi,
   drop_wrapped_c_void_ptr,
   ffi_export,
+  new_load_shed_point,
   str_to_module_buffer,
   wrap_into_c_void_ptr,
   EnvoyCounterId,
   EnvoyGaugeId,
   EnvoyHistogramId,
+  EnvoyLoadShedPoint,
   NewListenerFilterConfigFunction,
   NEW_LISTENER_FILTER_CONFIG_FUNCTION,
 };
@@ -77,7 +79,17 @@ pub trait EnvoyListenerFilterConfig {
   ) -> Result<(), abi::envoy_dynamic_module_type_metrics_result>;
 
   /// Create a new implementation of the [`EnvoyListenerFilterConfigScheduler`] trait.
+  ///
+  /// This must only be called on the main thread, e.g. during the filter config creation or from
+  /// the main thread hooks. Only the returned scheduler can be used from any thread.
   fn new_config_scheduler(&self) -> impl EnvoyListenerFilterConfigScheduler + 'static;
+
+  /// Get a load shed point of the overload manager by name, to shed load at the module's own point
+  /// of the connection processing.
+  ///
+  /// Returns `None` if the overload manager has no load shed point with the name or the listener
+  /// of the filter bypasses the overload manager.
+  fn get_load_shed_point(&self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>>;
 }
 
 /// The trait that represents the configuration for an Envoy listener filter configuration.
@@ -107,13 +119,27 @@ pub trait ListenerFilterConfig<ELF: EnvoyListenerFilter>: Sync {
 ///
 /// All the event hooks are called on the same thread as the one that the [`ListenerFilter`] is
 /// created via the [`ListenerFilterConfig::new_listener_filter`] method.
+///
+/// Every hook takes a shared reference, because Envoy can run a hook of the same filter while an
+/// earlier hook is still running. [`EnvoyListenerFilter::max_read_bytes`] is answered by
+/// [`ListenerFilter::max_read_bytes`] on the same filter, so a hook that asks Envoy for the limit
+/// reaches the module's own hook from inside the calling hook. A module keeps the state that its
+/// hooks change in a [`Cell`](std::cell::Cell) or a [`RefCell`](std::cell::RefCell), and holds no
+/// borrow of that state across a call that can re-enter the filter, so a nested hook does not find
+/// it borrowed. A conflicting `RefCell` borrow panics. The default FFI trampolines log panics and
+/// return `StopIteration` for status hooks; they do not close the socket. The opt-in
+/// [`CatchUnwind`](crate::CatchUnwind) wrapper also poisons the filter and closes the socket for
+/// panics during [`ListenerFilter::on_accept`], [`ListenerFilter::on_data`],
+/// [`ListenerFilter::on_http_callout_done`] and [`ListenerFilter::on_scheduled`], including panics
+/// caught by a nested hook while any of these callbacks runs. It schedules the close for a panic in
+/// [`ListenerFilter::max_read_bytes`] outside of them.
 pub trait ListenerFilter<ELF: EnvoyListenerFilter> {
   /// This is called when a new connection is accepted on the listener.
   ///
   /// This must return [`abi::envoy_dynamic_module_type_on_listener_filter_status`] to
   /// indicate the status of the connection acceptance processing.
   fn on_accept(
-    &mut self,
+    &self,
     _envoy_filter: &mut ELF,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
     abi::envoy_dynamic_module_type_on_listener_filter_status::Continue
@@ -126,7 +152,7 @@ pub trait ListenerFilter<ELF: EnvoyListenerFilter> {
   /// This must return [`abi::envoy_dynamic_module_type_on_listener_filter_status`] to
   /// indicate the status of the data processing.
   fn on_data(
-    &mut self,
+    &self,
     _envoy_filter: &mut ELF,
     _data_length: usize,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
@@ -138,12 +164,12 @@ pub trait ListenerFilter<ELF: EnvoyListenerFilter> {
   /// [`ListenerFilter::on_data`] will not be called.
   ///
   /// This is called frequently and should be a fast operation.
-  fn max_read_bytes(&mut self, _envoy_filter: &mut ELF) -> usize {
+  fn max_read_bytes(&self, _envoy_filter: &mut ELF) -> usize {
     0
   }
 
   /// This is called when the listener filter is destroyed for each accepted connection.
-  fn on_close(&mut self, _envoy_filter: &mut ELF) {}
+  fn on_close(&self, _envoy_filter: &mut ELF) {}
 
   /// This is called when the HTTP callout response is received initiated by a listener filter.
   /// Envoy reports a failure of a callout in flight from a later callback on the same thread.
@@ -154,7 +180,7 @@ pub trait ListenerFilter<ELF: EnvoyListenerFilter> {
   /// * `response_headers` is a list of key-value pairs of the response headers. This is optional.
   /// * `response_body` is the response body. This is optional.
   fn on_http_callout_done(
-    &mut self,
+    &self,
     _envoy_filter: &mut ELF,
     _callout_id: u64,
     _result: abi::envoy_dynamic_module_type_http_callout_result,
@@ -171,7 +197,7 @@ pub trait ListenerFilter<ELF: EnvoyListenerFilter> {
   ///   [`EnvoyListenerFilterScheduler::commit`] to distinguish multiple scheduled events.
   ///
   /// See [`EnvoyListenerFilter::new_scheduler`] for more details on how to use this.
-  fn on_scheduled(&mut self, _envoy_filter: &mut ELF, _event_id: u64) {}
+  fn on_scheduled(&self, _envoy_filter: &mut ELF, _event_id: u64) {}
 }
 
 /// The trait that represents the Envoy listener filter.
@@ -223,6 +249,11 @@ pub trait EnvoyListenerFilter {
   /// Continue the filter chain after returning
   /// [`abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration`].
   /// If `success` is false, the connection will be closed.
+  ///
+  /// A successful continue from a scheduled event or an HTTP callout completion takes effect at
+  /// once and may hand the socket over to the new connection, so the callbacks that read or change
+  /// the socket, the stream info, the filter state or the dynamic metadata return their failure
+  /// value after it.
   fn continue_filter_chain(&mut self, success: bool);
 
   /// Indicate to Envoy that the original destination address should be used.
@@ -473,6 +504,9 @@ pub trait EnvoyListenerFilter {
 
   /// Create a new implementation of the [`EnvoyListenerFilterScheduler`] trait.
   ///
+  /// This must only be called on the worker thread that processes the connection, i.e. from within
+  /// the listener filter callbacks. Only the returned scheduler can be used from any thread.
+  ///
   /// ## Example Usage
   ///
   /// ```
@@ -482,7 +516,7 @@ pub trait EnvoyListenerFilter {
   /// struct TestFilter;
   /// impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for TestFilter {
   ///   fn on_accept(
-  ///     &mut self,
+  ///     &self,
   ///     envoy_filter: &mut ELF,
   ///   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
   ///     let scheduler = envoy_filter.new_scheduler();
@@ -495,7 +529,7 @@ pub trait EnvoyListenerFilter {
   ///     abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration
   ///   }
   ///
-  ///   fn on_scheduled(&mut self, _envoy_filter: &mut ELF, event_id: u64) {
+  ///   fn on_scheduled(&self, _envoy_filter: &mut ELF, event_id: u64) {
   ///     // Handle the scheduled event.
   ///     assert_eq!(event_id, 123);
   ///   }
@@ -773,6 +807,15 @@ impl EnvoyListenerFilterConfig for EnvoyListenerFilterConfigImpl {
         raw_ptr: scheduler_ptr,
       }
     }
+  }
+
+  fn get_load_shed_point(&self, name: &str) -> Option<Box<dyn EnvoyLoadShedPoint>> {
+    new_load_shed_point(unsafe {
+      abi::envoy_dynamic_module_callback_listener_filter_config_get_load_shed_point(
+        self.raw,
+        str_to_module_buffer(name),
+      )
+    })
   }
 }
 
@@ -1744,8 +1787,10 @@ ffi_export! {
     envoy_ptr: abi::envoy_dynamic_module_type_listener_filter_envoy_ptr,
     filter_ptr: abi::envoy_dynamic_module_type_listener_filter_module_ptr,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
-    let filter = filter_ptr as *mut Box<dyn ListenerFilter<EnvoyListenerFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn ListenerFilter<EnvoyListenerFilterImpl>>;
+    let filter = unsafe { &*filter };
     filter.on_accept(&mut EnvoyListenerFilterImpl::new(envoy_ptr))
   }
   on_panic = abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration
@@ -1757,8 +1802,10 @@ ffi_export! {
     filter_ptr: abi::envoy_dynamic_module_type_listener_filter_module_ptr,
     data_length: usize,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
-    let filter = filter_ptr as *mut Box<dyn ListenerFilter<EnvoyListenerFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn ListenerFilter<EnvoyListenerFilterImpl>>;
+    let filter = unsafe { &*filter };
     filter.on_data(&mut EnvoyListenerFilterImpl::new(envoy_ptr), data_length)
   }
   on_panic = abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration
@@ -1769,8 +1816,10 @@ ffi_export! {
     envoy_ptr: abi::envoy_dynamic_module_type_listener_filter_envoy_ptr,
     filter_ptr: abi::envoy_dynamic_module_type_listener_filter_module_ptr,
   ) -> usize {
-    let filter = filter_ptr as *mut Box<dyn ListenerFilter<EnvoyListenerFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn ListenerFilter<EnvoyListenerFilterImpl>>;
+    let filter = unsafe { &*filter };
     filter.max_read_bytes(&mut EnvoyListenerFilterImpl::new(envoy_ptr))
   }
   on_panic = 0
@@ -1781,8 +1830,10 @@ ffi_export! {
     envoy_ptr: abi::envoy_dynamic_module_type_listener_filter_envoy_ptr,
     filter_ptr: abi::envoy_dynamic_module_type_listener_filter_module_ptr,
   ) {
-    let filter = filter_ptr as *mut Box<dyn ListenerFilter<EnvoyListenerFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn ListenerFilter<EnvoyListenerFilterImpl>>;
+    let filter = unsafe { &*filter };
     filter.on_close(&mut EnvoyListenerFilterImpl::new(envoy_ptr));
   }
 }
@@ -1802,8 +1853,10 @@ ffi_export! {
     filter_ptr: abi::envoy_dynamic_module_type_listener_filter_module_ptr,
     event_id: u64,
   ) {
-    let filter = filter_ptr as *mut Box<dyn ListenerFilter<EnvoyListenerFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn ListenerFilter<EnvoyListenerFilterImpl>>;
+    let filter = unsafe { &*filter };
     filter.on_scheduled(&mut EnvoyListenerFilterImpl::new(envoy_ptr), event_id);
   }
 }
@@ -1836,8 +1889,10 @@ ffi_export! {
     body_chunks: *const abi::envoy_dynamic_module_type_envoy_buffer,
     body_chunks_size: usize,
   ) {
-    let filter = filter_ptr as *mut Box<dyn ListenerFilter<EnvoyListenerFilterImpl>>;
-    let filter = unsafe { &mut *filter };
+    // The hooks only ever take a shared reference to the filter, since Envoy can re-enter a hook
+    // of the same filter from inside another one.
+    let filter = filter_ptr as *const Box<dyn ListenerFilter<EnvoyListenerFilterImpl>>;
+    let filter = unsafe { &*filter };
 
     // Convert headers to Vec<(EnvoyBuffer, EnvoyBuffer)>.
     let headers_slice =

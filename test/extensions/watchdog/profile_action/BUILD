@@ -15,7 +15,6 @@ envoy_extension_cc_test(
     name = "profile_action_test",
     srcs = ["profile_action_test.cc"],
     extension_names = ["envoy.watchdog.profile_action"],
-    rbe_pool = "linux_x64_small",
     deps = [
         "//envoy/common:time_interface",
         "//envoy/registry",
@@ -25,6 +24,7 @@ envoy_extension_cc_test(
         "//source/extensions/watchdog/profile_action:config",
         "//source/extensions/watchdog/profile_action:profile_action_lib",
         "//test/common/stats:stat_test_utility_lib",
+        "//test/mocks/api:api_mocks",
         "//test/mocks/event:event_mocks",
         "//test/test_common:environment_lib",
         "//test/test_common:simulated_time_system_lib",
@@ -39,7 +39,6 @@ envoy_extension_cc_test(
     name = "config_test",
     srcs = ["config_test.cc"],
     extension_names = ["envoy.watchdog.profile_action"],
-    rbe_pool = "linux_x64_small",
     deps = [
         "//envoy/registry",
         "//envoy/server:guarddog_config_interface",

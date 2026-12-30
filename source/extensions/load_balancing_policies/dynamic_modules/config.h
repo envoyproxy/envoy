@@ -17,19 +17,6 @@ using DynamicModulesLbProto = envoy::extensions::load_balancing_policies::dynami
     DynamicModulesLoadBalancerConfig;
 
 /**
- * Load balancer config that wraps the dynamic module configuration.
- */
-class TypedDynamicModuleLbConfig : public Upstream::LoadBalancerConfig {
-public:
-  TypedDynamicModuleLbConfig(DynamicModuleLbConfigSharedPtr config) : config_(std::move(config)) {}
-
-  const DynamicModuleLbConfigSharedPtr& config() const { return config_; }
-
-private:
-  DynamicModuleLbConfigSharedPtr config_;
-};
-
-/**
  * Factory for creating Dynamic Module load balancers.
  */
 class Factory : public Upstream::TypedLoadBalancerFactoryBase<DynamicModulesLbProto>,
@@ -46,7 +33,20 @@ public:
 
   absl::StatusOr<Upstream::LoadBalancerConfigPtr>
   loadConfig(Server::Configuration::ServerFactoryContext& context,
-             const Protobuf::Message& config) override;
+             const Protobuf::Message& config) override {
+    return createConfigInternal(context, context.initManager(), config);
+  }
+
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+  createLoadBalancerConfig(Server::Configuration::UpstreamFactoryContext& context,
+                           const Protobuf::Message& config) override {
+    return createConfigInternal(context.serverFactoryContext(), context.initManager(), config);
+  }
+
+private:
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+  createConfigInternal(Server::Configuration::ServerFactoryContext& context,
+                       Init::Manager& init_manager, const Protobuf::Message& config);
 };
 
 DECLARE_FACTORY(Factory);

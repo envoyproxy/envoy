@@ -18,6 +18,7 @@
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
 #include "test/test_common/printers.h"
+#include "test/test_common/registry.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
@@ -98,7 +99,7 @@ public:
   NiceMock<Envoy::StreamInfo::MockStreamInfo> stream_info_;
 };
 
-TEST_F(RateLimitConfiguration, NoApplicableRateLimit) {
+TEST_F(RateLimitConfiguration, DEPRECATED_FEATURE_TEST(LegacyNoApplicableRateLimit)) {
   const std::string yaml = R"EOF(
 virtual_hosts:
 - name: www2
@@ -151,7 +152,7 @@ virtual_hosts:
   EXPECT_TRUE(route_entry->rateLimitPolicy().empty());
 }
 
-TEST_F(RateLimitConfiguration, TestGetApplicationRateLimit) {
+TEST_F(RateLimitConfiguration, DEPRECATED_FEATURE_TEST(LegacyTestGetApplicationRateLimit)) {
   const std::string yaml = R"EOF(
 virtual_hosts:
 - name: www2
@@ -186,7 +187,7 @@ virtual_hosts:
               testing::ContainerEq(descriptors));
 }
 
-TEST_F(RateLimitConfiguration, TestVirtualHost) {
+TEST_F(RateLimitConfiguration, DEPRECATED_FEATURE_TEST(LegacyTestVirtualHost)) {
   const std::string yaml = R"EOF(
 virtual_hosts:
 - name: www2
@@ -220,7 +221,7 @@ virtual_hosts:
               testing::ContainerEq(descriptors));
 }
 
-TEST_F(RateLimitConfiguration, Stages) {
+TEST_F(RateLimitConfiguration, DEPRECATED_FEATURE_TEST(LegacyStages)) {
   const std::string yaml = R"EOF(
 virtual_hosts:
 - name: www2
@@ -2260,6 +2261,79 @@ actions:
   EXPECT_THAT(
       std::vector<Envoy::RateLimit::Descriptor>({{{{"remote_address_match", "client-123"}}}}),
       testing::ContainerEq(descriptors_));
+}
+
+class RouteMultiTupleDescriptorProducer : public Envoy::RateLimit::DescriptorProducer {
+public:
+  bool populateDescriptor(Envoy::RateLimit::DescriptorEntry&, const std::string&,
+                          const Http::RequestHeaderMap&,
+                          const StreamInfo::StreamInfo&) const override {
+    return false;
+  }
+
+  bool populateDescriptors(std::vector<Envoy::RateLimit::DescriptorEntries>& entry_tuples,
+                           const std::string&, const Http::RequestHeaderMap&,
+                           const StreamInfo::StreamInfo&) const override {
+    entry_tuples.push_back({{"ai_target", "haiku"}});
+    entry_tuples.push_back({{"ai_target", "sonnet"}});
+    return true;
+  }
+};
+
+class RouteMultiTupleDescriptorFactory : public Envoy::RateLimit::DescriptorProducerFactory {
+public:
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Struct>();
+  }
+  std::string name() const override { return "test.route_multi_tuple"; }
+  absl::StatusOr<Envoy::RateLimit::DescriptorProducerPtr>
+  createDescriptorProducerFromProto(const Protobuf::Message&,
+                                    Server::Configuration::CommonFactoryContext&) override {
+    return std::make_unique<RouteMultiTupleDescriptorProducer>();
+  }
+};
+
+TEST_F(RateLimitPolicyEntryTest, MultiTupleFanOutPopulatesGlobalAndLocalDescriptors) {
+  const std::string yaml = R"EOF(
+limit:
+  rate_limit:
+    requests_per_unit: 50
+    unit: MINUTE
+x_ratelimit_option: "OFF"
+actions:
+- generic_key:
+    descriptor_key: tenant
+    descriptor_value: acme
+- extension:
+    name: test.route_multi_tuple
+    typed_config:
+      "@type": type.googleapis.com/google.protobuf.Struct
+  )EOF";
+
+  RouteMultiTupleDescriptorFactory factory;
+  Registry::InjectFactory<Envoy::RateLimit::DescriptorProducerFactory> registration(factory);
+  setupTest(yaml);
+
+  Http::TestRequestHeaderMapImpl header;
+  rate_limit_entry_->populateDescriptors(descriptors_, "", header, stream_info_);
+  ASSERT_EQ(2, descriptors_.size());
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"}, {"ai_target", "haiku"}}),
+            descriptors_[0].entries_);
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"}, {"ai_target", "sonnet"}}),
+            descriptors_[1].entries_);
+  for (const auto& descriptor : descriptors_) {
+    ASSERT_TRUE(descriptor.limit_.has_value());
+    EXPECT_EQ(50, descriptor.limit_->requests_per_unit_);
+    EXPECT_EQ(envoy::config::route::v3::RateLimit::OFF, descriptor.x_ratelimit_option_);
+  }
+
+  std::vector<Envoy::RateLimit::LocalDescriptor> local_descriptors;
+  rate_limit_entry_->populateLocalDescriptors(local_descriptors, "", header, stream_info_);
+  ASSERT_EQ(2, local_descriptors.size());
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"}, {"ai_target", "haiku"}}),
+            local_descriptors[0].entries_);
+  EXPECT_EQ((Envoy::RateLimit::DescriptorEntries{{"tenant", "acme"}, {"ai_target", "sonnet"}}),
+            local_descriptors[1].entries_);
 }
 
 } // namespace

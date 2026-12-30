@@ -34,6 +34,9 @@ struct GrpcMuxContext {
   // A factory method that allows a GrpcMux lazily create a Load-Stats-Reporter
   // if needed.
   std::function<std::unique_ptr<Upstream::LoadStatsReporter>()> load_stats_reporter_factory_;
+  // State-of-the-world only: reuse the decoded copy of a resource whose serialized bytes did not
+  // change since the previous accepted response of its type.
+  bool reuse_unchanged_resources_{false};
 };
 
 } // namespace Config

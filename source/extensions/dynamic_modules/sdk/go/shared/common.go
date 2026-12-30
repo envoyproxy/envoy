@@ -6,16 +6,21 @@ package shared
 // actually service them, and so that a test can supply them through the same generated mock it
 // already uses for the rest of the handle.
 //
-// All of the methods read from the Envoy runtime: the layered key/value configuration described by
+// The GetRuntime methods read from the Envoy runtime: the layered key/value configuration described by
 // the layered_runtime bootstrap option, including RTDS layers and values set through the admin
 // /runtime_modify endpoint.
 //
-// NOTE: Envoy reaches the runtime through a server context that only exists on the main thread.
-// That is why these methods live on the config handles, which are used while a config is being
-// built on the main thread, and not on the per-request or per-stream handles, which run on worker
-// threads where the runtime is not reachable. Read the values you need while building your config
-// and cache them there.
+// These methods live on the config handles, and a handle kept from config creation may also call
+// them on Envoy's worker threads, such as from a stream hook, to read a value that RTDS changes
+// while the config is in use. A goroutine the module starts is not one of Envoy's threads and
+// always gets defaultValue.
+// Each read costs about what Envoy's own per-request runtime reads cost, so cache a value that need
+// not follow RTDS when the config is built.
 type CommonHandle interface {
+	// GetServerConcurrency returns the configured number of worker threads, excluding
+	// the main thread. Call it on the main thread while the server context is available.
+	GetServerConcurrency() uint32
+
 	// GetRuntimeBool reads a runtime value as a boolean, returning defaultValue when the key does
 	// not exist or the stored value is not a boolean.
 	GetRuntimeBool(key string, defaultValue bool) bool

@@ -70,6 +70,7 @@ TEST(LLMProtocolNameTest, NamesMatchProtoEnumValueNames) {
   EXPECT_EQ(llmProtocolName(LLMProtocol::OpenAiResponses), "OPENAI_RESPONSES");
   EXPECT_EQ(llmProtocolName(LLMProtocol::AnthropicMessages), "ANTHROPIC_MESSAGES");
   EXPECT_EQ(llmProtocolName(LLMProtocol::GeminiGenerateContent), "GEMINI_GENERATE_CONTENT");
+  EXPECT_EQ(llmProtocolName(LLMProtocol::GeminiInteractions), "GEMINI_INTERACTIONS");
   EXPECT_EQ(llmProtocolName(LLMProtocol::Unspecified), "LLM_PROTOCOL_UNSPECIFIED");
 }
 
@@ -818,11 +819,12 @@ TEST(RenderUsageTest, NativeUsageRoundTripsThroughTheCanonicalContract) {
 // Adapter registry.
 
 TEST(AdapterRegistryTest, SchemaLookup) {
-  // Chat Completions, Anthropic Messages, and Gemini generateContent carry defined payload
-  // schemas; APIs without one are not validated.
+  // Chat Completions, Anthropic Messages, Gemini generateContent and Gemini Interactions carry
+  // defined payload schemas; APIs without one are not validated.
   EXPECT_NE(AdapterRegistry::get(LLMProtocol::OpenAiChatCompletions).schema(), nullptr);
   EXPECT_NE(AdapterRegistry::get(LLMProtocol::AnthropicMessages).schema(), nullptr);
   EXPECT_NE(AdapterRegistry::get(LLMProtocol::GeminiGenerateContent).schema(), nullptr);
+  EXPECT_NE(AdapterRegistry::get(LLMProtocol::GeminiInteractions).schema(), nullptr);
   EXPECT_EQ(AdapterRegistry::get(LLMProtocol::Unspecified).schema(), nullptr);
   EXPECT_EQ(AdapterRegistry::get(LLMProtocol::OpenAiResponses).schema(), nullptr);
 }
@@ -837,7 +839,8 @@ TEST(AdapterRegistryTest, SchemaLookupIsStable) {
 TEST(AdapterRegistryTest, AdaptersReportTheirProtocol) {
   for (const LLMProtocol protocol :
        {LLMProtocol::Unspecified, LLMProtocol::OpenAiChatCompletions, LLMProtocol::OpenAiResponses,
-        LLMProtocol::AnthropicMessages, LLMProtocol::GeminiGenerateContent}) {
+        LLMProtocol::AnthropicMessages, LLMProtocol::GeminiGenerateContent,
+        LLMProtocol::GeminiInteractions}) {
     EXPECT_EQ(AdapterRegistry::get(protocol).protocol(), protocol);
   }
 }
@@ -847,7 +850,8 @@ TEST(AdapterRegistryTest, AllDeclaredOffloadableFieldsInStreamOrder) {
   // streamable field order.
   for (const LLMProtocol protocol :
        {LLMProtocol::OpenAiChatCompletions, LLMProtocol::OpenAiResponses,
-        LLMProtocol::AnthropicMessages, LLMProtocol::GeminiGenerateContent}) {
+        LLMProtocol::AnthropicMessages, LLMProtocol::GeminiGenerateContent,
+        LLMProtocol::GeminiInteractions}) {
     const PayloadSchema* schema = AdapterRegistry::get(protocol).schema();
     if (schema == nullptr) {
       continue;

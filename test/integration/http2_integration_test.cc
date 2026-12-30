@@ -14,6 +14,7 @@
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/cluster/v3/cluster.pb.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
+#include "envoy/server/filter_config.h"
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/random_generator.h"
@@ -28,12 +29,14 @@
 #include "test/test_common/logging.h"
 #include "test/test_common/network_utility.h"
 #include "test/test_common/printers.h"
+#include "test/test_common/registry.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_time_system.h"
 #include "test/test_common/utility.h"
 
 #include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "gtest/gtest.h"
 
 using ::testing::Eq;
@@ -54,6 +57,25 @@ std::vector<int> stoiAccessLogString(const std::string& access_log_entry_of_ints
 
   return ret;
 }
+
+class HeldUpstreamResponseFilterFactory
+    : public Server::Configuration::UpstreamHttpFilterConfigFactory {
+public:
+  std::string name() const override { return "stop-iteration-and-continue-filter"; }
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<test::integration::filters::StopAndContinueConfig>();
+  }
+  absl::StatusOr<Http::FilterFactoryCb>
+  createFilterFactoryFromProto(const Protobuf::Message&, const std::string&,
+                               Server::Configuration::UpstreamFactoryContext&) override {
+    return [filter = filter_](Http::FilterChainFactoryCallbacks& callbacks) {
+      callbacks.addStreamEncoderFilter(filter);
+    };
+  }
+
+  std::shared_ptr<testing::StrictMock<Http::MockStreamEncoderFilter>> filter_ =
+      std::make_shared<testing::StrictMock<Http::MockStreamEncoderFilter>>();
+};
 
 // Helper class that tabulates the bytes of a given stream by consuming the raw HTTP2 frames.
 struct StreamByteAccumulator {
@@ -614,6 +636,60 @@ TEST_P(Http2FrameIntegrationTest, DownstreamHeadersAfterEndStreamGuardDisabled) 
   tcp_client_->waitForDisconnect();
 }
 
+// A request with a pseudo-header after a regular header is malformed (RFC 9113 section 8.3).
+TEST_P(Http2FrameIntegrationTest, DownstreamPseudoHeaderAfterRegularHeader) {
+  useAccessLog("%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%");
+  beginSession();
+
+  sendFrame(Http2Frame::makeHeadersFrameWithHeaders(1, {{":method", "GET"},
+                                                        {":scheme", "http"},
+                                                        {":authority", "host"},
+                                                        {"x-a", "b"},
+                                                        {":path", "/"}}));
+
+  // Both codecs treat this as a connection error by default: the stream is not reset on its own and
+  // the request is not forwarded upstream.
+  for (Http2Frame frame = readNextStreamOrGoAwayFrame(); !frame.empty();
+       frame = readNextStreamOrGoAwayFrame()) {
+    EXPECT_EQ(Http2Frame::Type::GoAway, frame.type());
+  }
+  tcp_client_->waitForDisconnect();
+  EXPECT_EQ("0 http2.invalid.header.field", waitForAccessLog(access_log_name_));
+  test_server_->waitForCounter("http.config_test.downstream_cx_protocol_error", Eq(1));
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_rq_total")->value());
+}
+
+// A response with a pseudo-header after a regular header is malformed (RFC 9113 section 8.3).
+TEST_P(Http2FrameIntegrationTest, UpstreamPseudoHeaderAfterRegularHeader) {
+  useAccessLog("%RESPONSE_CODE% %RESPONSE_CODE_DETAILS%");
+  beginSession();
+
+  sendFrame(Http2Frame::makeRequest(1, "host", "/"));
+  FakeRawConnectionPtr upstream;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(upstream));
+  // Wait for Envoy's preface, SETTINGS and request HEADERS.
+  ASSERT_TRUE(upstream->waitForData(FakeRawConnection::waitForAtLeastBytes(40)));
+
+  std::string buf;
+  absl::StrAppend(&buf, std::string(Http2Frame::makeEmptySettingsFrame()));
+  absl::StrAppend(&buf,
+                  std::string(Http2Frame::makeEmptySettingsFrame(Http2Frame::SettingsFlags::Ack)));
+  absl::StrAppend(&buf, std::string(Http2Frame::makeHeadersFrameWithHeaders(
+                            1, {{"x-r", "1"}, {":status", "200"}})));
+  ASSERT_TRUE(upstream->write(buf));
+
+  // The response is rejected and the downstream client gets a local 502.
+  const Http2Frame response = readNextStreamOrGoAwayFrame();
+  EXPECT_EQ(Http2Frame::Type::Headers, response.type());
+  EXPECT_EQ("502 upstream_reset_before_response_started{protocol_error}",
+            waitForAccessLog(access_log_name_));
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_protocol_error", Eq(1));
+  tcp_client_->close();
+  if (upstream->connected()) {
+    ASSERT_TRUE(upstream->close());
+  }
+}
+
 TEST_P(Http2FrameIntegrationTest, AdjustUpstreamSettingsMaxStreams) {
   // Configure max concurrent streams to 2.
   config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
@@ -727,12 +803,12 @@ TEST_P(Http2FrameIntegrationTest, UpstreamGoAway) {
       Http2Frame::makeEmptyGoAwayFrame(12345, Http2Frame::ErrorCode::NoError);
   ASSERT_TRUE(fake_upstream_connection->write(
       absl::StrCat(std::string(rst_stream), std::string(go_away_frame))));
-  ASSERT_TRUE(fake_upstream_connection->close());
 
   test_server_->waitForCounter("cluster.cluster_0.upstream_cx_close_notify", Ge(1));
   EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_cx_protocol_error")->value());
 
   // Cleanup.
+  ASSERT_TRUE(fake_upstream_connection->close());
   tcp_client_->close();
 }
 
@@ -1853,6 +1929,123 @@ TEST_P(Http2FrameIntegrationTest, UpstreamRstStreamWithErrorAndBufferedTrailers)
   EXPECT_NE(0u, error_code) << "RST_STREAM error code should not be NO_ERROR for an error reset";
 
   tcp_client_->close();
+}
+
+class Http2DeferredResetIntegrationTest : public Http2FrameIntegrationTest {
+public:
+  void holdUpstreamResponseAfterCleanReset() {
+    config_helper_.addRuntimeOverride(
+        "envoy.reloadable_features.filter_manager_defer_no_error_reset", "true");
+    config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto& cluster = *bootstrap.mutable_static_resources()->mutable_clusters(0);
+      ConfigHelper::HttpProtocolOptions protocol_options;
+      auto* filter = protocol_options.add_http_filters();
+      filter->set_name(factory_.name());
+      ASSERT_TRUE(filter->mutable_typed_config()->PackFrom(
+          test::integration::filters::StopAndContinueConfig()));
+      auto* codec = protocol_options.add_http_filters();
+      codec->set_name("envoy.filters.http.upstream_codec");
+      codec->mutable_typed_config()->set_type_url(
+          "type.googleapis.com/envoy.extensions.filters.http.upstream_codec.v3.UpstreamCodec");
+      ConfigHelper::setProtocolOptions(cluster, protocol_options);
+    });
+    EXPECT_CALL(*factory_.filter_, setEncoderFilterCallbacks(testing::_));
+    EXPECT_CALL(*factory_.filter_, encodeHeaders(testing::_, false))
+        .WillOnce(testing::Return(Http::FilterHeadersStatus::Continue));
+    EXPECT_CALL(*factory_.filter_, encodeData(testing::_, true)).WillOnce([held = response_held_] {
+      held->Notify();
+      return Http::FilterDataStatus::StopIterationAndBuffer;
+    });
+    EXPECT_CALL(*factory_.filter_, encodeComplete());
+    EXPECT_CALL(*factory_.filter_, onDestroy()).WillOnce([destroyed = filter_destroyed_] {
+      destroyed->Notify();
+    });
+    beginSession();
+
+    // Leave the POST request open so the upstream codec receives NO_ERROR before request EOS.
+    sendFrame(Http2Frame::makePostRequest(1, "host", "/"));
+    ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(raw_upstream_));
+    const auto headers =
+        Http2Frame::makeHeadersFrameWithStatus("200", 1, Http2Frame::HeadersFlags::EndHeaders);
+    const auto data =
+        Http2Frame::makeDataFrame(1, "buffered response", Http2Frame::DataFlags::EndStream);
+    const auto reset = Http2Frame::makeResetStreamFrame(1, Http2Frame::ErrorCode::NoError);
+    ASSERT_TRUE(raw_upstream_->write(absl::StrCat(std::string(Http2Frame::makeEmptySettingsFrame()),
+                                                  std::string(headers), std::string(data),
+                                                  std::string(reset))));
+    ASSERT_TRUE(response_held_->WaitForNotificationWithTimeout(
+        absl::FromChrono(TestUtility::DefaultTimeout)));
+    test_server_->waitForCounter("cluster.cluster_0.http2.rx_reset", Eq(1));
+    worker_dispatcher_ = &factory_.filter_->callbacks_->dispatcher();
+
+    auto checked = std::make_shared<absl::Notification>();
+    worker_dispatcher_->post([filter = factory_.filter_, checked] {
+      // Force actual deletion before any later completion, cancellation, or watermark handling.
+      filter->callbacks_->dispatcher().clearDeferredDeleteList();
+      EXPECT_FALSE(filter->callbacks_->upstreamCallbacks()->upstream().has_value());
+      checked->Notify();
+    });
+    ASSERT_TRUE(
+        checked->WaitForNotificationWithTimeout(absl::FromChrono(TestUtility::DefaultTimeout)));
+    EXPECT_FALSE(filter_destroyed_->HasBeenNotified());
+    test_server_->waitForGauge("cluster.cluster_0.upstream_rq_active", Eq(0));
+    test_server_->waitForGauge("http.config_test.downstream_rq_active", Eq(1));
+  }
+
+  Http2Frame readResponseFrame() {
+    while (true) {
+      auto frame = readFrame();
+      if (frame.type() != Http2Frame::Type::Settings &&
+          frame.type() != Http2Frame::Type::WindowUpdate &&
+          frame.type() != Http2Frame::Type::Ping) {
+        return frame;
+      }
+    }
+  }
+
+  HeldUpstreamResponseFilterFactory factory_;
+  Registry::InjectFactory<Server::Configuration::UpstreamHttpFilterConfigFactory> registration_{
+      factory_};
+  std::shared_ptr<absl::Notification> response_held_ = std::make_shared<absl::Notification>();
+  std::shared_ptr<absl::Notification> filter_destroyed_ = std::make_shared<absl::Notification>();
+  FakeRawConnectionPtr raw_upstream_;
+  Event::Dispatcher* worker_dispatcher_{};
+};
+
+INSTANTIATE_TEST_SUITE_P(Protocols, Http2DeferredResetIntegrationTest,
+                         testing::ValuesIn(Http2FrameIntegrationTest::testParams()),
+                         frameIntegrationTestParamToString);
+
+TEST_P(Http2DeferredResetIntegrationTest,
+       DeliversBufferedResponseAfterUpstreamCodecStreamDeletionWithRequestOpen) {
+  holdUpstreamResponseAfterCleanReset();
+  ASSERT_NE(nullptr, worker_dispatcher_);
+  worker_dispatcher_->post([filter = factory_.filter_] { filter->callbacks_->continueEncoding(); });
+
+  const auto headers = readResponseFrame();
+  EXPECT_EQ(Http2Frame::Type::Headers, headers.type());
+  EXPECT_EQ(Http2Frame::ResponseStatus::Ok, headers.responseStatus());
+  const auto data = readResponseFrame();
+  ASSERT_EQ(Http2Frame::Type::Data, data.type());
+  EXPECT_TRUE(data.endStream());
+  EXPECT_EQ("buffered response", std::string(data).substr(Http2Frame::HeaderSize));
+  const auto reset = readResponseFrame();
+  ASSERT_EQ(Http2Frame::Type::RstStream, reset.type());
+  EXPECT_EQ(0, rstStreamErrorCode(reset));
+  test_server_->waitForGauge("http.config_test.downstream_rq_active", Eq(0));
+  EXPECT_TRUE(filter_destroyed_->HasBeenNotified());
+  tcp_client_->close();
+}
+
+TEST_P(Http2DeferredResetIntegrationTest,
+       DownstreamDisconnectCancelsHeldResponseAfterUpstreamCodecStreamDeletion) {
+  holdUpstreamResponseAfterCleanReset();
+  ASSERT_NE(nullptr, worker_dispatcher_);
+  tcp_client_->close();
+
+  ASSERT_TRUE(filter_destroyed_->WaitForNotificationWithTimeout(
+      absl::FromChrono(TestUtility::DefaultTimeout)));
+  test_server_->waitForGauge("http.config_test.downstream_rq_active", Eq(0));
 }
 
 // RFC 9113 Section 8.1: A server MAY send RST_STREAM(NO_ERROR) after sending a complete response

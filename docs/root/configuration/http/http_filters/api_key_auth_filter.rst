@@ -20,11 +20,12 @@ Configuration
 
 An example configuration of the filter may look like the following:
 
-.. literalinclude:: _include/api-key-auth-filter.yaml
-    :language: yaml
-    :lines: 57-66
-    :linenos:
-    :caption: :download:`api-key-auth-filter.yaml <_include/api-key-auth-filter.yaml>`
+.. yamlinclude:: _include/api-key-auth-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=api_key_auth]
 
 .. note::
 
@@ -36,12 +37,13 @@ An example configuration of the filter may look like the following:
 
   A sample configuration is as follows:
 
-  .. literalinclude:: _include/api-key-auth-filter.yaml
-      :language: yaml
-      :lines: 57-69
-      :emphasize-lines: 11-13
-      :linenos:
-      :caption: :download:`api-key-auth-filter.yaml <_include/api-key-auth-filter.yaml>`
+  .. yamlinclude:: _include/api-key-auth-filter.yaml
+      :path:
+         static_resources.listeners[name=listener_0]
+         filter_chains[0]
+         filters[name=envoy.filters.network.http_connection_manager]
+         typed_config.http_filters[name=api_key_auth]
+      :emphasize: typed_config.forwarding
 
 Per-Route Configuration
 -----------------------
@@ -55,11 +57,12 @@ configured for specific scope like a route or virtual host to allow or deny spec
 
 An example scope specific configuration of the filter may look like the following:
 
-.. literalinclude:: _include/api-key-auth-filter.yaml
-    :language: yaml
-    :lines: 16-55
-    :linenos:
-    :caption: :download:`api-key-auth-filter.yaml <_include/api-key-auth-filter.yaml>`
+.. yamlinclude:: _include/api-key-auth-filter.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config
 
 In this example we customize key source for ``/admin`` route and only allow limited clients to access
 this route. We also customize the credential list for ``/special`` route and disable the filter for

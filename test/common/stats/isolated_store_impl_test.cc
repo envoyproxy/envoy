@@ -40,6 +40,12 @@ protected:
   ScopeSharedPtr scope_;
 };
 
+TEST_F(StatsIsolatedStoreImplTest, EvictionGeneration) {
+  EXPECT_EQ(0, store_->evictionGeneration());
+  store_->evictUnused();
+  EXPECT_EQ(0, store_->evictionGeneration());
+}
+
 TEST_F(StatsIsolatedStoreImplTest, All) {
   EXPECT_TRUE(store_->fixedTags().empty());
   ScopeSharedPtr scope1 = scope_->createScope("scope1.");

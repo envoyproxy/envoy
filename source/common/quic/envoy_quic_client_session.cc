@@ -13,8 +13,12 @@
 #include "source/common/quic/quic_network_connectivity_observer_impl.h"
 #include "source/common/quic/scone_state.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/tls/client_context_impl.h"
 
+#include "absl/types/span.h"
+#include "quiche/quic/core/http/http_frames.h"
 #include "quiche/quic/core/quic_bandwidth.h"
+#include "quiche/quic/core/quic_utils.h"
 
 namespace Envoy {
 namespace Quic {
@@ -103,6 +107,7 @@ EnvoyQuicClientSession::EnvoyQuicClientSession(
       rtt_cache_(rtt_cache), transport_socket_options_(transport_socket_options),
       transport_socket_factory_(makeOptRefFromPtr(
           dynamic_cast<QuicTransportSocketFactoryBase*>(transport_socket_factory.ptr()))),
+      upstream_transport_socket_factory_(transport_socket_factory),
       session_handles_migration_(migration_helper != nullptr) {
   ENVOY_BUG(migration_helper == nullptr || writer != nullptr,
             "writer must be set if migration helper is set");
@@ -159,7 +164,9 @@ void EnvoyQuicClientSession::connect() {
           *static_cast<EnvoyQuicClientConnection*>(connection())->connectionSocket(), *this);
   // Start version negotiation and crypto handshake during which the connection may fail if server
   // doesn't support the one and only supported version.
-  CryptoConnect();
+  if (connection()->connected()) {
+    CryptoConnect();
+  }
 }
 
 void EnvoyQuicClientSession::OnConnectionClosed(const quic::QuicConnectionCloseFrame& frame,
@@ -180,6 +187,13 @@ void EnvoyQuicClientSession::OnConnectionClosed(const quic::QuicConnectionCloseF
 }
 
 void EnvoyQuicClientSession::Initialize() {
+#ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
+  // A GOAWAY only stops new requests, which Envoy already enforces itself: OnHttp3GoAway() drains
+  // the connection and ShouldCreateOutgoingBidirectionalStream() ignores respect_goaway_. A server
+  // may still open streams for a live WebTransport session, so keep accepting them after GOAWAY
+  // rather than leaving them unanswered.
+  set_respect_goaway(false);
+#endif
   quic::QuicSpdyClientSession::Initialize();
   initialized_ = true;
   network_connection_->setEnvoyConnection(*this, *this);
@@ -222,7 +236,18 @@ std::unique_ptr<quic::QuicSpdyClientStream> EnvoyQuicClientSession::CreateClient
                                                  http3_options_.value());
 }
 
-quic::QuicSpdyStream* EnvoyQuicClientSession::CreateIncomingStream(quic::QuicStreamId /*id*/) {
+quic::QuicSpdyStream* EnvoyQuicClientSession::CreateIncomingStream(quic::QuicStreamId id) {
+#ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
+  // A server may open a bidirectional stream only as part of a WebTransport session. When Envoy
+  // offers WebTransport, delegate to QUICHE, which creates a QuicServerInitiatedSpdyStream: a
+  // carrier for a WEBTRANSPORT_STREAM frame which fails on any HTTP semantics. This matches
+  // server-initiated unidirectional WebTransport streams, which QUICHE accepts in the same state.
+  if (WillNegotiateWebTransport() && quic::QuicUtils::IsBidirectionalStreamId(id, version())) {
+    return quic::QuicSpdyClientSession::CreateIncomingStream(id);
+  }
+#else
+  UNREFERENCED_PARAMETER(id);
+#endif
   // Envoy doesn't support server initiated stream.
   return nullptr;
 }
@@ -248,6 +273,7 @@ uint64_t EnvoyQuicClientSession::streamsAvailable() {
 
 void EnvoyQuicClientSession::OnTlsHandshakeComplete() {
   quic::QuicSpdyClientSession::OnTlsHandshakeComplete();
+  logTlsHandshake();
 
   // Fake this to make sure we set the connection pool stream limit correctly
   // before use. This may result in OnCanCreateNewOutgoingStream with zero
@@ -260,8 +286,30 @@ void EnvoyQuicClientSession::OnTlsHandshakeComplete() {
   raiseConnectionEvent(Network::ConnectionEvent::Connected);
 }
 
-bool EnvoyQuicClientSession::OnSettingsFrame(const quic::SettingsFrame& frame) {
-  if (!quic::QuicSpdyClientSession::OnSettingsFrame(frame)) {
+void EnvoyQuicClientSession::logTlsHandshake() {
+  if (!upstream_transport_socket_factory_.has_value() ||
+      !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.quic_tls_handshake_stats")) {
+    return;
+  }
+  SSL* ssl = GetCryptoStream()->GetSsl();
+  ASSERT(ssl != nullptr);
+  // The client context of the cluster's transport socket factory is created on the cluster's
+  // stats scope, like the one of a TCP TLS cluster, so the handshake stats land in the same place.
+  // An SDS update since the connection was created may have replaced it, with a null context if
+  // the update found the TLS config not ready.
+  const Ssl::ClientContextSharedPtr context = upstream_transport_socket_factory_->sslCtx();
+  if (context == nullptr) {
+    return;
+  }
+  ASSERT(dynamic_cast<Extensions::TransportSockets::Tls::ClientContextImpl*>(context.get()) !=
+         nullptr);
+  static_cast<const Extensions::TransportSockets::Tls::ClientContextImpl&>(*context).logHandshake(
+      ssl);
+}
+
+bool EnvoyQuicClientSession::OnSettingsFrame(const quic::SettingsFrame& frame,
+                                             absl::Span<const uint64_t> wire_order) {
+  if (!quic::QuicSpdyClientSession::OnSettingsFrame(frame, wire_order)) {
     // The base implementation may close the connection on invalid settings.
     return false;
   }
@@ -314,7 +362,7 @@ void EnvoyQuicClientSession::setHttp3Options(
         http3_options_->quic_protocol_options().connection_keepalive(), initial_interval, 0);
     const uint64_t max_interval =
         PROTOBUF_GET_MS_OR_DEFAULT(http3_options_->quic_protocol_options().connection_keepalive(),
-                                   max_interval, quic::kPingTimeoutSecs);
+                                   max_interval, quic::kPingTimeoutSecs * 1000);
     // If the keepalive max_interval is configured to zero, disable the probe completely.
     if (max_interval == 0u) {
       disable_keepalive_ = true;
@@ -373,6 +421,15 @@ void EnvoyQuicClientSession::OnConfigNegotiated() {
     received_ipv4_alternate_server_address_ = config()->ReceivedIPv4AlternateServerAddress();
   }
   quic::QuicSpdyClientSession::OnConfigNegotiated();
+  // QUICHE only notifies when the outgoing stream limit increases, and OnTlsHandshakeComplete()
+  // reports the limit only once the handshake completes. During 0-RTT, a limit of zero resumed
+  // from cached transport parameters would otherwise leave the connection pool with its optimistic
+  // initial capacity and let it create a stream QUICHE cannot open.
+  if (Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.quic_report_zero_stream_limit_before_handshake") &&
+      connection()->connected() && streamsAvailable() == 0) {
+    OnCanCreateNewOutgoingStream(false);
+  }
 }
 
 void EnvoyQuicClientSession::registerNetworkObserver(EnvoyQuicNetworkObserverRegistry& registry) {

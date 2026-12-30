@@ -52,6 +52,13 @@ persistent caches. They can be fully custom caches, or wrappers/adapters around 
 Built-in cache storage backends include :ref:`SimpleHttpCacheV2Config <envoy_v3_api_msg_extensions.http.cache_v2.simple_http_cache.v3.SimpleHttpCacheV2Config>`
 (in-memory) and :ref:`FileSystemHttpCacheV2Config <envoy_v3_api_msg_extensions.http.cache_v2.file_system_http_cache.v3.FileSystemHttpCacheV2Config>` (persistent; LRU).
 
+If an upstream response resets while it is being inserted into the cache, requests waiting for that insertion
+are reset. A subsequent request performs a new cache lookup and can start a new upstream fetch. Requests using
+the aborted response cannot continue by reading from the later fetch. Each lookup aborted without a response
+source increments the ``cache.event`` counter with ``event_type=upstream_reset``. If an upstream cache validation
+resets, requests waiting for validation are reset. Existing readers continue using the cached response, and
+a subsequent request can retry validation.
+
 Architecture and extension points
 ---------------------------------
 
@@ -65,34 +72,35 @@ Example configuration
 
 Example filter configuration with a ``SimpleHttpCache`` cache implementation:
 
-.. literalinclude:: _include/http-cache-v2-configuration.yaml
-   :language: yaml
-   :lines: 29-34
-   :linenos:
-   :lineno-start: 29
-   :caption: :download:`http-cache-v2-configuration.yaml <_include/http-cache-v2-configuration.yaml>`
+.. yamlinclude:: _include/http-cache-v2-configuration.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.cache_v2]
 
 Example filter configuration with a ``FileSystemHttpCacheV2`` cache implementation:
 
-.. literalinclude:: _include/http-cache-v2-configuration-fs.yaml
-   :language: yaml
-   :start-at: http_filters:
-   :end-before: envoy.filters.http.router
-   :linenos:
-   :lineno-match:
-   :caption: :download:`http-cache-v2-configuration-fs.yaml <_include/http-cache-v2-configuration-fs.yaml>`
+.. yamlinclude:: _include/http-cache-v2-configuration-fs.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.cache_v2]
 
 
 The more complicated filter chain configuration required if mutations occur upstream of the cache filter
 involves duplicating the full route config into an internal listener (unfortunately this is currently unavoidable):
 
-.. literalinclude:: _include/http-cache-v2-configuration-internal-listener.yaml
-   :language: yaml
-   :start-at: http_filters:
-   :end-at: server_listener_name: cache_internal_listener
-   :linenos:
-   :lineno-match:
-   :caption: :download:`http-cache-v2-configuration-internal-listener.yaml <_include/http-cache-v2-configuration-internal-listener.yaml>`
+.. yamlinclude:: _include/http-cache-v2-configuration-internal-listener.yaml
+   :path: static_resources
+   :emphasize:
+      listeners[0]
+         filter_chains[0]
+         filters[name=envoy.filters.network.http_connection_manager]
+         typed_config.http_filters[name=envoy.filters.http.cache_v2]
+      listeners[name=cache_internal_listener]
+      clusters[name=cache_internal_listener_cluster]
 
 .. TODO(ravenblackx): Add sandbox and link it below, similar to what cache_filter does.
 

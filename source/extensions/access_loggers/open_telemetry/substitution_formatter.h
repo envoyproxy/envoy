@@ -27,7 +27,8 @@ OpenTelemetryFormatMapVisitorHelper(Ts...) -> OpenTelemetryFormatMapVisitorHelpe
 class OpenTelemetryFormatter {
 public:
   OpenTelemetryFormatter(const ::opentelemetry::proto::common::v1::KeyValueList& format_mapping,
-                         const std::vector<Formatter::CommandParserPtr>& commands);
+                         const std::vector<Formatter::CommandParserPtr>& commands,
+                         uint32_t max_formatted_value_length = 0);
 
   ::opentelemetry::proto::common::v1::KeyValueList format(const Formatter::Context& context,
                                                           const StreamInfo::StreamInfo& info) const;
@@ -88,6 +89,7 @@ private:
       const OpenTelemetryFormatMapVisitor& visitor) const;
 
   const OpenTelemetryFormatMapWrapper kv_list_output_format_;
+  const uint32_t max_formatted_value_length_;
 };
 
 } // namespace OpenTelemetry

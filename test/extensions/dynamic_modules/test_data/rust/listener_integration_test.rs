@@ -27,6 +27,11 @@ fn new_listener_filter_config_fn<EC: EnvoyListenerFilterConfig, ELF: EnvoyListen
     "filter_chain_selector" => Some(Box::new(FilterChainSelectorFilterConfig {
       selection: config.to_vec(),
     })),
+    "load_shed_point" => Some(Box::new(LoadShedPointFilterConfig {
+      load_shed_point: envoy_filter_config
+        .get_load_shed_point(std::str::from_utf8(config).unwrap()),
+    })),
+    "max_read_bytes_panic" => Some(Box::new(MaxReadBytesPanicFilterConfig)),
     _ => panic!("unknown filter name: {name}"),
   }
 }
@@ -49,7 +54,7 @@ struct WriteToSocketFilter;
 
 impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for WriteToSocketFilter {
   fn on_accept(
-    &mut self,
+    &self,
     envoy_filter: &mut ELF,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
     assert!(envoy_filter.get_connection_start_time_ms() > 0);
@@ -79,14 +84,14 @@ struct BufferReadFilter;
 
 impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for BufferReadFilter {
   fn on_accept(
-    &mut self,
+    &self,
     _envoy_filter: &mut ELF,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
     abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration
   }
 
   fn on_data(
-    &mut self,
+    &self,
     envoy_filter: &mut ELF,
     data_length: usize,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
@@ -99,7 +104,7 @@ impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for BufferReadFilter {
     abi::envoy_dynamic_module_type_on_listener_filter_status::Continue
   }
 
-  fn max_read_bytes(&mut self, _envoy_filter: &mut ELF) -> usize {
+  fn max_read_bytes(&self, _envoy_filter: &mut ELF) -> usize {
     4
   }
 }
@@ -124,7 +129,7 @@ struct HttpCalloutOnAcceptFilter;
 
 impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for HttpCalloutOnAcceptFilter {
   fn on_accept(
-    &mut self,
+    &self,
     envoy_filter: &mut ELF,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
     let (result, _id) = envoy_filter.send_http_callout(
@@ -147,7 +152,7 @@ impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for HttpCalloutOnAcceptFilter
   }
 
   fn on_http_callout_done(
-    &mut self,
+    &self,
     envoy_filter: &mut ELF,
     _callout_id: u64,
     _result: abi::envoy_dynamic_module_type_http_callout_result,
@@ -193,7 +198,7 @@ struct HttpCalloutReentrancyProbeFilter {
 
 impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for HttpCalloutReentrancyProbeFilter {
   fn on_accept(
-    &mut self,
+    &self,
     envoy_filter: &mut ELF,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
     let _ = envoy_filter.send_http_callout(
@@ -210,7 +215,7 @@ impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for HttpCalloutReentrancyProb
   }
 
   fn on_http_callout_done(
-    &mut self,
+    &self,
     envoy_filter: &mut ELF,
     _callout_id: u64,
     _result: abi::envoy_dynamic_module_type_http_callout_result,
@@ -241,7 +246,7 @@ struct DynamicMetadataFilter;
 
 impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for DynamicMetadataFilter {
   fn on_accept(
-    &mut self,
+    &self,
     envoy_filter: &mut ELF,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
     envoy_filter.set_dynamic_metadata_string_batch(
@@ -326,7 +331,7 @@ struct ReadAttributesFilter;
 
 impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for ReadAttributesFilter {
   fn on_accept(
-    &mut self,
+    &self,
     envoy_filter: &mut ELF,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
     assert!(envoy_filter
@@ -359,7 +364,7 @@ struct FilterStateTypedFilter;
 
 impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for FilterStateTypedFilter {
   fn on_accept(
-    &mut self,
+    &self,
     envoy_filter: &mut ELF,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
     const TYPED_KEY: &[u8] = b"envoy.test.listener_written_typed_object";
@@ -411,10 +416,78 @@ struct FilterChainSelectorFilter {
 
 impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for FilterChainSelectorFilter {
   fn on_accept(
-    &mut self,
+    &self,
     envoy_filter: &mut ELF,
   ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
     assert!(envoy_filter.set_filter_state_typed(SELECTOR_KEY, &self.selection));
     abi::envoy_dynamic_module_type_on_listener_filter_status::Continue
+  }
+}
+
+// =============================================================================
+// Load Shed Point Test Filter
+// =============================================================================
+
+// Creates filters that close an accepted socket when the load shed point named in the filter
+// config sheds it.
+struct LoadShedPointFilterConfig {
+  load_shed_point: Option<Box<dyn EnvoyLoadShedPoint>>,
+}
+
+impl<ELF: EnvoyListenerFilter> ListenerFilterConfig<ELF> for LoadShedPointFilterConfig {
+  fn new_listener_filter(&self, _envoy: &mut ELF) -> Box<dyn ListenerFilter<ELF>> {
+    Box::new(LoadShedPointFilter {
+      shed_load: self
+        .load_shed_point
+        .as_ref()
+        .is_some_and(|load_shed_point| load_shed_point.should_shed_load()),
+    })
+  }
+}
+
+struct LoadShedPointFilter {
+  shed_load: bool,
+}
+
+impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for LoadShedPointFilter {
+  fn on_accept(
+    &self,
+    envoy_filter: &mut ELF,
+  ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
+    if !self.shed_load {
+      return abi::envoy_dynamic_module_type_on_listener_filter_status::Continue;
+    }
+    envoy_filter.close_socket(Some("load_shed"));
+    abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration
+  }
+}
+
+// =============================================================================
+// Max Read Bytes Panic Test Filter
+// =============================================================================
+
+// Stops iteration on accept and panics when Envoy asks for the read limit to set up the read. No
+// other hook is running then, so only the close that CatchUnwind schedules can reject the
+// connection, and the filter must be wrapped in it.
+struct MaxReadBytesPanicFilterConfig;
+
+impl<ELF: EnvoyListenerFilter> ListenerFilterConfig<ELF> for MaxReadBytesPanicFilterConfig {
+  fn new_listener_filter(&self, _envoy: &mut ELF) -> Box<dyn ListenerFilter<ELF>> {
+    Box::new(CatchUnwind::new(MaxReadBytesPanicFilter))
+  }
+}
+
+struct MaxReadBytesPanicFilter;
+
+impl<ELF: EnvoyListenerFilter> ListenerFilter<ELF> for MaxReadBytesPanicFilter {
+  fn on_accept(
+    &self,
+    _envoy_filter: &mut ELF,
+  ) -> abi::envoy_dynamic_module_type_on_listener_filter_status {
+    abi::envoy_dynamic_module_type_on_listener_filter_status::StopIteration
+  }
+
+  fn max_read_bytes(&self, _envoy_filter: &mut ELF) -> usize {
+    panic!("max_read_bytes panic")
   }
 }

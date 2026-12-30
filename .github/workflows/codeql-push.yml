@@ -99,10 +99,10 @@ jobs:
 
     # No-op analysis satisfies Scorecard SAST when no C++ changes are present.
     - name: Initialize CodeQL (noop)
-      uses: github/codeql-action/init@87557b9c84dde89fdd9b10e88954ac2f4248e463  # codeql-bundle-v4.36.1
+      uses: github/codeql-action/init@33d7b85da1a04171e211befe2c739303b9a4c066  # codeql-bundle-v4.39.3
       with:
         languages: javascript
         trap-caching: false
 
     - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@87557b9c84dde89fdd9b10e88954ac2f4248e463  # codeql-bundle-v4.36.1
+      uses: github/codeql-action/analyze@33d7b85da1a04171e211befe2c739303b9a4c066  # codeql-bundle-v4.39.3

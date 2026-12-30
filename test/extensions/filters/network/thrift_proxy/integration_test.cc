@@ -145,11 +145,9 @@ public:
     tryInitializePassthrough();
 
     // Exercise both stats modes without doubling the test matrix: these tests only run on IPv4, so
-    // the multiplexed and non-multiplexed variants run the server in different modes. The mode is
-    // read during server initialization, before the runtime loader exists, so it has to be set
-    // directly rather than with addRuntimeOverride().
-    Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                  explicitTags());
+    // the multiplexed and non-multiplexed variants run the server in different modes.
+    config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                      explicitTags() ? "true" : "false");
     BaseThriftIntegrationTest::initialize();
 
     // Sanity check that the parameterized mode really took effect; otherwise both variants would

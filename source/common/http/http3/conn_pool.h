@@ -132,6 +132,10 @@ private:
   Event::SchedulableCallbackPtr async_connect_callback_;
   // True if newStream() is ever called.
   bool has_created_stream_{false};
+  // True once pre-handshake stream capacity has been processed, ensuring only the initial 0-RTT
+  // capacity notification dispatches early data and subsequent FinishHandshake() notifications wait
+  // for Connected.
+  bool early_data_capacity_initialized_{false};
 };
 
 // An interface to propagate H3 handshake result.
@@ -209,8 +213,8 @@ private:
       quic::kQuicDefaultConnectionIdLength};
 
   // Make a best effort attempt to find an address family other than the initial
-  // address. This fails over to using the primary address if the second address
-  // in the list isn't of a different address family.
+  // address. This fails over to using the primary address if no address in the
+  // list is of a different address family.
   bool attempt_happy_eyeballs_;
   OptRef<Quic::EnvoyQuicNetworkObserverRegistry> network_observer_registry_;
 };
@@ -220,6 +224,11 @@ private:
 // configured SNI.
 std::string effectiveSni(const Network::TransportSocketOptionsConstSharedPtr& options,
                          const Upstream::HostDescription& host);
+
+// Returns the first IP address in `host`'s address list whose IP version differs from the
+// primary address, or nullptr if no such address exists.
+Network::Address::InstanceConstSharedPtr
+findAlternateFamilyAddress(const Upstream::HostDescription& host);
 
 std::unique_ptr<Http3ConnPoolImpl>
 allocateConnPool(Event::Dispatcher& dispatcher, Random::RandomGenerator& random_generator,

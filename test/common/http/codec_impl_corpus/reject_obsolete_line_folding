@@ -1,0 +1,44 @@
+# The mutation turns the first byte of the `x-b` line, at offset 35 after
+# "GET / HTTP/1.1\r\nhost: foo\r\nx-a: b\r\n", into a space, which folds it into `x-a`.
+h1_settings {
+  server {
+    reject_obsolete_line_folding: true
+  }
+}
+actions {
+  new_stream {
+    request_headers {
+      headers {
+        key: ":method"
+        value: "GET"
+      }
+      headers {
+        key: ":path"
+        value: "/"
+      }
+      headers {
+        key: ":authority"
+        value: "foo"
+      }
+      headers {
+        key: "x-a"
+        value: "b"
+      }
+      headers {
+        key: "x-b"
+        value: "c"
+      }
+    }
+    end_stream: true
+  }
+}
+actions {
+  mutate {
+    offset: 35
+    value: 32
+  }
+}
+actions {
+  client_drain {
+  }
+}

@@ -13,6 +13,7 @@
 
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "nlohmann/json.hpp"
 
 namespace Envoy {
@@ -113,8 +114,15 @@ public:
   }
   bool allowsUnknownFields() const { return allow_unknown_fields_; }
 
+  // At most one of the properties may be set: non-null in the object, or named in `supplied`.
   Schema& atMostOneOf(std::initializer_list<std::string> property_names) {
     at_most_one_of_.emplace_back(property_names);
+    return *this;
+  }
+
+  // At least one of the properties must be set: non-null in the object, or named in `supplied`.
+  Schema& atLeastOneOf(std::initializer_list<std::string> property_names) {
+    at_least_one_of_.emplace_back(property_names);
     return *this;
   }
 
@@ -124,7 +132,10 @@ public:
   }
 
   // Validation:
-  absl::Status validate(const nlohmann::json& json, absl::string_view path = "") const;
+  // `supplied` names fields provided outside the body: they count as set for required fields,
+  // `atLeastOneOf` and `atMostOneOf`.
+  absl::Status validate(const nlohmann::json& json, absl::string_view path = "",
+                        absl::Span<const absl::string_view> supplied = {}) const;
   absl::Status validate(const JsonWithExtBuf& payload) const {
     return validate(payload.json(), "");
   }
@@ -147,7 +158,8 @@ private:
   absl::Status validateInteger(const nlohmann::json& json, absl::string_view path) const;
   absl::Status validateBoolean(const nlohmann::json& json, absl::string_view path) const;
   absl::Status validateNull(const nlohmann::json& json, absl::string_view path) const;
-  absl::Status validateObject(const nlohmann::json& json, absl::string_view path) const;
+  absl::Status validateObject(const nlohmann::json& json, absl::string_view path,
+                              absl::Span<const absl::string_view> supplied = {}) const;
   absl::Status validateArray(const nlohmann::json& json, absl::string_view path) const;
   absl::Status validateOneOf(const nlohmann::json& json, absl::string_view path) const;
 
@@ -165,6 +177,7 @@ private:
 
   std::vector<Property> properties_;
   std::vector<std::vector<std::string>> at_most_one_of_;
+  std::vector<std::vector<std::string>> at_least_one_of_;
   std::shared_ptr<Schema> element_schema_;
   std::vector<Schema> one_of_candidates_;
   CustomValidator custom_validator_;
@@ -203,8 +216,11 @@ public:
   absl::Status validate(const JsonWithExtBuf& payload) const {
     return root_schema_.validate(payload);
   }
-  absl::Status validate(const nlohmann::json& json) const {
-    return root_schema_.validate(json, "");
+  // `supplied`: root fields provided outside the body, which count as set for required fields,
+  // `atLeastOneOf` and `atMostOneOf`.
+  absl::Status validate(const nlohmann::json& json,
+                        absl::Span<const absl::string_view> supplied = {}) const {
+    return root_schema_.validate(json, "", supplied);
   }
 
 private:
@@ -264,8 +280,11 @@ public:
   absl::Status validateRequest(const JsonWithExtBuf& payload) const {
     return request_schema_.validate(payload);
   }
-  absl::Status validateRequest(const nlohmann::json& json) const {
-    return request_schema_.validate(json);
+  // `supplied`: root fields provided outside the body, which count as set for required fields,
+  // `atLeastOneOf` and `atMostOneOf`.
+  absl::Status validateRequest(const nlohmann::json& json,
+                               absl::Span<const absl::string_view> supplied = {}) const {
+    return request_schema_.validate(json, supplied);
   }
 
 private:

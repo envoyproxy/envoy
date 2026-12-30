@@ -77,6 +77,16 @@ WebSocket Upgrade.
 This same upgrade-``CONNECT``-upgrade transformation will be performed on any
 HTTP/2+ hop, with the documented flaw that the HTTP/1.1 method is always assumed to be ``GET``.
 
+`RFC 8441 <https://www.rfc-editor.org/rfc/rfc8441>`_ replaces the
+`RFC 6455 <https://www.rfc-editor.org/rfc/rfc6455>`_ ``Sec-WebSocket-Key``/``Sec-WebSocket-Accept``
+exchange with the ``:protocol`` pseudo-header. When the HTTP/1.1 codec sends a WebSocket upgrade
+without a ``sec-websocket-key``, as happens when converting an extended ``CONNECT``, it generates one
+and validates the upstream's ``upgrade``, ``connection``, and ``sec-websocket-accept`` response
+headers. Invalid handshakes are treated as upstream protocol errors (a ``502`` for retry and outlier
+detection purposes). The generated key and accept are never visible to filters or the downstream.
+A retry generates a new key. An existing key is preserved without additional validation so that
+upgrade-``CONNECT``-upgrade chains continue to use the original HTTP/1.1 client's key.
+
 Non-WebSocket upgrades are allowed to use any valid HTTP method (i.e. ``POST``) and the current
 upgrade/downgrade mechanism will drop the original method and transform the upgrade request to
 a ``GET`` method on the final Envoy-Upstream hop.
@@ -230,26 +240,37 @@ The following example configuration makes Envoy forward ``CONNECT-UDP`` requests
 that the :ref:`upgrade_configs <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.upgrade_configs>`
 is set to ``CONNECT-UDP``.
 
-.. literalinclude:: /_configs/repo/proxy_connect_udp_http3_downstream.yaml
-   :language: yaml
-   :linenos:
-   :lines: 27-54
-   :lineno-start: 27
-   :emphasize-lines: 15-16, 25-26
-   :caption: :download:`proxy_connect_udp_http3_downstream.yaml </_configs/repo/proxy_connect_udp_http3_downstream.yaml>`
+.. yamlinclude:: /_configs/repo/proxy_connect_udp_http3_downstream.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config
+   :emphasize:
+      route_config.virtual_hosts[name=local_service]
+         routes[0]
+         match.connect_matcher
+      http3_protocol_options
 
 The following example configuration makes Envoy terminate ``CONNECT-UDP`` requests and send UDP payloads
 to the target. As in this example, the
 :ref:`connect_config <envoy_v3_api_field_config.route.v3.RouteAction.UpgradeConfig.connect_config>`
 must be set to terminate ``CONNECT-UDP`` requests.
 
-.. literalinclude:: /_configs/repo/terminate_http3_connect_udp.yaml
-   :language: yaml
-   :linenos:
-   :lines: 26-57
-   :lineno-start: 26
-   :emphasize-lines: 15-16, 19-22, 29-30
-   :caption: :download:`terminate_http3_connect_udp.yaml </_configs/repo/terminate_http3_connect_udp.yaml>`
+.. yamlinclude:: /_configs/repo/terminate_http3_connect_udp.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config
+   :emphasize:
+      route_config.virtual_hosts[name=local_service]
+         routes[0]
+         match.connect_matcher
+      route_config.virtual_hosts[name=local_service]
+         routes[0]
+         route.upgrade_configs
+      http3_protocol_options
 
 .. _tunneling-udp-over-http:
 
@@ -289,10 +310,12 @@ Example Configuration
 
 The following example configuration makes Envoy tunnel raw UDP datagrams over an upgraded ``CONNECT-UDP`` requests to the upstream.
 
-.. literalinclude:: /_configs/repo/raw_udp_tunneling_http2.yaml
-   :language: yaml
-   :linenos:
-   :lines: 32-53
-   :lineno-start: 32
-   :emphasize-lines: 4-4, 15-17
-   :caption: :download:`raw_udp_tunneling_http2.yaml </_configs/repo/raw_udp_tunneling_http2.yaml>`
+.. yamlinclude:: /_configs/repo/raw_udp_tunneling_http2.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      listener_filters[name=envoy.filters.udp_listener.udp_proxy]
+      typed_config
+   :emphasize:
+      session_filters[name=envoy.filters.udp.session.http_capsule]
+         typed_config.@type
+      tunneling_config.retry_options

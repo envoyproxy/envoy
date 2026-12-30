@@ -4,6 +4,7 @@
 #include <string>
 
 #include "absl/strings/substitute.h"
+#include "bazel/cc_proto_descriptor_library/file_descriptor_info.h"
 #include "bazel/cc_proto_descriptor_library/testdata/test-extension.pb.h"
 #include "bazel/cc_proto_descriptor_library/testdata/test-extension_descriptor.pb.h"
 #include "bazel/cc_proto_descriptor_library/testdata/test.pb.h"
@@ -12,6 +13,7 @@
 #include "bazel/cc_proto_descriptor_library/text_format_transcoder.h"
 #include "gmock/gmock.h"
 #include "google/protobuf/descriptor.h"
+#include "google/protobuf/descriptor.pb.h"
 #include "google/protobuf/dynamic_message.h"
 #include "google/protobuf/text_format.h"
 #include "gtest/gtest.h"
@@ -59,6 +61,14 @@ void StringErrorCollector::RecordWarning(int line, ColumnNumber column, absl::st
   RecordError(line, column, message);
 }
 
+// Envoy's top-level .bazelrc strips log messages by setting ABSL_MIN_LOG_LEVEL. The process still
+// dies, but without the message, so only check the message when it's compiled in.
+#ifdef ABSL_MIN_LOG_LEVEL
+#define EXPECT_DEBUG_DEATH_WITH_LOG(statement, message) EXPECT_DEBUG_DEATH(statement, "")
+#else
+#define EXPECT_DEBUG_DEATH_WITH_LOG(statement, message) EXPECT_DEBUG_DEATH(statement, message)
+#endif
+
 using ::testing::Eq;
 using ::testing::Test;
 
@@ -74,6 +84,60 @@ bar: "hello world"
                                      &concrete_message));
 
   ASSERT_THAT(concrete_message.bar(), Eq("hello world"));
+}
+
+TEST(TextFormatTranscoderTest, InvalidDescriptorsAreNotRegistered) {
+  const auto& original =
+      protobuf::reflection::bazel_cc_proto_descriptor_library_testdata_test::kFileDescriptorInfo;
+  // A truncated descriptor, and one with a trailing byte that isn't a valid tag.
+  const std::string descriptor_bytes(original.file_descriptor_bytes);
+  for (const auto& invalid_bytes :
+       {descriptor_bytes.substr(0, descriptor_bytes.size() - 1), descriptor_bytes + "\x80"}) {
+    cc_proto_descriptor_library::TextFormatTranscoder reserializer(false);
+    const cc_proto_descriptor_library::internal::FileDescriptorInfo invalid_descriptor{
+        original.file_name, invalid_bytes, original.deps};
+    EXPECT_DEBUG_DEATH_WITH_LOG(reserializer.loadFileDescriptors(invalid_descriptor),
+                                "Failed to parse embedded file descriptor for: .*test\\.proto");
+
+    testdata::dynamic_descriptors::Foo concrete_message;
+    std::string error_text;
+    StringErrorCollector error_collector(error_text);
+    EXPECT_FALSE(reserializer.parseInto("bar: 'hello world'", &concrete_message, &error_collector));
+    EXPECT_EQ(error_text,
+              "0(0): Could not find descriptor for: testdata.dynamic_descriptors.Foo\n");
+
+    reserializer.loadFileDescriptors(original);
+    ASSERT_TRUE(reserializer.parseInto("bar: 'hello world'", &concrete_message));
+    EXPECT_EQ(concrete_message.bar(), "hello world");
+  }
+}
+
+TEST(TextFormatTranscoderTest, UnbuildableDescriptorsAreNotRegistered) {
+  const auto& original =
+      protobuf::reflection::bazel_cc_proto_descriptor_library_testdata_test::kFileDescriptorInfo;
+  google::protobuf::FileDescriptorProto descriptor;
+  testdata::dynamic_descriptors::Foo::descriptor()->file()->CopyTo(&descriptor);
+  // Parses, but references a type that does not exist, so it cannot be built.
+  auto* field = descriptor.mutable_message_type(0)->mutable_field(0);
+  field->set_type(google::protobuf::FieldDescriptorProto::TYPE_MESSAGE);
+  field->set_type_name(".testdata.dynamic_descriptors.DoesNotExist");
+  std::string descriptor_bytes;
+  ASSERT_TRUE(descriptor.SerializeToString(&descriptor_bytes));
+  const cc_proto_descriptor_library::internal::FileDescriptorInfo unbuildable_descriptor{
+      original.file_name, descriptor_bytes, original.deps};
+  cc_proto_descriptor_library::TextFormatTranscoder reserializer(false);
+  EXPECT_DEBUG_DEATH_WITH_LOG(reserializer.loadFileDescriptors(unbuildable_descriptor),
+                              "Failed to build embedded file descriptor for: .*test\\.proto");
+
+  testdata::dynamic_descriptors::Foo concrete_message;
+  std::string error_text;
+  StringErrorCollector error_collector(error_text);
+  EXPECT_FALSE(reserializer.parseInto("bar: 'hello world'", &concrete_message, &error_collector));
+  EXPECT_EQ(error_text, "0(0): Could not find descriptor for: testdata.dynamic_descriptors.Foo\n");
+
+  reserializer.loadFileDescriptors(original);
+  ASSERT_TRUE(reserializer.parseInto("bar: 'hello world'", &concrete_message));
+  EXPECT_EQ(concrete_message.bar(), "hello world");
 }
 
 TEST(TextToBinaryReserializerTest, TextFormatWithExtensionWorks) {

@@ -61,13 +61,18 @@ void TextFormatTranscoder::loadFileDescriptors(
   }
 
   google::protobuf::FileDescriptorProto file_descriptor_proto;
-  // The descriptor bytes are generated at build time, so a parse failure indicates a
-  // broken build rather than bad input.
   if (!file_descriptor_proto.ParseFromString(file_descriptor_info.file_descriptor_bytes)) {
-    ABSL_LOG(FATAL) << "Failed to parse embedded file descriptor for: "
-                    << file_descriptor_info.file_name;
+    // Embedded descriptors are generated at build time, so a failure here is a build bug, not a
+    // runtime condition. Fail loudly in debug builds, and skip rather than register garbage in
+    // release builds.
+    ABSL_LOG(DFATAL) << "Failed to parse embedded file descriptor for: "
+                     << file_descriptor_info.file_name;
+    return;
   }
-  internals_->descriptor_pool.BuildFile(file_descriptor_proto);
+  if (internals_->descriptor_pool.BuildFile(file_descriptor_proto) == nullptr) {
+    ABSL_LOG(DFATAL) << "Failed to build embedded file descriptor for: "
+                     << file_descriptor_info.file_name;
+  }
 }
 
 bool TextFormatTranscoder::toBinarySerializationInternal(

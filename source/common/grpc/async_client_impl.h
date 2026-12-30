@@ -98,13 +98,16 @@ public:
   StreamInfo::StreamInfo& streamInfo() override { return stream_->streamInfo(); }
 
   void setWatermarkCallbacks(Http::SidestreamWatermarkCallbacks& callbacks) override {
+    options_.sidestream_watermark_callbacks = &callbacks;
     stream_->setWatermarkCallbacks(callbacks);
   }
 
   void removeWatermarkCallbacks() override {
     if (options_.sidestream_watermark_callbacks != nullptr) {
-      stream_->removeWatermarkCallbacks();
       options_.sidestream_watermark_callbacks = nullptr;
+      if (stream_ != nullptr) {
+        stream_->removeWatermarkCallbacks();
+      }
     }
   }
 
@@ -121,6 +124,7 @@ private:
 
   // Deliver notification and update span when the connection closes.
   void notifyRemoteClose(Grpc::Status::GrpcStatus status, const std::string& message);
+  bool checkWaitingToDeletedOnRemoteClose();
 
 protected:
   Event::Dispatcher* dispatcher_{};
@@ -137,6 +141,7 @@ protected:
   Http::AsyncClient::StreamOptions options_;
   bool http_reset_{};
   bool waiting_to_delete_on_remote_close_{};
+  bool span_finished_{};
   Http::AsyncClient::Stream* stream_{};
   Decoder decoder_;
   // This is a member to avoid reallocation on every onData().

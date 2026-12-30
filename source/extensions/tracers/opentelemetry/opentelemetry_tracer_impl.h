@@ -34,6 +34,7 @@ public:
                              const StreamInfo::StreamInfo& stream_info,
                              const std::string& operation_name,
                              Tracing::Decision tracing_decision) override;
+  bool usesParentSamplingAllowed() const override { return honor_parent_sampling_decision_; }
 
 private:
   class TlsTracer : public ThreadLocal::ThreadLocalObject {
@@ -49,6 +50,8 @@ private:
   const envoy::config::trace::v3::OpenTelemetryConfig opentelemetry_config_;
   ThreadLocal::SlotSharedPtr tls_slot_ptr_;
   OpenTelemetryTracerStats tracing_stats_;
+  const TraceContextFormats incoming_trace_context_;
+  const bool honor_parent_sampling_decision_;
 };
 
 } // namespace OpenTelemetry

@@ -29,10 +29,9 @@ public:
 
   void initialize() override {
     // Exercise both stats modes without doubling the test matrix: the two IP versions run the
-    // server in different modes. The mode is read during server initialization, before the runtime
-    // loader exists, so it has to be set directly rather than with addRuntimeOverride().
-    Runtime::maybeSetRuntimeGuard("envoy.reloadable_features.enable_stats_explicit_tags",
-                                  explicitTags());
+    // server in different modes.
+    config_helper_.addRuntimeOverride("envoy.restart_features.enable_stats_explicit_tags",
+                                      explicitTags() ? "true" : "false");
     BaseIntegrationTest::initialize();
 
     // Sanity check that the parameterized mode really took effect; otherwise both IP versions
@@ -79,6 +78,9 @@ typed_config:
     max_tokens: 1
     fill_interval: 0.2s
 )EOF");
+
+  // Tokens are (time_now - time_old) * fill_rate_; step past the floating-point boundary.
+  simTime().advanceTimeWait(std::chrono::microseconds(1));
 
   IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
   FakeRawConnectionPtr fake_upstream_connection;

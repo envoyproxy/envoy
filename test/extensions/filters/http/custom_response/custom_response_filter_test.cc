@@ -524,6 +524,45 @@ TEST_F(CustomResponseFilterTest, PreserveResponseCodeDetails) {
             ::Envoy::Http::FilterHeadersStatus::StopIteration);
 }
 
+TEST_F(CustomResponseFilterTest, PreserveLongResponseCodeDetailsDoesNotAliasStreamInfo) {
+  createConfig(R"EOF(
+  custom_response_matcher:
+    on_no_match:
+      action:
+        name: action
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.http.custom_response.local_response_policy.v3.LocalResponsePolicy
+          status_code: 403
+          body:
+            inline_string: "forbidden"
+          preserve_response_code_details: true
+)EOF");
+  setupFilterAndCallback();
+
+  // Longer than small-string optimization so the stored details live in a heap buffer.
+  const std::string long_details(128, 'd');
+  encoder_callbacks_.stream_info_.response_code_details_ = long_details;
+  const void* stream_details_data = encoder_callbacks_.stream_info_.response_code_details_->data();
+  ::Envoy::Http::TestRequestHeaderMapImpl request_headers{};
+  ::Envoy::Http::TestResponseHeaderMapImpl response_headers{{":status", "403"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers, false),
+            ::Envoy::Http::FilterHeadersStatus::Continue);
+  EXPECT_CALL(encoder_callbacks_,
+              sendLocalReply(static_cast<::Envoy::Http::Code>(403), "forbidden", _, _, _))
+      .WillOnce([&](::Envoy::Http::Code, absl::string_view,
+                    std::function<void(::Envoy::Http::ResponseHeaderMap & headers)>,
+                    const std::optional<Grpc::Status::GrpcStatus>, absl::string_view details) {
+        EXPECT_NE(static_cast<const void*>(details.data()), stream_details_data);
+        // Replacing the stored details frees the old buffer, as the filter manager does.
+        encoder_callbacks_.stream_info_.response_code_details_ = std::string(256, 'x');
+        EXPECT_EQ(details, long_details);
+      });
+  ON_CALL(encoder_callbacks_.stream_info_, getRequestHeaders())
+      .WillByDefault(Return(&request_headers));
+  EXPECT_EQ(filter_->encodeHeaders(response_headers, true),
+            ::Envoy::Http::FilterHeadersStatus::StopIteration);
+}
+
 TEST_F(CustomResponseFilterTest, PreserveResponseCodeDetailsWhenAbsent) {
   createConfig(R"EOF(
   custom_response_matcher:

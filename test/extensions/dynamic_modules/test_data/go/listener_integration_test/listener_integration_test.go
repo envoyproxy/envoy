@@ -1,9 +1,12 @@
 package main
 
 import (
+	"errors"
+
 	sdk "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go"
 	_ "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/abi"
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/shared"
+	"github.com/envoyproxy/envoy/test/extensions/dynamic_modules/test_data/go/pending_task"
 )
 
 func init() {
@@ -11,6 +14,8 @@ func init() {
 		"write_to_socket":  &writeToSocketConfigFactory{},
 		"buffer_read":      &bufferReadConfigFactory{},
 		"dynamic_metadata": &dynamicMetadataConfigFactory{},
+		"load_shed_point":  &loadShedPointConfigFactory{},
+		"pending_task":     &pendingTaskConfigFactory{},
 	})
 }
 
@@ -137,3 +142,83 @@ func (f *dynamicMetadataFilter) OnAccept() shared.ListenerFilterStatus {
 	}
 	return shared.ListenerFilterStatusContinue
 }
+
+// loadShedPointConfigFactory creates filters that close an accepted socket when the load shed
+// point named in the filter config sheds it.
+type loadShedPointConfigFactory struct {
+	shared.EmptyListenerFilterConfigFactory
+}
+
+func (f *loadShedPointConfigFactory) Create(handle shared.ListenerFilterConfigHandle, config []byte) (shared.ListenerFilterFactory, error) {
+	return &loadShedPointFactory{loadShedPoint: handle.GetLoadShedPoint(string(config))}, nil
+}
+
+type loadShedPointFactory struct {
+	shared.EmptyListenerFilterFactory
+	loadShedPoint shared.LoadShedPoint
+}
+
+func (f *loadShedPointFactory) Create(handle shared.ListenerFilterHandle) shared.ListenerFilter {
+	return &loadShedPointFilter{
+		handle:   handle,
+		shedLoad: f.loadShedPoint != nil && f.loadShedPoint.ShouldShedLoad(),
+	}
+}
+
+type loadShedPointFilter struct {
+	handle   shared.ListenerFilterHandle
+	shedLoad bool
+	shared.EmptyListenerFilter
+}
+
+func (f *loadShedPointFilter) OnAccept() shared.ListenerFilterStatus {
+	if !f.shedLoad {
+		return shared.ListenerFilterStatusContinue
+	}
+	f.handle.CloseSocket("load_shed")
+	return shared.ListenerFilterStatusStop
+}
+
+// --- pending_task ---
+
+type pendingTaskConfigFactory struct {
+	shared.EmptyListenerFilterConfigFactory
+}
+
+func (f *pendingTaskConfigFactory) Create(handle shared.ListenerFilterConfigHandle,
+	config []byte) (shared.ListenerFilterFactory, error) {
+	factory := &pendingTaskFactory{Owner: pending_task.NewOwner(handle, string(config))}
+	factory.StartFactory()
+	if factory.Mode == "no_config" {
+		return nil, errors.New("no_config")
+	}
+	return factory, nil
+}
+
+type pendingTaskFactory struct {
+	shared.EmptyListenerFilterFactory
+	pending_task.Owner
+}
+
+func (f *pendingTaskFactory) Create(handle shared.ListenerFilterHandle) shared.ListenerFilter {
+	filter := &pendingTaskFilter{Owner: pending_task.NewOwner(handle, f.Mode)}
+	if f.Mode == "no_filter" {
+		filter.Schedule()
+		return nil
+	}
+	return filter
+}
+
+func (f *pendingTaskFactory) OnDestroy() { f.DestroyFactory() }
+
+type pendingTaskFilter struct {
+	shared.EmptyListenerFilter
+	pending_task.Owner
+}
+
+func (f *pendingTaskFilter) OnAccept() shared.ListenerFilterStatus {
+	f.Start()
+	return shared.ListenerFilterStatusStop
+}
+
+func (f *pendingTaskFilter) OnDestroy() { f.Destroy() }

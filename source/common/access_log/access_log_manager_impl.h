@@ -2,6 +2,7 @@
 
 #include <sys/types.h>
 
+#include <atomic>
 #include <string>
 
 #include "envoy/access_log/access_log.h"
@@ -24,6 +25,7 @@ namespace Envoy {
   COUNTER(reopen_failed)                                                                           \
   COUNTER(write_buffered)                                                                          \
   COUNTER(write_completed)                                                                         \
+  COUNTER(write_dropped)                                                                           \
   COUNTER(write_failed)                                                                            \
   GAUGE(write_total_buffered, Accumulate)
 
@@ -36,10 +38,12 @@ namespace AccessLog {
 class AccessLogManagerImpl : public AccessLogManager, Logger::Loggable<Logger::Id::main> {
 public:
   AccessLogManagerImpl(std::chrono::milliseconds file_flush_interval_msec,
-                       uint64_t min_flush_size_kb, Api::Api& api, Event::Dispatcher& dispatcher,
-                       Thread::BasicLockable& lock, Stats::Store& stats_store)
+                       uint64_t min_flush_size_kb, uint64_t max_buffer_size_kb, Api::Api& api,
+                       Event::Dispatcher& dispatcher, Thread::BasicLockable& lock,
+                       Stats::Store& stats_store)
       : file_flush_interval_msec_(file_flush_interval_msec),
-        file_min_flush_size_kb_(min_flush_size_kb), api_(api), dispatcher_(dispatcher), lock_(lock),
+        file_min_flush_size_kb_(min_flush_size_kb), file_max_buffer_size_kb_(max_buffer_size_kb),
+        api_(api), dispatcher_(dispatcher), lock_(lock),
         file_stats_{ACCESS_LOG_FILE_STATS(POOL_COUNTER_PREFIX(stats_store, "filesystem."),
                                           POOL_GAUGE_PREFIX(stats_store, "filesystem."))} {}
   ~AccessLogManagerImpl() override;
@@ -52,6 +56,7 @@ public:
 private:
   const std::chrono::milliseconds file_flush_interval_msec_;
   const uint64_t file_min_flush_size_kb_{64};
+  const uint64_t file_max_buffer_size_kb_{0};
   Api::Api& api_;
   Event::Dispatcher& dispatcher_;
   Thread::BasicLockable& lock_;
@@ -71,7 +76,7 @@ public:
   AccessLogFileImpl(Filesystem::FilePtr&& file, Event::Dispatcher& dispatcher,
                     Thread::BasicLockable& lock, AccessLogFileStats& stats,
                     std::chrono::milliseconds flush_interval_msec, uint64_t min_flush_size_kb,
-                    Thread::ThreadFactory& thread_factory);
+                    uint64_t max_buffer_size_kb, Thread::ThreadFactory& thread_factory);
   ~AccessLogFileImpl() override;
 
   // AccessLog::AccessLogFile
@@ -132,6 +137,11 @@ private:
                                                         // or not.
   const uint64_t min_flush_size_{
       64 * 1024}; // Minimum size before the flush thread will be told to flush.
+  // Limit of total_buffered_bytes_ beyond which writes are dropped. Zero means no limit.
+  const uint64_t max_buffer_size_{0};
+  // Bytes in flush_buffer_ and about_to_write_buffer_ for this file. It is only increased while
+  // holding write_lock_, but is decreased by doWrite() without it.
+  std::atomic<uint64_t> total_buffered_bytes_{0};
   AccessLogFileStats& stats_;
 };
 

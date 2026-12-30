@@ -1,0 +1,70 @@
+static_resources:
+  listeners:
+  - name: broker1  # This listener proxies broker 1.
+    address:
+      socket_address:
+        address: 0.0.0.0  # Kafka clients connect to envoy.example.org (i.e. bootstrap.servers).
+        port_value: 19092  # Port that Kafka clients should connect to (i.e. bootstrap.servers).
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.kafka_broker
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.kafka_broker.v3.KafkaBroker
+          stat_prefix: exampleprefix1
+          id_based_broker_address_rewrite_spec: &kafka_rewrite_spec
+            rules:
+            - id: 1
+              host: envoy.example.org
+              port: 19092
+            - id: 2
+              host: envoy.example.org
+              port: 19093
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: tcp
+          cluster: broker1cluster
+  - name: broker2  # This listener proxies broker 2.
+    address:
+      socket_address:
+        address: 0.0.0.0  # Kafka clients connect to envoy.example.org (i.e. bootstrap.servers).
+        port_value: 19093  # Port that Kafka clients should connect to (i.e. bootstrap.servers).
+    filter_chains:
+    - filters:
+      - name: envoy.filters.network.kafka_broker
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.kafka_broker.v3.KafkaBroker
+          stat_prefix: exampleprefix2
+          id_based_broker_address_rewrite_spec: *kafka_rewrite_spec
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: tcp
+          cluster: broker2cluster
+  clusters:
+  - name: broker1cluster
+    connect_timeout: 0.25s
+    type: STRICT_DNS
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      cluster_name: broker1cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: broker1.example.org  # Kafka broker's host for broker 1.
+                port_value: 9092             # Kafka broker's port for broker 1.
+  - name: broker2cluster
+    connect_timeout: 0.25s
+    type: STRICT_DNS
+    lb_policy: ROUND_ROBIN
+    load_assignment:
+      cluster_name: broker2cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: broker2.example.org  # Kafka broker's host for broker 2.
+                port_value: 9092             # Kafka broker's port for broker 2.

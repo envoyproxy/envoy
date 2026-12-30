@@ -232,6 +232,8 @@ void MultiHealthChecker::onCheckerResult(uint8_t checker_index, HostSharedPtr ho
   const bool was_aggregate_failed = host->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC);
   const bool was_aggregate_degraded = host->healthFlagGet(Host::HealthFlag::DEGRADED_ACTIVE_HC);
   const bool was_aggregate_pending = host->healthFlagGet(Host::HealthFlag::PENDING_ACTIVE_HC);
+  const bool was_aggregate_excluded =
+      host->healthFlagGet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL);
 
   const bool now_aggregate_failed = state.fail_bits_ != 0;
   const bool now_aggregate_degraded = state.degraded_bits_ != 0;
@@ -278,10 +280,13 @@ void MultiHealthChecker::onCheckerResult(uint8_t checker_index, HostSharedPtr ho
     return;
   }
 
+  // The cluster only rebuilds its host sets on a change, so a change in exclusion is reported as
+  // one too, even when the host's health does not change.
   HealthTransition aggregate_transition = HealthTransition::Unchanged;
   if (was_aggregate_failed != now_aggregate_failed ||
       was_aggregate_degraded != now_aggregate_degraded ||
-      was_aggregate_pending != now_aggregate_pending) {
+      was_aggregate_pending != now_aggregate_pending ||
+      was_aggregate_excluded != now_aggregate_excluded) {
     aggregate_transition = HealthTransition::Changed;
   }
 

@@ -213,6 +213,8 @@ envoy_cc_library(
         ":grpc_mux_interface",
         ":subscription_factory_interface",
         ":subscription_interface",
+        ":xds_config_tracker_interface",
+        "//envoy/common:callback",
         "//envoy/common:optref_lib",
         "//envoy/common:pure_lib",
         "//envoy/stats:scope_interface",
@@ -223,5 +225,18 @@ envoy_cc_library(
         "@abseil-cpp//absl/strings",
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_cc_library(
+    name = "worker_config_update_notifier_interface",
+    hdrs = ["worker_config_update_notifier.h"],
+    deps = [
+        "//envoy/common:callback",
+        "//envoy/common:pure_lib",
+        "//source/common/common:assert_lib",
+        "//source/common/protobuf",
+        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/strings",
     ],
 )

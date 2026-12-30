@@ -11,11 +11,18 @@ envoy_package()
 envoy_cc_test(
     name = "filter_config_test",
     srcs = ["filter_config_test.cc"],
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         "//envoy/common:hashable_interface",
         "//source/common/formatter:formatter_extension_lib",
         "//source/common/router:string_accessor_lib",
+        "//source/common/stream_info:uuid_object_lib",
         "//source/extensions/filters/common/set_filter_state:filter_config_lib",
         "//source/server:generic_factory_context_lib",
         "//test/mocks/server:server_factory_context_mocks",

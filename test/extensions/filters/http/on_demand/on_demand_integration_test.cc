@@ -1,8 +1,11 @@
+#include <tuple>
+
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/core/v3/config_source.pb.h"
 #include "envoy/config/core/v3/grpc_service.pb.h"
 #include "envoy/config/route/v3/route.pb.h"
 #include "envoy/config/route/v3/scoped_route.pb.h"
+#include "envoy/extensions/access_loggers/file/v3/file.pb.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 
@@ -17,6 +20,7 @@
 #include "test/test_common/printers.h"
 #include "test/test_common/resources.h"
 
+#include "absl/synchronization/notification.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -24,7 +28,31 @@ namespace Envoy {
 namespace {
 
 using OnDemandScopedRdsIntegrationTest = ScopedRdsIntegrationTest;
+using testing::ContainsRegex;
+using testing::Eq;
 using testing::Ge;
+
+// Adds a file access log printing the discovery filter state (useAccessLog() needs an existing
+// HCM access log).
+void addDiscoveryAccessLog(ConfigHelper& config_helper, const std::string& path) {
+  config_helper.addConfigModifier(
+      [path](
+          envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+              hcm) {
+        envoy::extensions::access_loggers::file::v3::FileAccessLog file_log;
+        file_log.set_path(path);
+        file_log.mutable_log_format()->mutable_text_format_source()->set_inline_string(
+            "route=%FILTER_STATE(envoy.filters.http.on_demand.discovery:FIELD:route_status)% "
+            "host=%FILTER_STATE(envoy.filters.http.on_demand.discovery:FIELD:host)% "
+            "vhost=%FILTER_STATE(envoy.filters.http.on_demand.discovery:FIELD:vhost)% "
+            "cluster=%FILTER_STATE(envoy.filters.http.on_demand.discovery:FIELD:cluster)% "
+            "route_us=%FILTER_STATE(envoy.filters.http.on_demand.discovery:FIELD:route_discovery_"
+            "duration_us)%\n");
+        auto* access_log = hcm.add_access_log();
+        access_log->set_name("envoy.access_loggers.file");
+        std::ignore = access_log->mutable_typed_config()->PackFrom(file_log);
+      });
+}
 
 INSTANTIATE_TEST_SUITE_P(IpVersionsAndGrpcTypes, OnDemandScopedRdsIntegrationTest,
                          DELTA_SOTW_GRPC_CLIENT_INTEGRATION_PARAMS);
@@ -494,6 +522,8 @@ TEST_P(OnDemandVhdsIntegrationTest, RdsWithVirtualHostsVhdsVirtualHostAddUpdateR
 //  a Resource received in a DeltaDiscoveryResponse has name that matches the value used in the
 //  on-demand request
 TEST_P(OnDemandVhdsIntegrationTest, VhdsOnDemandUpdateWithResourceNameAsAlias) {
+  access_log_name_ = TestEnvironment::temporaryPath(TestUtility::uniqueFilename());
+  addDiscoveryAccessLog(config_helper_, access_log_name_);
   // RDS exchange with a non-empty virtual_hosts field
   useRdsWithVhosts();
 
@@ -529,7 +559,65 @@ TEST_P(OnDemandVhdsIntegrationTest, VhdsOnDemandUpdateWithResourceNameAsAlias) {
   response->waitForHeaders();
   EXPECT_EQ("200", response->headers().getStatusValue());
 
+  // The unknown host triggered an on-demand route discovery that found the virtual host.
+  test_server_->waitForCounter("http.config_test.on_demand.route_discovery_requested", Ge(1));
+  test_server_->waitForCounter("http.config_test.on_demand.route_discovery_found", Ge(1));
+  EXPECT_EQ(0,
+            test_server_->counter("http.config_test.on_demand.route_discovery_not_found")->value());
+  EXPECT_EQ(0, test_server_->gauge("http.config_test.on_demand.route_discovery_pending")->value());
+
   cleanupUpstreamAndDownstream();
+
+  // Requests that did not wait log "-"; the third one shows what was discovered.
+  const std::vector<std::string> entries = waitForAccessLogEntries(access_log_name_, nullptr, 3);
+  EXPECT_EQ("route=- host=- vhost=- cluster=- route_us=-", entries[0]);
+  EXPECT_EQ("route=- host=- vhost=- cluster=- route_us=-", entries[1]);
+  EXPECT_THAT(entries[2], ContainsRegex("^route=found host=vhost_1 vhost=my_route/vhost_1 "
+                                        "cluster=- route_us=[0-9]+$"));
+}
+
+// tests a scenario when:
+//  - Upstream makes a request to an unknown host
+//  - the management server never answers the discovery request
+//  - the client goes away while the request waits
+// The discovery counts as cancelled, and the access log (run before onDestroy()) shows it.
+TEST_P(OnDemandVhdsIntegrationTest, VhdsOnDemandUpdateCancelledWhenTheClientGoesAway) {
+  access_log_name_ = TestEnvironment::temporaryPath(TestUtility::uniqueFilename());
+  addDiscoveryAccessLog(config_helper_, access_log_name_);
+  useRdsWithVhosts();
+
+  testRouterHeaderOnlyRequestAndResponse(nullptr, 1);
+  cleanupUpstreamAndDownstream();
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+
+  testRouterHeaderOnlyRequestAndResponse(nullptr, 1, "/rdsone", "vhost.rds.first");
+  cleanupUpstreamAndDownstream();
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                 {":path", "/"},
+                                                 {":scheme", "http"},
+                                                 {":authority", "vhost_1"},
+                                                 {"x-lyft-user-id", "123"}};
+  // The decoder must outlive the close below, which resets the request it belongs to.
+  IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(request_headers);
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost,
+                                           {vhdsRequestResourceName("vhost_1")}, {},
+                                           vhds_stream_.get()));
+  test_server_->waitForGauge("http.config_test.on_demand.route_discovery_pending", Eq(1));
+
+  // No answer: the client goes away instead.
+  codec_client_->close();
+
+  test_server_->waitForCounter("http.config_test.on_demand.route_discovery_cancelled", Eq(1));
+  test_server_->waitForGauge("http.config_test.on_demand.route_discovery_pending", Eq(0));
+  EXPECT_EQ(0, test_server_->counter("http.config_test.on_demand.route_discovery_found")->value());
+  EXPECT_EQ(0,
+            test_server_->counter("http.config_test.on_demand.route_discovery_not_found")->value());
+
+  const std::vector<std::string> entries = waitForAccessLogEntries(access_log_name_, nullptr, 3);
+  EXPECT_EQ("route=cancelled host=vhost_1 vhost=- cluster=- route_us=-", entries[2]);
 }
 
 // tests a scenario when:
@@ -570,6 +658,11 @@ TEST_P(OnDemandVhdsIntegrationTest, VhdsOnDemandUpdateFailToResolveTheAlias) {
 
   response->waitForHeaders();
   EXPECT_EQ("404", response->headers().getStatusValue());
+
+  // The discovery completed, but the virtual host did not become available.
+  test_server_->waitForCounter("http.config_test.on_demand.route_discovery_not_found", Ge(1));
+  EXPECT_EQ(0, test_server_->counter("http.config_test.on_demand.route_discovery_found")->value());
+  EXPECT_EQ(0, test_server_->gauge("http.config_test.on_demand.route_discovery_pending")->value());
 
   // Consume the ack of the resolution failure, so that the wire is known to be empty afterwards.
   EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
@@ -923,6 +1016,51 @@ TEST_P(OnDemandVhdsIntegrationTest, VhdsTwoOnDemandVirtualHostsRouteResponses) {
   }
 }
 
+TEST_P(OnDemandVhdsIntegrationTest, VhdsOnDemandUpdateWithTrailersOnly) {
+  testRouterHeaderOnlyRequestAndResponse(nullptr, 1);
+  cleanupUpstreamAndDownstream();
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "POST"},
+                                                 {":path", "/"},
+                                                 {":scheme", "http"},
+                                                 {":authority", "vhost.first"},
+                                                 {"x-lyft-user-id", "123"}};
+  auto encoder_decoder = codec_client_->startRequest(request_headers);
+  Http::RequestEncoder& encoder = encoder_decoder.first;
+  IntegrationStreamDecoderPtr response = std::move(encoder_decoder.second);
+  test_server_->waitForGauge("http.config_test.on_demand.route_discovery_pending", Eq(1));
+
+  // Send trailers without body data while route discovery is paused in StopIteration.
+  Http::TestRequestTrailerMapImpl request_trailers{{"x-trailer", "trailer-value"}};
+  codec_client_->sendTrailers(encoder, request_trailers);
+  test_server_->waitForWorkerThreads();
+
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost,
+                                           {vhdsRequestResourceName("vhost.first")}, {},
+                                           vhds_stream_.get()));
+  sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+      Config::TestTypeUrl::get().VirtualHost, {buildVirtualHost2()}, {}, "2", vhds_stream_.get(),
+      {"my_route/vhost.first"});
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                           vhds_stream_.get()));
+
+  waitForNextUpstreamRequest(1);
+  EXPECT_TRUE(upstream_request_->complete());
+  EXPECT_EQ("", upstream_request_->body().toString());
+  ASSERT_NE(nullptr, upstream_request_->trailers());
+  EXPECT_EQ("trailer-value", upstream_request_->trailers()
+                                 ->get(Http::LowerCaseString("x-trailer"))[0]
+                                 ->value()
+                                 .getStringView());
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  cleanupUpstreamAndDownstream();
+}
+
 // Test class for VHDS on-demand updates with request bodies
 class OnDemandVhdsWithBodyIntegrationTest
     : public testing::TestWithParam<std::tuple<HttpProtocolTestParams, VhdsIntegrationTestParam>>,
@@ -1038,10 +1176,11 @@ routes:
       std::ignore = config_blob->PackFrom(hcm_config);
     });
 
+    // The listener warms on the route configuration's xDS init targets (RDS, then VHDS), which
+    // are served below by this thread. Waiting for the listener before serving them only returns
+    // once the initial_fetch_timeout (15s) gives up on each of them.
+    defer_listener_finalization_ = true;
     HttpIntegrationTest::initialize();
-
-    test_server_->waitUntilListenersReady();
-    registerTestServerPorts({"http"});
 
     // Set up xDS connection (xds_cluster is the second cluster, so it maps to fake_upstreams_[1])
     auto result = fake_upstreams_[1]->waitForHttpConnection(*dispatcher_, xds_connection_);
@@ -1074,6 +1213,17 @@ routes:
 
     EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
                                              vhds_stream_.get()));
+
+    // Deliver the initial VHDS response the route configuration is warming on, then wait for the
+    // listener to finish warming and the workers to start serving it.
+    sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+        Config::TestTypeUrl::get().VirtualHost,
+        {buildVirtualHost("my_route/vhost_0", "vhost.first")}, {}, "1", vhds_stream_.get());
+    EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                             vhds_stream_.get()));
+    test_server_->waitUntilListenersReady();
+    test_server_->waitForGauge("listener_manager.workers_started", testing::Eq(1));
+    registerTestServerPorts({"http"});
   }
 
   FakeStreamPtr vhds_stream_;
@@ -1144,6 +1294,213 @@ TEST_P(OnDemandVhdsWithBodyIntegrationTest, VhdsOnDemandUpdateWithBody) {
   EXPECT_EQ("200", response->headers().getStatusValue());
 
   cleanupUpstreamAndDownstream();
+}
+
+class OnDemandVhdsWaitForWarmOnInitFalseIntegrationTest : public VhdsIntegrationTest {
+public:
+  const envoy::config::route::v3::RouteConfiguration rdsConfig() const override {
+    envoy::config::route::v3::RouteConfiguration config = VhdsIntegrationTest::rdsConfig();
+    config.mutable_vhds()->mutable_wait_for_warm_on_init()->set_value(false);
+    return config;
+  }
+
+  void prependOnDemandFilter(const std::string& filter_yaml) {
+    config_helper_.prependFilter(filter_yaml);
+  }
+
+  void initialize() override {
+    prependOnDemandFilter(R"EOF(
+    name: envoy.filters.http.on_demand
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.on_demand.v3.OnDemand
+    )EOF");
+    initializeUpToInitialVhdsRequest();
+    waitForListenerToServe();
+  }
+
+  void waitForMainThreadDispatcher() {
+    absl::Notification done;
+    test_server_->server().dispatcher().post([&done]() { done.Notify(); });
+    done.WaitForNotification();
+  }
+
+  std::string vhdsUpdateAttemptStatName() const {
+    return routeConfigType() == RouteConfigType::Rds
+               ? "http.config_test.rds.vhds.my_route.update_attempt"
+               : "vhds.my_route.update_attempt";
+  }
+
+  void expectVhdsSubscribeAndAck(const std::string& expected_resource_name) {
+    envoy::service::discovery::v3::DeltaDiscoveryRequest first;
+    ASSERT_TRUE(vhds_stream_->waitForGrpcMessage(*dispatcher_, first));
+    EXPECT_EQ(Config::TestTypeUrl::get().VirtualHost, first.type_url());
+    EXPECT_TRUE(first.resource_names_unsubscribe().empty());
+
+    const std::set<std::string> subscribed(first.resource_names_subscribe().begin(),
+                                           first.resource_names_subscribe().end());
+    if (subscribed.empty()) {
+      EXPECT_FALSE(first.response_nonce().empty());
+      EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost,
+                                               {expected_resource_name}, {}, vhds_stream_.get()));
+    } else {
+      EXPECT_THAT(subscribed, testing::ElementsAre(expected_resource_name));
+      if (first.response_nonce().empty()) {
+        EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                                 vhds_stream_.get()));
+      }
+    }
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, OnDemandVhdsWaitForWarmOnInitFalseIntegrationTest,
+                         VHDS_INTEGRATION_PARAMS, vhdsTestParamsToString);
+
+TEST_P(OnDemandVhdsWaitForWarmOnInitFalseIntegrationTest,
+       LatchedRequestFallsThroughToOnDemandAfterUnmatchedInitialWildcard) {
+  initialize();
+
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                 {":path", "/"},
+                                                 {":scheme", "http"},
+                                                 {":authority", "vhost.first"},
+                                                 {"x-lyft-user-id", "123"}};
+  IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(request_headers);
+
+  test_server_->waitForGauge("http.config_test.on_demand.route_discovery_pending", Eq(1));
+  waitForMainThreadDispatcher();
+  EXPECT_EQ(1, test_server_->counter(vhdsUpdateAttemptStatName())->value());
+
+  // Initial wildcard response delivers an unrelated vhost, so vhost.first falls through to
+  // per-domain on-demand VHDS discovery.
+  sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+      Config::TestTypeUrl::get().VirtualHost, {buildVirtualHost()}, {}, "1", vhds_stream_.get());
+  expectVhdsSubscribeAndAck(vhdsRequestResourceName("vhost.first"));
+
+  sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+      Config::TestTypeUrl::get().VirtualHost, {buildVirtualHost2()}, {}, "2", vhds_stream_.get(),
+      {"my_route/vhost.first"});
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                           vhds_stream_.get()));
+
+  waitForNextUpstreamRequest(1);
+  EXPECT_TRUE(upstream_request_->complete());
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(0, test_server_->gauge("http.config_test.on_demand.route_discovery_pending")->value());
+  EXPECT_EQ(1, test_server_->counter("http.config_test.on_demand.route_discovery_found")->value());
+
+  cleanupUpstreamAndDownstream();
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+}
+
+class OnDemandVhdsWaitForWarmOnInitFalseOdCdsIntegrationTest
+    : public OnDemandVhdsWaitForWarmOnInitFalseIntegrationTest {
+public:
+  void initialize() override {
+    prependOnDemandFilter(R"EOF(
+    name: envoy.filters.http.on_demand
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.on_demand.v3.OnDemand
+      odcds:
+        source:
+          api_config_source:
+            api_type: DELTA_GRPC
+            grpc_services:
+              envoy_grpc:
+                cluster_name: xds_cluster
+        timeout: "2.5s"
+    )EOF");
+    initializeUpToInitialVhdsRequest();
+    dynamic_cluster_upstream_idx_ = fake_upstreams_.size();
+    addFakeUpstream(Http::CodecType::HTTP2);
+    dynamic_cluster_ = ConfigHelper::buildStaticCluster(
+        "dynamic_cluster",
+        fake_upstreams_[dynamic_cluster_upstream_idx_]->localAddress()->ip()->port(),
+        Network::Test::getLoopbackAddressString(ipVersion()));
+    waitForListenerToServe();
+  }
+
+  FakeStreamPtr odcds_stream_;
+  std::size_t dynamic_cluster_upstream_idx_{0};
+  envoy::config::cluster::v3::Cluster dynamic_cluster_;
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsClientType,
+                         OnDemandVhdsWaitForWarmOnInitFalseOdCdsIntegrationTest,
+                         VHDS_INTEGRATION_PARAMS, vhdsTestParamsToString);
+
+TEST_P(OnDemandVhdsWaitForWarmOnInitFalseOdCdsIntegrationTest,
+       LatchedRequestResolvedByInitialWildcardWithFallbackAndOdCds) {
+  initialize();
+
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                 {":path", "/"},
+                                                 {":scheme", "http"},
+                                                 {":authority", "odcds.example.com"},
+                                                 {"x-lyft-user-id", "123"}};
+  IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(request_headers);
+
+  test_server_->waitForGauge("http.config_test.on_demand.route_discovery_pending", Eq(1));
+  waitForMainThreadDispatcher();
+  EXPECT_EQ(1, test_server_->counter(vhdsUpdateAttemptStatName())->value());
+
+  // Initial wildcard response delivers both a vhost targeting an undiscovered cluster and a
+  // catch-all '*' fallback vhost without triggering per-domain VHDS requests.
+  const auto vhost = TestUtility::parseYaml<envoy::config::route::v3::VirtualHost>(R"EOF(
+name: my_route/odcds_vhost
+domains: ["odcds.example.com"]
+routes:
+- match: { prefix: "/" }
+  route: { cluster: "dynamic_cluster" }
+)EOF");
+  sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+      Config::TestTypeUrl::get().VirtualHost,
+      {vhost, TestUtility::parseYaml<envoy::config::route::v3::VirtualHost>(
+                  virtualHostYaml("my_route/fallback_vhost", "\"*\""))},
+      {}, "1", vhds_stream_.get());
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                           vhds_stream_.get()));
+
+  test_server_->waitForCounter("http.config_test.on_demand.route_discovery_found", Eq(1));
+  test_server_->waitForGauge("http.config_test.on_demand.cluster_discovery_pending", Eq(1));
+  EXPECT_EQ(1,
+            test_server_->counter("http.config_test.on_demand.route_discovery_requested")->value());
+  EXPECT_EQ(2, test_server_->counter(vhdsUpdateAttemptStatName())->value());
+
+  AssertionResult result = xds_connection_->waitForNewStream(*dispatcher_, odcds_stream_);
+  RELEASE_ASSERT(result, result.message());
+  odcds_stream_->startGrpcStream();
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().Cluster, {"dynamic_cluster"},
+                                           {}, odcds_stream_.get()));
+  sendDeltaDiscoveryResponse<envoy::config::cluster::v3::Cluster>(
+      Config::TestTypeUrl::get().Cluster, {dynamic_cluster_}, {}, "1", odcds_stream_.get());
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().Cluster, {}, {},
+                                           odcds_stream_.get()));
+
+  waitForNextUpstreamRequest(dynamic_cluster_upstream_idx_);
+  EXPECT_TRUE(upstream_request_->complete());
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(
+      1, test_server_->counter("http.config_test.on_demand.cluster_discovery_available")->value());
+
+  cleanupUpstreamAndDownstream();
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+
+  // Subsequent requests for arbitrary unmatched domains match the catch-all '*' vhost immediately
+  // without issuing any on-demand discovery or VHDS requests.
+  testRouterHeaderOnlyRequestAndResponse(nullptr, 1, "/", "arbitrary.unmatched.example.com");
+  EXPECT_EQ(1,
+            test_server_->counter("http.config_test.on_demand.route_discovery_requested")->value());
+  EXPECT_EQ(2, test_server_->counter(vhdsUpdateAttemptStatName())->value());
+  cleanupUpstreamAndDownstream();
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
 }
 
 } // namespace

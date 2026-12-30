@@ -17,11 +17,21 @@ envoy_extension_cc_test(
     name = "scope_provider_singleton_test",
     srcs = ["scope_provider_singleton_test.cc"],
     extension_names = ["envoy.access_loggers.stats"],
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
+        "//source/common/common:lock_guard_lib",
+        "//source/common/stats:isolated_store_lib",
         "//source/common/stats:symbol_table_lib",
         "//source/extensions/access_loggers/stats:scope_provider_singleton_lib",
         "//test/mocks/server:factory_context_mocks",
         "//test/mocks/stats:stats_mocks",
+        "//test/test_common:thread_factory_for_test_lib",
         "//test/test_common:utility_lib",
     ],
 )
@@ -30,6 +40,13 @@ envoy_extension_cc_test(
     name = "stats_test",
     srcs = ["stats_test.cc"],
     extension_names = ["envoy.access_loggers.stats"],
+    rbe_pool = {
+        "default": {"build": "linux_x64_small"},
+        "coverage": {
+            "build": "linux_x64_small",
+            "link": "linux_x64_small",
+        },
+    },
     deps = [
         "//source/common/formatter:stream_info_formatter_extension_lib",
         "//source/common/stats:allocator_lib",
@@ -56,15 +73,27 @@ envoy_extension_cc_test(
     size = "large",
     srcs = ["integration_test.cc"],
     extension_names = ["envoy.access_loggers.stats"],
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {
+        "gcc": {"build": "linux_x64_small"},
+        "openssl": {"link": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_large"},
+        "tsan": {"link": "linux_x64_small"},
+    },
     deps = [
         "//source/extensions/access_loggers/stats:config",
         "//source/extensions/filters/network/tcp_proxy:config",
+        "//source/extensions/listener_managers/validation_listener_manager:validation_listener_manager_lib",
         "//source/extensions/matching/actions/transform_stat:config",
+        "//source/server/config_validation:server_lib",
         "//test/integration:ads_integration_lib",
         "//test/integration:http_integration_lib",
+        "//test/mocks/server:options_mocks",
+        "//test/test_common:environment_lib",
+        "//test/test_common:file_system_for_test_lib",
         "//test/test_common:status_utility_lib",
+        "//test/test_common:thread_factory_for_test_lib",
         "//test/test_common:utility_lib",
+        "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
     ],
 )
@@ -75,7 +104,7 @@ envoy_extension_cc_benchmark_binary(
         "stats_speed_test.cc",
     ],
     extension_names = ["envoy.access_loggers.stats"],
-    rbe_pool = "linux_x64_small",
+    rbe_pool = {"build": "linux_x64_small"},
     deps = [
         "//source/common/stats:thread_local_store_lib",
         "//source/extensions/access_loggers/stats:stats_lib",

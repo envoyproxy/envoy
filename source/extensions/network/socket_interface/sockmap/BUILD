@@ -36,8 +36,11 @@ envoy_cc_library(
     target_compatible_with = ["@platforms//os:linux"],
     deps = [
         "//envoy/network:address_interface",
+        "//source/common/common:fmt_lib",
         "//source/common/common:logger_lib",
         "//source/common/common:utility_lib",
+        "@abseil-cpp//absl/status",
+        "@abseil-cpp//absl/strings",
     ] + select({
         "//bazel:sockmap_enabled": ["//bazel/deps:libbpf"],
         "//conditions:default": [],

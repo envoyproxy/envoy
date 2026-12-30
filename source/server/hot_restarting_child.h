@@ -42,12 +42,18 @@ public:
                           std::shared_ptr<Network::UdpListenerConfig> listener_config);
 
   private:
+    using WeakForwardEntry = std::pair<Network::Address::InstanceConstSharedPtr,
+                                       std::weak_ptr<Network::UdpListenerConfig>>;
+    using ListenerMap = absl::flat_hash_map<std::string, WeakForwardEntry>;
+
     // Builds the map key for an address string within a network namespace.
     static std::string key(absl::string_view network_namespace, absl::string_view address);
+    // Finds the entry for the key, erasing it if its config is gone.
+    ListenerMap::iterator findListener(const std::string& map_key);
 
     // Map keyed on network namespace and address as a string, because
     // Network::Address::Instance isn't hashable.
-    absl::flat_hash_map<std::string, ForwardEntry> listener_map_;
+    ListenerMap listener_map_;
   };
 
   HotRestartingChild(int base_id, int restart_epoch, const std::string& socket_path,
@@ -70,6 +76,7 @@ public:
   bool parentStopAcceptingRequested() const { return parent_stop_accepting_requested_.load(); }
   std::optional<HotRestart::AdminShutdownResponse> sendParentAdminShutdownRequest();
   void sendParentTerminateRequest();
+  std::optional<bool> parentReadyToTerminate();
   void mergeParentStats(Stats::Store& stats_store,
                         const envoy::HotRestartMessage::Reply::Stats& stats_proto);
 
@@ -113,6 +120,8 @@ private:
   bool parent_terminated_;
   // Set once the parent failed to answer a request in time; see onParentUnreachable().
   bool parent_unresponsive_{false};
+  // Set once the parent did not recognize a drain status request, as parents that predate it do.
+  bool parent_lacks_drain_status_{false};
   std::chrono::milliseconds parent_reply_timeout_{PARENT_REPLY_TIMEOUT};
   std::chrono::milliseconds parent_probe_interval_{PARENT_PROBE_INTERVAL};
   // The main dispatcher's time source, set by initialize(); waitForParentReply() measures with it.

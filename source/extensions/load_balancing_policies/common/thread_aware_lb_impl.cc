@@ -1,5 +1,6 @@
 #include "source/extensions/load_balancing_policies/common/thread_aware_lb_impl.h"
 
+#include <limits>
 #include <memory>
 #include <random>
 
@@ -18,19 +19,26 @@ namespace {
 void normalizeHostWeights(const HostVector& hosts, double normalized_locality_weight,
                           NormalizedHostWeightVector& normalized_host_weights,
                           double& min_normalized_weight, double& max_normalized_weight) {
-  // sum should be at most uint32_t max value, so we can validate it by accumulating into unit64_t
-  // and making sure there was no overflow
-  uint64_t sum = 0;
+  // Regular (non-PENDING_DYNAMIC_REMOVAL) host weights must sum to at most uint32_t max value for
+  // validated endpoints. Hosts temporarily retained with PENDING_DYNAMIC_REMOVAL are excluded from
+  // this validation sum so their retained weights do not trigger a false ENVOY_BUG alongside newly
+  // added endpoints, while all hosts contribute to total_sum for weight normalization.
+  uint64_t total_sum = 0;
+  uint64_t regular_sum = 0;
   for (const auto& host : hosts) {
-    sum += host->weight();
-    if (sum > std::numeric_limits<uint32_t>::max()) {
-      IS_ENVOY_BUG("weights should have been previously validated in validateEndpoints()");
-      return;
+    const uint32_t weight = host->weight();
+    total_sum += weight;
+    if (!host->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL)) {
+      regular_sum += weight;
+      if (regular_sum > std::numeric_limits<uint32_t>::max()) {
+        IS_ENVOY_BUG("weights should have been previously validated in validateEndpoints()");
+        return;
+      }
     }
   }
 
   for (const auto& host : hosts) {
-    const double weight = host->weight() * normalized_locality_weight / sum;
+    const double weight = host->weight() * normalized_locality_weight / total_sum;
     normalized_host_weights.push_back({host, weight});
     min_normalized_weight = std::min(min_normalized_weight, weight);
     max_normalized_weight = std::max(max_normalized_weight, weight);

@@ -1,0 +1,21 @@
+static_resources:
+  clusters:
+  - name: service
+    connect_timeout: 0.25s
+    health_checks:
+    - timeout: 1s
+      interval: 5s
+      unhealthy_threshold: 3
+      healthy_threshold: 2
+      tcp_health_check:
+        send: {text: '0101'}
+        receive: [{text: '02'}, {text: '03'}]
+    load_assignment:
+      cluster_name: service
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 8080

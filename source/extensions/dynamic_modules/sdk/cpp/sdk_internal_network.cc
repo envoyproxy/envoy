@@ -136,6 +136,8 @@ public:
       : host_plugin_ptr_(host_plugin_ptr), read_buffer_(host_plugin_ptr),
         write_buffer_(host_plugin_ptr) {}
 
+  ~NetworkFilterHandleImpl() override { scheduler_.closeAndDestroy(plugin_); }
+
   NetworkBuffer& readBuffer() override { return read_buffer_; }
   NetworkBuffer& writeBuffer() override { return write_buffer_; }
 
@@ -497,12 +499,21 @@ public:
     return envoy_dynamic_module_callback_network_filter_above_high_watermark(host_plugin_ptr_);
   }
 
-  std::shared_ptr<Scheduler> getScheduler() override {
-    if (!scheduler_) {
-      scheduler_ = std::make_shared<NetworkSchedulerImpl>(host_plugin_ptr_);
+  std::optional<uint64_t> getConnectionWriteBufferLength() override {
+    uint64_t length = 0;
+    if (!envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+            host_plugin_ptr_, &length)) {
+      return std::nullopt;
     }
-    return scheduler_;
+    return length;
   }
+
+  bool enableWriteBufferDrainedEvents() override {
+    return envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
+        host_plugin_ptr_);
+  }
+
+  std::shared_ptr<Scheduler> getScheduler() override { return scheduler_.get(host_plugin_ptr_); }
 
   uint32_t getWorkerIndex() override {
     return envoy_dynamic_module_callback_network_filter_get_worker_index(host_plugin_ptr_);
@@ -524,7 +535,7 @@ public:
 
   std::unique_ptr<NetworkFilter> plugin_;
   std::map<uint64_t, HttpCalloutCallback*> callout_callbacks_;
-  std::shared_ptr<NetworkSchedulerImpl> scheduler_;
+  LazyScheduler<NetworkSchedulerImpl> scheduler_;
 
 private:
   using AddressGetter = bool (*)(envoy_dynamic_module_type_network_filter_envoy_ptr,
@@ -602,11 +613,11 @@ public:
     return {metric_id, result};
   }
 
-  std::shared_ptr<Scheduler> getScheduler() override {
-    if (!scheduler_) {
-      scheduler_ = std::make_shared<NetworkConfigSchedulerImpl>(host_config_ptr_);
-    }
-    return scheduler_;
+  std::shared_ptr<Scheduler> getScheduler() override { return scheduler_.get(host_config_ptr_); }
+
+  std::unique_ptr<LoadShedPoint> getLoadShedPoint(std::string_view name) override {
+    return newLoadShedPoint(envoy_dynamic_module_callback_network_filter_config_get_load_shed_point(
+        host_config_ptr_, envoy_dynamic_module_type_module_buffer{name.data(), name.size()}));
   }
 
   bool logEnabled(LogLevel level) override {
@@ -623,13 +634,15 @@ public:
         location.line());
   }
 
-  std::shared_ptr<NetworkConfigSchedulerImpl> scheduler_;
+  LazyScheduler<NetworkConfigSchedulerImpl> scheduler_;
 
 private:
   envoy_dynamic_module_type_network_filter_config_envoy_ptr host_config_ptr_;
 };
 
 struct NetworkFilterFactoryWrapper {
+  ~NetworkFilterFactoryWrapper() { config_handle_->scheduler_.closeAndDestroy(factory_); }
+
   std::unique_ptr<NetworkFilterConfigHandleImpl> config_handle_;
   std::unique_ptr<NetworkFilterFactory> factory_;
 };
@@ -674,14 +687,15 @@ envoy_dynamic_module_on_network_filter_config_new(
 void envoy_dynamic_module_on_network_filter_config_destroy(
     envoy_dynamic_module_type_network_filter_config_module_ptr filter_config_ptr) {
   failClosedVoid("envoy_dynamic_module_on_network_filter_config_destroy", [&]() {
-    auto* factory_wrapper = unwrapPointer<NetworkFilterFactoryWrapper>(filter_config_ptr);
+    // Owned before the module runs, so that the wrapper is freed even if onDestroy throws.
+    std::unique_ptr<NetworkFilterFactoryWrapper> factory_wrapper(
+        unwrapPointer<NetworkFilterFactoryWrapper>(filter_config_ptr));
     if (factory_wrapper == nullptr) {
       return;
     }
     if (factory_wrapper->factory_) {
       factory_wrapper->factory_->onDestroy();
     }
-    delete factory_wrapper;
   });
 }
 
@@ -778,12 +792,13 @@ void envoy_dynamic_module_on_network_filter_event(
 void envoy_dynamic_module_on_network_filter_destroy(
     envoy_dynamic_module_type_network_filter_module_ptr filter_module_ptr) {
   failClosedVoid("envoy_dynamic_module_on_network_filter_destroy", [&]() {
-    auto* plugin_handle = unwrapPointer<NetworkFilterHandleImpl>(filter_module_ptr);
+    // Owned before the module runs, so that the handle is freed even if onDestroy throws.
+    std::unique_ptr<NetworkFilterHandleImpl> plugin_handle(
+        unwrapPointer<NetworkFilterHandleImpl>(filter_module_ptr));
     if (plugin_handle == nullptr) {
       return;
     }
     plugin_handle->plugin_->onDestroy();
-    delete plugin_handle;
   });
 }
 
@@ -819,10 +834,10 @@ void envoy_dynamic_module_on_network_filter_scheduled(
   failClosedVoid("envoy_dynamic_module_on_network_filter_scheduled", [&]() {
     static_cast<void>(filter_envoy_ptr);
     auto* plugin_handle = unwrapPointer<NetworkFilterHandleImpl>(filter_module_ptr);
-    if (!plugin_handle || !plugin_handle->scheduler_) {
+    if (!plugin_handle) {
       return;
     }
-    plugin_handle->scheduler_->onScheduled(event_id);
+    plugin_handle->scheduler_.onScheduled(event_id);
   });
 }
 
@@ -831,11 +846,10 @@ void envoy_dynamic_module_on_network_filter_config_scheduled(
     uint64_t event_id) {
   failClosedVoid("envoy_dynamic_module_on_network_filter_config_scheduled", [&]() {
     auto* factory_wrapper = unwrapPointer<NetworkFilterFactoryWrapper>(filter_config_ptr);
-    if (factory_wrapper == nullptr || factory_wrapper->config_handle_ == nullptr ||
-        factory_wrapper->config_handle_->scheduler_ == nullptr) {
+    if (factory_wrapper == nullptr || factory_wrapper->config_handle_ == nullptr) {
       return;
     }
-    factory_wrapper->config_handle_->scheduler_->onScheduled(event_id);
+    factory_wrapper->config_handle_->scheduler_.onScheduled(event_id);
   });
 }
 
@@ -862,6 +876,19 @@ void envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
       return;
     }
     plugin_handle->plugin_->onBelowWriteBufferLowWatermark();
+  });
+}
+
+void envoy_dynamic_module_on_network_filter_write_buffer_drained(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_network_filter_module_ptr filter_module_ptr) {
+  failClosedVoid("envoy_dynamic_module_on_network_filter_write_buffer_drained", [&]() {
+    static_cast<void>(filter_envoy_ptr);
+    auto* plugin_handle = unwrapPointer<NetworkFilterHandleImpl>(filter_module_ptr);
+    if (!plugin_handle) {
+      return;
+    }
+    plugin_handle->plugin_->onWriteBufferDrained();
   });
 }
 

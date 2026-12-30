@@ -15,7 +15,7 @@ for more details on the filter's implementation.
 .. warning::
   The Envoy Golang filter is designed to be run with the ``GODEBUG=cgocheck=0`` environment variable set.
 
-  This disables the `cgo <https://go.dev/doc/articles/c_go_cgo>`_ pointer check.
+  This disables the `cgo <https://pkg.go.dev/cmd/cgo#hdr-Passing_pointers>`_ pointer check.
 
   Failure to set this environment variable will cause Envoy to crash!
 
@@ -54,10 +54,9 @@ Configuration
 
 A prebuilt Golang network filter  ``my_plugin.so`` might be configured as follows:
 
-.. literalinclude:: /_configs/go/network.yaml
-   :language: yaml
-   :linenos:
-   :lines: 11-21
-   :lineno-start: 10
-   :emphasize-lines: 2-11
-   :caption: :download:`golang.yaml </_configs/go/network.yaml>`
+.. yamlinclude:: /_configs/go/network.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.golang]
+   :emphasize: typed_config

@@ -1,10 +1,14 @@
 #include "envoy/admin/v3/config_dump.pb.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
+#include "envoy/config/route/v3/route.pb.h"
 #include "envoy/extensions/filters/network/http_connection_manager/v3/http_connection_manager.pb.h"
+#include "envoy/extensions/transport_sockets/tls/v3/tls.pb.h"
+#include "envoy/service/discovery/v3/discovery.pb.h"
 #include "envoy/service/runtime/v3/rtds.pb.h"
 #include "envoy/service/secret/v3/sds.pb.h"
 
 #include "source/common/buffer/buffer_impl.h"
+#include "source/common/protobuf/utility.h"
 
 #include "test/common/grpc/grpc_client_integration.h"
 #include "test/integration/filters/test_listener_filter.h"
@@ -61,6 +65,112 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, XdsIntegrationTest,
 
 TEST_P(XdsIntegrationTest, RouterRequestAndResponseWithBodyNoBuffer) {
   testRouterRequestAndResponseWithBody(1024, 512, false);
+}
+
+// Filesystem RDS updates with several workers. config_reload_worker_complete is incremented once
+// every worker has installed an update, which is later than config_reload. New streams on any
+// worker must be routed using the update from then on.
+class RdsWorkerUpdateIntegrationTest : public testing::TestWithParam<Network::Address::IpVersion>,
+                                       public HttpIntegrationTest {
+public:
+  RdsWorkerUpdateIntegrationTest()
+      : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam()),
+        rds_path_(TestEnvironment::temporaryPath("rds_worker_update.json")) {
+    concurrency_ = 4;
+    config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      bootstrap.mutable_static_resources()
+          ->mutable_listeners(0)
+          ->mutable_connection_balance_config()
+          ->mutable_exact_balance();
+    });
+    config_helper_.addConfigModifier(
+        [this](
+            envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+                hcm) {
+          auto* rds = hcm.mutable_rds();
+          rds->set_route_config_name(RouteConfigName);
+          auto* config_source = rds->mutable_config_source();
+          config_source->set_resource_api_version(envoy::config::core::v3::ApiVersion::V3);
+          config_source->mutable_path_config_source()->set_path(rds_path_);
+        });
+  }
+
+  void initialize() override {
+    writeRoute("initial");
+    HttpIntegrationTest::initialize();
+  }
+
+  // Atomically replaces the RDS file with a route configuration that responds with the version in
+  // a header. Every version therefore has a different route configuration hash.
+  void writeRoute(absl::string_view version) {
+    envoy::config::route::v3::RouteConfiguration route_config;
+    route_config.set_name(RouteConfigName);
+    auto* virtual_host = route_config.add_virtual_hosts();
+    virtual_host->set_name("all");
+    virtual_host->add_domains("*");
+    auto* route = virtual_host->add_routes();
+    route->mutable_match()->set_prefix("/");
+    route->mutable_direct_response()->set_status(200);
+    auto* version_header = route->add_response_headers_to_add();
+    version_header->mutable_header()->set_key(VersionHeader);
+    version_header->mutable_header()->set_value(version);
+
+    envoy::service::discovery::v3::DiscoveryResponse response;
+    response.set_version_info(version);
+    std::ignore = response.add_resources()->PackFrom(route_config);
+    const std::string path = TestEnvironment::writeStringToFileForTest(
+        TestUtility::uniqueFilename("rds_worker_update"),
+        MessageUtil::getJsonStringFromMessageOrError(response));
+    TestEnvironment::renameFile(path, rds_path_);
+  }
+
+  void expectRoute(IntegrationCodecClient& client, absl::string_view version) {
+    auto response = client.makeHeaderOnlyRequest(default_request_headers_);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    const auto values = response->headers().get(Http::LowerCaseString(VersionHeader));
+    ASSERT_EQ(1, values.size());
+    EXPECT_EQ(version, values[0]->value().getStringView());
+  }
+
+  static constexpr absl::string_view RouteConfigName = "worker_routes";
+  static constexpr absl::string_view VersionHeader = "x-rds-version";
+  static constexpr absl::string_view StatPrefix = "http.config_test.rds.worker_routes.";
+  const std::string rds_path_;
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersions, RdsWorkerUpdateIntegrationTest,
+                         testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                         TestUtility::ipTestParamsToString);
+
+TEST_P(RdsWorkerUpdateIntegrationTest, UpdatesAreRoutedOnceInstalledOnAllWorkers) {
+  initialize();
+  test_server_->waitForCounter(absl::StrCat(StatPrefix, "config_reload_worker_complete"), Eq(1));
+  std::vector<IntegrationCodecClientPtr> clients;
+  for (uint32_t i = 0; i < concurrency_; ++i) {
+    clients.push_back(makeHttpConnection(lookupPort("http")));
+    expectRoute(*clients.back(), "initial");
+  }
+  const std::string listener_address =
+      GetParam() == Network::Address::IpVersion::v4 ? "127.0.0.1_0" : "[__1]_0";
+  for (uint32_t i = 0; i < concurrency_; ++i) {
+    test_server_->waitForGauge(
+        absl::StrCat("listener.", listener_address, ".worker_", i, ".downstream_cx_active"), Eq(1));
+  }
+
+  for (uint64_t i = 1; i <= 10; ++i) {
+    const std::string version = absl::StrCat("v", i);
+    writeRoute(version);
+    test_server_->waitForCounter(absl::StrCat(StatPrefix, "config_reload_worker_complete"),
+                                 Eq(i + 1));
+    EXPECT_EQ(i + 1, test_server_->counter(absl::StrCat(StatPrefix, "config_reload"))->value());
+    for (auto& client : clients) {
+      expectRoute(*client, version);
+    }
+  }
+  for (auto& client : clients) {
+    client->close();
+  }
 }
 
 class XdsIntegrationTestTypedStruct : public XdsIntegrationTest {
@@ -363,6 +473,59 @@ TEST_P(LdsInplaceUpdateTcpProxyIntegrationTest, ReloadConfigAddingFilterChain) {
   }
 }
 
+// The certificate stats of the filter chains that an in-place update replaces are removed with
+// them, although the listener and its stats scope remain.
+TEST_P(LdsInplaceUpdateTcpProxyIntegrationTest, ReloadConfigRemovesCertificateStats) {
+  setUpstreamCount(2);
+  initialize();
+  // The expiration gauges of the listener's server certificates.
+  auto certificate_gauges = [this]() {
+    std::vector<std::string> names;
+    for (const Stats::GaugeSharedPtr& gauge : test_server_->gauges()) {
+      if (absl::StartsWith(gauge->name(), "listener.") &&
+          absl::StrContains(gauge->name(), ".ssl.certificate.unnamed_cert_")) {
+        names.push_back(gauge->name());
+      }
+    }
+    return names;
+  };
+  const std::vector<std::string> old_gauges = certificate_gauges();
+  ASSERT_FALSE(old_gauges.empty());
+
+  // Give the filter chains another certificate, loaded with inline_bytes, so that it has another
+  // name. The OCSP staple of the previous certificate does not match it.
+  const std::string cert = TestEnvironment::readFileToStringForTest(
+      TestEnvironment::runfilesPath("test/config/integration/certs/server2cert.pem"));
+  ConfigHelper new_config_helper(version_, config_helper_.bootstrap());
+  new_config_helper.addConfigModifier([&cert](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    for (auto& filter_chain :
+         *bootstrap.mutable_static_resources()->mutable_listeners(0)->mutable_filter_chains()) {
+      envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+      ASSERT_TRUE(filter_chain.transport_socket().typed_config().UnpackTo(&tls_context));
+      auto* tls_certificate = tls_context.mutable_common_tls_context()->mutable_tls_certificates(0);
+      tls_certificate->mutable_certificate_chain()->set_inline_bytes(cert);
+      tls_certificate->mutable_private_key()->set_filename(
+          TestEnvironment::runfilesPath("test/config/integration/certs/server2key.pem"));
+      tls_certificate->clear_ocsp_staple();
+      std::ignore =
+          filter_chain.mutable_transport_socket()->mutable_typed_config()->PackFrom(tls_context);
+    }
+  });
+  new_config_helper.setLds("1");
+  test_server_->waitForCounter("listener_manager.listener_in_place_updated", Ge(1));
+  // waitForGaugeDestroyed() does not time out.
+  ASSERT_EQ(1, test_server_->counter("listener_manager.listener_in_place_updated")->value());
+
+  for (const std::string& name : old_gauges) {
+    test_server_->waitForGaugeDestroyed(name);
+  }
+  const std::vector<std::string> new_gauges = certificate_gauges();
+  EXPECT_FALSE(new_gauges.empty());
+  for (const std::string& name : new_gauges) {
+    EXPECT_THAT(old_gauges, testing::Not(testing::Contains(name)));
+  }
+}
+
 class LdsInplaceUpdateHttpIntegrationTest
     : public testing::TestWithParam<std::tuple<Network::Address::IpVersion, bool>>,
       public HttpIntegrationTest {
@@ -608,6 +771,10 @@ TEST_P(LdsInplaceUpdateHttpIntegrationTest, ReloadConfigAddingFilterChain) {
 // Verify that http clients of default filter chain is drained and recreated if the default filter
 // chain updates.
 TEST_P(LdsInplaceUpdateHttpIntegrationTest, ReloadConfigUpdatingDefaultFilterChain) {
+  // The old default filter chain's connection is only used after the new client has connected.
+  // Keep the drain deadline from hard-closing it first: on a slow run that close lands on the
+  // shared dispatcher while the new client is still handshaking, which ends the connect wait early.
+  setDrainTime(std::chrono::seconds(600));
   inplaceInitialize(true);
   test_server_->waitForCounter("listener_manager.listener_create_success", Ge(1));
 
@@ -733,6 +900,62 @@ TEST_P(LdsIntegrationTest, NewListenerWithBadPostListenSocketOption) {
       });
   new_config_helper.setLds("1");
   test_server_->waitForCounter("listener_manager.listener_create_failure", Ge(1));
+}
+
+// Adds a listener on the main thread as a component other than LDS would.
+void addListenerOfAnotherComponent(IntegrationTestServer& test_server,
+                                   envoy::config::listener::v3::Listener listener) {
+  listener.set_name("other_listener");
+  listener.mutable_address()->mutable_socket_address()->set_port_value(0);
+  test_server.server().dispatcher().post([&test_server, listener]() {
+    EXPECT_TRUE(
+        test_server.server().listenerManager().addOrUpdateListener(listener, "", true).ok());
+  });
+  test_server.waitForGauge("listener_manager.total_listeners_active", Eq(2));
+}
+
+// Verify that a SotW LDS update keeps a listener that another component added.
+TEST_P(LdsIntegrationTest, SotwUpdateKeepsListenerOfAnotherComponent) {
+  autonomous_upstream_ = true;
+  initialize();
+  addListenerOfAnotherComponent(*test_server_,
+                                config_helper_.bootstrap().static_resources().listeners(0));
+
+  ConfigHelper new_config_helper(version_, config_helper_.bootstrap());
+  new_config_helper.setLds("1");
+  test_server_->waitForCounter("listener_manager.lds.update_success", Eq(2));
+  EXPECT_EQ(0, test_server_->counter("listener_manager.listener_removed")->value());
+  EXPECT_EQ(2, test_server_->gauge("listener_manager.total_listeners_active")->value());
+}
+
+// Verify that a SotW LDS update replaces a listener that LDS delivered without a name, since LDS
+// generates a new name for it on every update.
+TEST_P(LdsIntegrationTest, SotwUpdateReplacesListenerWithoutAName) {
+  autonomous_upstream_ = true;
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    bootstrap.mutable_static_resources()->mutable_listeners(0)->clear_name();
+  });
+  initialize();
+
+  ConfigHelper new_config_helper(version_, config_helper_.bootstrap());
+  new_config_helper.setLds("1");
+  test_server_->waitForCounter("listener_manager.lds.update_success", Eq(2));
+  test_server_->waitForGauge("listener_manager.total_listeners_active", Eq(1));
+  EXPECT_EQ(1, test_server_->counter("listener_manager.listener_removed")->value());
+}
+
+// Verify that without tracking a SotW LDS update removes a listener that another component added.
+TEST_P(LdsIntegrationTest, SotwUpdateWithoutTrackingRemovesListenerOfAnotherComponent) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.lds_sotw_track_resources", "false");
+  autonomous_upstream_ = true;
+  initialize();
+  addListenerOfAnotherComponent(*test_server_,
+                                config_helper_.bootstrap().static_resources().listeners(0));
+
+  ConfigHelper new_config_helper(version_, config_helper_.bootstrap());
+  new_config_helper.setLds("1");
+  test_server_->waitForCounter("listener_manager.listener_removed", Eq(1));
+  test_server_->waitForGauge("listener_manager.total_listeners_active", Eq(1));
 }
 
 // Sample test making sure our config framework informs on listener failure.

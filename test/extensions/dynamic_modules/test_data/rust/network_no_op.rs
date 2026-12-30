@@ -44,9 +44,9 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for NopNetworkFilterConfi
     assert_eq!(worker_id, 0);
 
     Box::new(NopNetworkFilter {
-      on_new_connection_called: false,
-      on_read_called: false,
-      on_write_called: false,
+      on_new_connection_called: std::cell::Cell::new(false),
+      on_read_called: std::cell::Cell::new(false),
+      on_write_called: std::cell::Cell::new(false),
     })
   }
 }
@@ -65,9 +65,10 @@ impl Drop for NopNetworkFilterConfig {
 /// A no-op network filter that implements [`envoy_proxy_dynamic_modules_rust_sdk::NetworkFilter`]
 /// as well as the [`Drop`] to test the cleanup of the filter.
 struct NopNetworkFilter {
-  on_new_connection_called: bool,
-  on_read_called: bool,
-  on_write_called: bool,
+  // Cells, since the hooks take `&self` and Envoy can re-enter them.
+  on_new_connection_called: std::cell::Cell<bool>,
+  on_read_called: std::cell::Cell<bool>,
+  on_write_called: std::cell::Cell<bool>,
 }
 
 impl Drop for NopNetworkFilter {
@@ -75,19 +76,19 @@ impl Drop for NopNetworkFilter {
     // Filter cleanup verification.
     envoy_log_debug!(
       "Dropping NopNetworkFilter: new_conn={}, read={}, write={}",
-      self.on_new_connection_called,
-      self.on_read_called,
-      self.on_write_called
+      self.on_new_connection_called.get(),
+      self.on_read_called.get(),
+      self.on_write_called.get()
     );
   }
 }
 
 impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for NopNetworkFilter {
   fn on_new_connection(
-    &mut self,
+    &self,
     envoy_filter: &mut ENF,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
-    self.on_new_connection_called = true;
+    self.on_new_connection_called.set(true);
 
     // Test worker id.
     let worker_id = envoy_filter.get_worker_index();
@@ -97,34 +98,34 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for NopNetworkFilter {
   }
 
   fn on_read(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _data_length: usize,
     _end_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
-    self.on_read_called = true;
+    self.on_read_called.set(true);
     abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
   }
 
   fn on_write(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _data_length: usize,
     _end_stream: bool,
   ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
-    self.on_write_called = true;
+    self.on_write_called.set(true);
     abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue
   }
 
   fn on_event(
-    &mut self,
+    &self,
     _envoy_filter: &mut ENF,
     _event: abi::envoy_dynamic_module_type_network_connection_event,
   ) {
     // No-Op Event handling.
   }
 
-  fn on_destroy(&mut self, _envoy_filter: &mut ENF) {
+  fn on_destroy(&self, _envoy_filter: &mut ENF) {
     // No-Op Filter destruction.
   }
 }

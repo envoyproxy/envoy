@@ -11,15 +11,11 @@ envoy_extension_package()
 envoy_cc_extension(
     name = "cluster",
     srcs = ["cluster.cc"],
-    hdrs = [
-        "cluster.h",
-        "lb_context.h",
-    ],
+    hdrs = ["cluster.h"],
     deps = [
         "//source/common/runtime:runtime_features_lib",
         "//source/common/upstream:cluster_factory_lib",
         "//source/common/upstream:upstream_includes",
-        "//source/extensions/load_balancing_policies/common:load_balancer_lib",
         "@envoy_api//envoy/config/cluster/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/clusters/composite/v3:pkg_cc_proto",
     ],

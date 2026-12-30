@@ -96,7 +96,8 @@ public:
     return std::make_unique<LdsApiImpl>(
         lds_config, lds_resources_locator, server_.clusterManager(), server_.initManager(),
         *server_.stats().rootScope(), server_.listenerManager(),
-        server_.messageValidationContext().dynamicValidationVisitor());
+        server_.messageValidationContext().dynamicValidationVisitor(),
+        server_.api().randomGenerator());
   }
   absl::StatusOr<Filter::NetworkFilterFactoriesList> createNetworkFilterFactoryList(
       const Protobuf::RepeatedPtrField<envoy::config::listener::v3::Filter>& filters,
@@ -147,10 +148,11 @@ protected:
 
 private:
   // Requests the listen socket for an IP `address` from the hot restart parent. Returns nullptr
-  // when the parent has no socket to hand over.
+  // when the parent has no socket to hand over, or when a reuse port listener needs a socket of
+  // another IPV6_V6ONLY mode and the parent's socket uses reuse port too.
   Network::SocketSharedPtr duplicateParentListenSocket(
       const Network::Address::InstanceConstSharedPtr& address, Network::Socket::Type socket_type,
-      const Network::Socket::OptionsSharedPtr& options, uint32_t worker_index);
+      const Network::Socket::OptionsSharedPtr& options, BindType bind_type, uint32_t worker_index);
 
   Instance& server_;
   uint64_t next_listener_tag_{1};
@@ -219,6 +221,24 @@ public:
     drain_timer_->enableTimer(drain_time);
   }
 
+  // Completes the drain sequence now instead of at the end of the drain time. It does nothing once
+  // the drain sequence completed.
+  void completeDrainSequenceEarly() {
+    if (drain_timer_ != nullptr && drain_timer_->enabled()) {
+      drain_timer_->disableTimer();
+      drain_sequence_completion_();
+    }
+  }
+
+  // Sets the check that scheduleIdleCheck() runs on the main thread while the group exists.
+  void setIdleCheck(Event::Dispatcher& dispatcher, std::function<void()> check) {
+    idle_check_timer_ = dispatcher.createTimer(std::move(check));
+  }
+  void scheduleIdleCheck(std::chrono::milliseconds delay) { idle_check_timer_->enableTimer(delay); }
+
+  // Expires when the group is destroyed, so that callbacks posted from the workers can tell.
+  std::weak_ptr<bool> aliveToken() const { return alive_; }
+
   // Used by the in-place LDS update.
   void addFilterChainToDrain(const Network::FilterChain& filter_chain) {
     draining_filter_chains_.push_back(&filter_chain);
@@ -243,6 +263,17 @@ public:
     return draining_filter_chains_.size() - kept_filter_chains_.size();
   }
 
+  // The filter chains whose connections are removed when the drain completes, if it completed now.
+  absl::flat_hash_set<const Network::FilterChain*> liveDrainingFilterChains() const {
+    absl::flat_hash_set<const Network::FilterChain*> filter_chains;
+    for (const Network::FilterChain* filter_chain : draining_filter_chains_) {
+      if (!kept_filter_chains_.contains(filter_chain)) {
+        filter_chains.insert(filter_chain);
+      }
+    }
+    return filter_chains;
+  }
+
   // The number of addresses of the draining listener that the in place update stopped, which are
   // removed when the drain completes.
   uint32_t numDrainingAddresses() const { return num_draining_addresses_; }
@@ -262,12 +293,16 @@ private:
   uint64_t workers_pending_removal_;
   Event::TimerPtr drain_timer_;
   std::function<void()> drain_sequence_completion_;
+  Event::TimerPtr idle_check_timer_;
+  std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
 };
 
 /**
  * Implementation of ListenerManager.
  */
-class ListenerManagerImpl : public ListenerManager, Logger::Loggable<Logger::Id::config> {
+class ListenerManagerImpl : public ListenerManager,
+                            public FcdsListenerManagerCallbacks,
+                            Logger::Loggable<Logger::Id::config> {
 public:
   ListenerManagerImpl(Instance& server, std::unique_ptr<ListenerComponentFactory>&& factory,
                       WorkerFactory& worker_factory, bool enable_dispatcher_stats,
@@ -291,7 +326,8 @@ public:
   bool removeListener(const std::string& listener_name) override;
   absl::Status startWorkers(OptRef<GuardDog> guard_dog, std::function<void()> callback) override;
   void stopListeners(StopListenersType stop_listeners_type,
-                     const Network::ExtraShutdownListenerOptions& options) override;
+                     const Network::ExtraShutdownListenerOptions& options,
+                     std::function<void()> completion = nullptr) override;
   void onServerDrainStart(Network::DrainDirection direction,
                           Network::ConnectionDrainEvent drain_event) override;
   void stopWorkers() override;
@@ -303,9 +339,15 @@ public:
   ApiListenerOptRef apiListener() override;
   ListenerUpdateCallbacksHandlePtr
   addListenerUpdateCallbacks(ListenerUpdateCallbacks& callbacks) override;
+  absl::StatusOr<bool>
+  addOrUpdateFilterChain(const envoy::config::listener::v3::FilterChain& filter_chain) override;
+  bool removeFilterChain(absl::string_view name) override;
   void
   drainFilterChains(ListenerImpl& listener,
                     std::vector<Network::DrainableFilterChainSharedPtr>&& draining_filter_chains);
+
+  // Returns the manager of the filter chains that the listeners with fcds_config find by name.
+  std::shared_ptr<FcdsSharedFilterChainManager> fcdsSharedFilterChainManager();
 
   Quic::QuicStatNames& quicStatNames() { return quic_stat_names_; }
 
@@ -414,6 +456,10 @@ private:
                          uint32_t num_draining_addresses);
 
   void drainGroup(std::list<DrainingFilterChainsManager>::iterator draining_group);
+  // Completes the drain of the group early once no worker has a connection on its draining filter
+  // chains.
+  void
+  checkDrainingFilterChainsIdle(std::list<DrainingFilterChainsManager>::iterator draining_group);
 
   /**
    * Stop a listener. The listener will stop accepting new connections and its socket will be
@@ -439,6 +485,9 @@ private:
   void notifyListenerUpdateCallbacks(absl::string_view listener_name,
                                      Network::ListenerConfig& listener_config);
   void notifyListenerRemovalCallbacks(const std::string& listener_name);
+  void notifyListenerListenFailureCallbacks(absl::string_view listener_name, bool removed);
+  // FcdsListenerManagerCallbacks
+  void notifyFilterChainUpdateCallbacks(absl::string_view filter_chain_name) override;
 
   absl::Status validateNoDuplicatedAddress(const std::string& name,
                                            const ListenerImpl& listener) const;
@@ -503,6 +552,8 @@ private:
   Quic::QuicStatNames& quic_stat_names_;
   absl::flat_hash_set<uint64_t> stopped_listener_tags_;
   std::list<ListenerUpdateCallbacks*> update_callbacks_;
+  // The subscriptions through which addOrUpdateFilterChain() provides filter chains, by name.
+  absl::flat_hash_map<std::string, FcdsLocalSubscriptionHandleSharedPtr> local_filter_chains_;
 };
 
 class DefaultListenerManagerFactoryImpl : public ListenerManagerFactory {

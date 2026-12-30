@@ -59,34 +59,35 @@ Integration with RBAC
 
 To apply RBAC rules based on MCP attributes, place the MCP filter before the RBAC filter in the HTTP connection manager chain:
 
-.. literalinclude:: _include/mcp-filter.yaml
-    :language: yaml
-    :lines: 78-84
-    :lineno-start: 78
-    :linenos:
-    :caption: :download:`mcp-filter.yaml <_include/mcp-filter.yaml>`
+.. yamlinclude:: _include/mcp-filter.yaml
+    :context: 3
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.mcp]
 
 The RBAC filter is then configured with a per-route policy to match against the metadata extracted by the MCP filter:
 
-.. literalinclude:: _include/mcp-filter.yaml
-    :language: yaml
-    :lines: 234-256
-    :lineno-start: 234
-    :emphasize-lines: 13-21
-    :linenos:
-    :caption: :download:`mcp-filter.yaml <_include/mcp-filter.yaml>`
+.. yamlinclude:: _include/mcp-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=agentic-net-gateway-vh-10001-*]
+       routes[name=default-httproute-local-mcp-rule0-match0]
+       route.weighted_clusters.clusters[name=default-local-mcp-backend]
+       typed_per_filter_config."envoy.filters.http.rbac".rbac.rules.policies.allow-users-to-call-safe-tools
+    :emphasize: permissions[0].and_rules.rules[1]
 
 Integration with External Authorization
 ---------------------------------------
 
 The MCP filter can also function alongside the ``ext_authz`` filter. By default, the MCP filter exports metadata under the ``envoy.filters.http.mcp`` namespace. An external authorization service can evaluate this metadata to approve or deny requests.
 
-.. literalinclude:: _include/mcp-filter.yaml
-    :language: yaml
-    :lines: 85-93
-    :lineno-start: 85
-    :linenos:
-    :caption: :download:`mcp-filter.yaml <_include/mcp-filter.yaml>`
+.. yamlinclude:: _include/mcp-filter.yaml
+    :start-at: # Example: ext_authz filter can consume MCP metadata
+    :end-at: #       - envoy.filters.http.mcp
 
 Full Example
 ------------

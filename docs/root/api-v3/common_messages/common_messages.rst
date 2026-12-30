@@ -19,6 +19,7 @@ Common messages
   ../extensions/common/ratelimit/v3/ratelimit.proto
   ../extensions/matching/common_inputs/stats/v3/stats.proto
   ../extensions/matching/common_inputs/ssl/v3/ssl_inputs.proto
+  ../extensions/matching/common_inputs/transport_socket/v3/transport_socket_inputs.proto
   ../config/core/v3/config_source.proto
   ../extensions/matching/http/dynamic_modules/v3/dynamic_modules.proto
   ../extensions/matching/input_matchers/consistent_hashing/v3/consistent_hashing.proto

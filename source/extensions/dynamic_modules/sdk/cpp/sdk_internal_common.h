@@ -4,6 +4,7 @@
 #include <exception>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -107,14 +108,22 @@ public:
  * @tparam DeleteFn ABI function that destroys the native scheduler: void(void* scheduler_ptr)
  */
 template <void* (*NewFn)(void*), void (*CommitFn)(void*, uint64_t), void (*DeleteFn)(void*)>
-class SchedulerImplBase : public Scheduler {
+class SchedulerImplBase
+    : public Scheduler,
+      public std::enable_shared_from_this<SchedulerImplBase<NewFn, CommitFn, DeleteFn>> {
 public:
   explicit SchedulerImplBase(void* host_ptr) : scheduler_ptr_(NewFn(host_ptr)) {}
 
   void schedule(std::function<void()> func) override {
+    // Once the task is stored, another thread can run or drop it before the commit below returns.
+    // The task can hold the last reference to this scheduler, so keep one until then.
+    const auto self = this->weak_from_this().lock();
     uint64_t task_id = 0;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (closed_) {
+        return;
+      }
       task_id = next_task_id_++;
       tasks_[task_id] = std::move(func);
     }
@@ -136,14 +145,95 @@ public:
     }
   }
 
+  // Drops the tasks that have not run and makes schedule() drop later ones. A task can hold this
+  // scheduler, which would then never be destroyed, so the handle that owns the scheduler must call
+  // this once Envoy can no longer run a task.
+  void close() {
+    // Destroyed after the lock is released, since a destructor of the module can call schedule().
+    std::map<uint64_t, std::function<void()>> dropped_tasks;
+    std::lock_guard<std::mutex> lock(mutex_);
+    closed_ = true;
+    dropped_tasks.swap(tasks_);
+  }
+
   ~SchedulerImplBase() override { DeleteFn(scheduler_ptr_); }
 
 private:
   void* scheduler_ptr_{};
   std::mutex mutex_;
+  bool closed_{false};
   uint64_t next_task_id_{1}; // 0 is reserved.
   std::map<uint64_t, std::function<void()>> tasks_;
 };
+
+/**
+ * Owns the scheduler that a handle creates on first use, and closes it once Envoy can no longer run
+ * its tasks.
+ * @tparam Impl the SchedulerImplBase of the handle.
+ */
+template <class Impl> class LazyScheduler {
+public:
+  ~LazyScheduler() { close(); }
+
+  std::shared_ptr<Scheduler> get(void* host_ptr) {
+    if (scheduler_ == nullptr) {
+      scheduler_ = std::make_shared<Impl>(host_ptr);
+    }
+    return scheduler_;
+  }
+
+  void onScheduled(uint64_t task_id) {
+    if (scheduler_ != nullptr) {
+      scheduler_->onScheduled(task_id);
+    }
+  }
+
+  // Destroys the filter or factory that uses the scheduler. Its tasks are dropped first, since what
+  // they captured can refer to it. Its destructor can still get the scheduler, or create it, and a
+  // scheduler created there is closed when this object is destroyed.
+  template <class User> void closeAndDestroy(std::unique_ptr<User>& user) {
+    close();
+    user.reset();
+  }
+
+private:
+  void close() {
+    if (scheduler_ != nullptr) {
+      scheduler_->close();
+    }
+  }
+
+  std::shared_ptr<Impl> scheduler_;
+};
+
+/**
+ * Implements LoadShedPoint against the C ABI.
+ */
+class LoadShedPointImpl : public LoadShedPoint {
+public:
+  explicit LoadShedPointImpl(envoy_dynamic_module_type_load_shed_point_envoy_ptr load_shed_point)
+      : load_shed_point_(load_shed_point) {}
+
+  bool shouldShedLoad() override {
+    return envoy_dynamic_module_callback_load_shed_point_should_shed_load(load_shed_point_);
+  }
+
+private:
+  envoy_dynamic_module_type_load_shed_point_envoy_ptr load_shed_point_;
+};
+
+/**
+ * Wraps a load shed point that a get_load_shed_point callback returned.
+ * @param load_shed_point The load shed point, which is null when there is none.
+ * @return The load shed point, or nullptr if there is none.
+ */
+inline std::unique_ptr<LoadShedPoint>
+newLoadShedPoint(envoy_dynamic_module_type_load_shed_point_envoy_ptr load_shed_point) {
+  if (load_shed_point == nullptr) {
+    return nullptr;
+  }
+  return std::make_unique<LoadShedPointImpl>(load_shed_point);
+}
 
 } // namespace DynamicModules
 } // namespace Envoy

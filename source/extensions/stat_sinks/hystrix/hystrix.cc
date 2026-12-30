@@ -340,7 +340,8 @@ Http::Code HystrixSink::handlerHystrixEventStream(Http::ResponseHeaderMap& respo
   return Http::Code::OK;
 }
 
-void HystrixSink::flush(Stats::MetricSnapshot& snapshot) {
+// Hystrix events don't carry tags, so the fixed tags are not used.
+void HystrixSink::flush(Stats::MetricSnapshot& snapshot, Stats::TagSpan) {
   if (callbacks_list_.empty()) {
     return;
   }

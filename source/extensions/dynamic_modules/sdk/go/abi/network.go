@@ -13,6 +13,7 @@ import (
 
 	sdk "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go"
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/internal/recovery"
+	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/internal/scheduler"
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/shared"
 )
 
@@ -136,7 +137,7 @@ type dymNetworkFilterHandle struct {
 	readBuffer       dymNetworkBuffer
 	writeBuffer      dymNetworkBuffer
 	calloutCallbacks map[uint64]shared.HttpCalloutCallback
-	scheduler        *dymScheduler
+	scheduler        *scheduler.Scheduler
 	filterDestroyed  bool
 }
 
@@ -891,24 +892,33 @@ func (h *dymNetworkFilterHandle) AboveHighWatermark() bool {
 	))
 }
 
+func (h *dymNetworkFilterHandle) GetConnectionWriteBufferLength() (uint64, bool) {
+	var length C.uint64_t
+	ok := bool(C.envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(
+		h.hostPluginPtr,
+		&length,
+	))
+	if !ok {
+		return 0, false
+	}
+	return uint64(length), true
+}
+
+func (h *dymNetworkFilterHandle) EnableWriteBufferDrainedEvents() bool {
+	return bool(C.envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(
+		h.hostPluginPtr,
+	))
+}
+
 func (h *dymNetworkFilterHandle) GetScheduler() shared.Scheduler {
 	if h.scheduler == nil {
-		schedulerPtr := C.envoy_dynamic_module_callback_network_filter_scheduler_new(h.hostPluginPtr)
-		h.scheduler = newDymScheduler(
-			unsafe.Pointer(schedulerPtr),
-			func(schedulerPtr unsafe.Pointer, taskID C.uint64_t) {
-				C.envoy_dynamic_module_callback_network_filter_scheduler_commit(
-					C.envoy_dynamic_module_type_network_filter_scheduler_module_ptr(schedulerPtr),
-					taskID,
-				)
+		ptr := C.envoy_dynamic_module_callback_network_filter_scheduler_new(h.hostPluginPtr)
+		h.scheduler = scheduler.New(
+			func(id uint64) {
+				C.envoy_dynamic_module_callback_network_filter_scheduler_commit(ptr, C.uint64_t(id))
 			},
+			func() { C.envoy_dynamic_module_callback_network_filter_scheduler_delete(ptr) },
 		)
-
-		runtime.SetFinalizer(h.scheduler, func(s *dymScheduler) {
-			C.envoy_dynamic_module_callback_network_filter_scheduler_delete(
-				C.envoy_dynamic_module_type_network_filter_scheduler_module_ptr(s.schedulerPtr),
-			)
-		})
 	}
 	return h.scheduler
 }
@@ -921,7 +931,7 @@ type dymNetworkConfigHandle struct {
 	dymCommonHandle
 
 	hostConfigPtr C.envoy_dynamic_module_type_network_filter_config_envoy_ptr
-	scheduler     *dymScheduler
+	scheduler     *scheduler.Scheduler
 }
 
 func (h *dymNetworkConfigHandle) Log(level shared.LogLevel, format string, args ...any) {
@@ -1021,30 +1031,24 @@ func (h *dymNetworkConfigHandle) RecordHistogramValue(
 	return shared.MetricsResult(result)
 }
 
+func (h *dymNetworkConfigHandle) GetLoadShedPoint(name string) shared.LoadShedPoint {
+	loadShedPoint := C.envoy_dynamic_module_callback_network_filter_config_get_load_shed_point(
+		h.hostConfigPtr,
+		stringToModuleBuffer(name),
+	)
+	runtime.KeepAlive(name)
+	return newLoadShedPoint(loadShedPoint)
+}
+
 func (h *dymNetworkConfigHandle) GetScheduler() shared.Scheduler {
 	if h.scheduler == nil {
-		schedulerPtr := C.envoy_dynamic_module_callback_network_filter_config_scheduler_new(
-			h.hostConfigPtr,
-		)
-		h.scheduler = newDymScheduler(
-			unsafe.Pointer(schedulerPtr),
-			func(schedulerPtr unsafe.Pointer, taskID C.uint64_t) {
-				C.envoy_dynamic_module_callback_network_filter_config_scheduler_commit(
-					C.envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr(
-						schedulerPtr,
-					),
-					taskID,
-				)
+		ptr := C.envoy_dynamic_module_callback_network_filter_config_scheduler_new(h.hostConfigPtr)
+		h.scheduler = scheduler.New(
+			func(id uint64) {
+				C.envoy_dynamic_module_callback_network_filter_config_scheduler_commit(ptr, C.uint64_t(id))
 			},
+			func() { C.envoy_dynamic_module_callback_network_filter_config_scheduler_delete(ptr) },
 		)
-
-		runtime.SetFinalizer(h.scheduler, func(s *dymScheduler) {
-			C.envoy_dynamic_module_callback_network_filter_config_scheduler_delete(
-				C.envoy_dynamic_module_type_network_filter_config_scheduler_module_ptr(
-					s.schedulerPtr,
-				),
-			)
-		})
 	}
 	return h.scheduler
 }
@@ -1060,6 +1064,11 @@ func envoy_dynamic_module_on_network_filter_config_new(
 	configBytes := envoyBufferToBytesUnsafe(config)
 
 	configHandle := &dymNetworkConfigHandle{hostConfigPtr: hostConfigPtr}
+	defer func() {
+		if modulePtr == nil {
+			closeScheduler(&configHandle.scheduler)
+		}
+	}()
 	factory, err := sdk.NewNetworkFilterFactory(configHandle, nameString, configBytes)
 	if err != nil {
 		configHandle.Log(shared.LogLevelWarn,
@@ -1088,9 +1097,9 @@ func envoy_dynamic_module_on_network_filter_config_destroy(
 	if configWrapper == nil {
 		return
 	}
-	configWrapper.configHandle.scheduler = nil
+	defer networkConfigManager.remove(unsafe.Pointer(configPtr))
+	defer closeScheduler(&configWrapper.configHandle.scheduler)
 	configWrapper.pluginFactory.OnDestroy()
-	networkConfigManager.remove(unsafe.Pointer(configPtr))
 }
 
 //export envoy_dynamic_module_on_network_filter_new
@@ -1105,6 +1114,11 @@ func envoy_dynamic_module_on_network_filter_new(
 	}
 
 	filterWrapper := newDymNetworkFilterHandle(hostPluginPtr)
+	defer func() {
+		if modulePtr == nil {
+			closeScheduler(&filterWrapper.scheduler)
+		}
+	}()
 	filterWrapper.plugin = configWrapper.pluginFactory.Create(filterWrapper)
 	if filterWrapper.plugin == nil {
 		return nil
@@ -1202,11 +1216,11 @@ func envoy_dynamic_module_on_network_filter_destroy(
 		return
 	}
 	filterWrapper.filterDestroyed = true
-	filterWrapper.scheduler = nil
+	defer networkPluginManager.remove(unsafe.Pointer(filterPtr))
+	defer closeScheduler(&filterWrapper.scheduler)
 	if filterWrapper.plugin != nil {
 		filterWrapper.plugin.OnDestroy()
 	}
-	networkPluginManager.remove(unsafe.Pointer(filterPtr))
 }
 
 //export envoy_dynamic_module_on_network_filter_http_callout_done
@@ -1249,7 +1263,7 @@ func envoy_dynamic_module_on_network_filter_scheduled(
 	if filterWrapper == nil || filterWrapper.scheduler == nil || filterWrapper.filterDestroyed {
 		return
 	}
-	filterWrapper.scheduler.onScheduled(uint64(taskID))
+	filterWrapper.scheduler.Run(uint64(taskID))
 }
 
 //export envoy_dynamic_module_on_network_filter_config_scheduled
@@ -1262,7 +1276,7 @@ func envoy_dynamic_module_on_network_filter_config_scheduled(
 	if configWrapper == nil || configWrapper.configHandle == nil || configWrapper.configHandle.scheduler == nil {
 		return
 	}
-	configWrapper.configHandle.scheduler.onScheduled(uint64(taskID))
+	configWrapper.configHandle.scheduler.Run(uint64(taskID))
 }
 
 //export envoy_dynamic_module_on_network_filter_above_write_buffer_high_watermark
@@ -1291,4 +1305,18 @@ func envoy_dynamic_module_on_network_filter_below_write_buffer_low_watermark(
 		return
 	}
 	filterWrapper.plugin.OnBelowWriteBufferLowWatermark()
+}
+
+//export envoy_dynamic_module_on_network_filter_write_buffer_drained
+func envoy_dynamic_module_on_network_filter_write_buffer_drained(
+	filterEnvoyPtr C.envoy_dynamic_module_type_network_filter_envoy_ptr,
+	filterPtr C.envoy_dynamic_module_type_network_filter_module_ptr,
+) {
+	defer recovery.ExportVoid("envoy_dynamic_module_on_network_filter_write_buffer_drained")
+	_ = filterEnvoyPtr
+	filterWrapper := networkPluginManager.unwrap(unsafe.Pointer(filterPtr))
+	if filterWrapper == nil || filterWrapper.plugin == nil || filterWrapper.filterDestroyed {
+		return
+	}
+	filterWrapper.plugin.OnWriteBufferDrained()
 }

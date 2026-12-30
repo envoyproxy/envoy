@@ -26,6 +26,11 @@ The hot restart functionality has the following general architecture:
   itself down. This time is configurable via the :option:`--parent-shutdown-time-s` option. Note
   that the `--parent-shutdown-time-s` option is independent of the `--drain-time-s` value, and so
   the parent shutdown time should be set to a larger value.
+  With :option:`--terminate-drained-parent`, the new process checks the parent's drain status at
+  the stats flush interval (at least one second) and terminates it once connections, UDP and QUIC
+  sessions, and pending writes have drained on two consecutive checks. Internal listeners, restored-destination handoff,
+  UDP filters without drain readiness, UDP sockets the new process does not inherit, and older
+  parent binaries retain the shutdown timeout.
 * Any remaining connections to the old Envoy process are closed. The hot restart functionality
   does not transfer existing connections to the new process.
 * Envoy’s hot restart support was designed so that it will work correctly even if the new Envoy
@@ -44,7 +49,16 @@ independently.
 .. note::
 
  Currently, updating a listener's :ref:`socket_options <envoy_v3_api_field_config.listener.v3.Listener.socket_options>` during a hot restart isn't supported.
- The old process socket options will be used. If it is required to update socket options either do a full restart or perform an LDS based listener updated.
+ The old process socket options will be used. A bound socket also keeps its ``IPV6_V6ONLY`` mode, so for an IPv6 TCP
+ listener on ``::`` whose :ref:`ipv4_compat <envoy_v3_api_field_config.core.v3.SocketAddress.ipv4_compat>` differs from
+ the mode of the parent's socket, when both the listener and the parent's socket use reuse port, the new process opens its
+ own sockets, and connections still queued on the parent's sockets when it closes them are reset. Otherwise it uses the
+ parent's sockets and logs a warning, and the mode changes only once Envoy opens new sockets for the address.
+ Setting the runtime guard ``envoy.reloadable_features.listener_socket_reuse_compares_v6only`` to ``false`` keeps the
+ parent's sockets as before.
+ If it is required to update socket options either do a full restart or perform an LDS based listener update.
+ For HTTP/3 listeners, an LDS based listener update may drop traffic, see :ref:`HTTP/3 hot restarts and listener updates
+ <arch_overview_http3_downstream_hot_restart>`.
 
 .. note::
 
@@ -55,9 +69,10 @@ Socket handling
 
 By default, Envoy uses :ref:`reuse_port
 <envoy_v3_api_field_config.listener.v3.Listener.enable_reuse_port>` sockets on Linux for better
-performance. This feature workers correctly during hot restart because Envoy passes each socket
+performance. This feature works correctly during hot restart because Envoy passes each socket
 to the new process by worker index. Thus, no connections are dropped in the accept queues of
-the draining process.
+the draining process, except when the new process opens its own sockets for a changed
+``ipv4_compat`` as the note above says.
 
 .. attention::
 

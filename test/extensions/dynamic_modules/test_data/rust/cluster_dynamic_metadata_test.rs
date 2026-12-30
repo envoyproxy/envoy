@@ -67,7 +67,7 @@ struct DynamicMetadataWriterCluster {
 }
 
 impl Cluster for DynamicMetadataWriterCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     let addresses = vec![self.upstream_address.clone()];
     let weights = vec![1u32];
     if let Some(host_ptrs) = envoy_cluster.add_hosts(&addresses, &weights) {
@@ -93,7 +93,7 @@ struct DynamicMetadataWriterLb {
 impl ClusterLb for DynamicMetadataWriterLb {
   fn choose_host(
     &mut self,
-    context: Option<&dyn ClusterLbContext>,
+    context: Option<&mut dyn ClusterLbContext>,
     _async_completion: Box<dyn EnvoyAsyncHostSelectionComplete>,
   ) -> HostSelectionResult {
     let Some(ctx) = context else {

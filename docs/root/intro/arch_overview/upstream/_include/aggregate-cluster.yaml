@@ -1,0 +1,47 @@
+static_resources:
+  clusters:
+  - name: aggregate_cluster
+    connect_timeout: 0.25s
+    lb_policy: CLUSTER_PROVIDED
+    cluster_type:
+      name: envoy.clusters.aggregate
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.clusters.aggregate.v3.ClusterConfig
+        clusters:
+        # cluster primary, secondary and tertiary should be defined outside.
+        - primary
+        - secondary
+        - tertiary
+  - name: primary
+    type: STRICT_DNS
+    load_assignment:
+      cluster_name: primary
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: primary
+                port_value: 8080
+  - name: secondary
+    type: STRICT_DNS
+    load_assignment:
+      cluster_name: secondary
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: secondary
+                port_value: 8080
+  - name: tertiary
+    type: STRICT_DNS
+    load_assignment:
+      cluster_name: tertiary
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: tertiary
+                port_value: 8080

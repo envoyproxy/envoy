@@ -123,7 +123,31 @@ TEST_F(TransportSocketOptionsImplTest, FilterStateHashable) {
   TestTransportSocketFactory factory;
   std::vector<uint8_t> keys;
   factory.hashKey(keys, transport_socket_options);
-  EXPECT_GT(keys.size(), 0);
+  // The default Hashable::hashKey() appends the 64-bit hash in host byte order.
+  const uint64_t expected_hash = 12345;
+  const auto* expected_bytes = reinterpret_cast<const uint8_t*>(&expected_hash);
+  EXPECT_EQ(std::vector<uint8_t>(expected_bytes, expected_bytes + sizeof(expected_hash)), keys);
+}
+
+class WideHashableObj : public StreamInfo::FilterState::Object, public Hashable {
+  std::optional<uint64_t> hash() const override { return 12345; };
+  void hashKey(std::vector<uint8_t>& key) const override {
+    for (uint8_t i = 0; i < 16; i++) {
+      key.push_back(i);
+    }
+  }
+};
+
+TEST_F(TransportSocketOptionsImplTest, FilterStateWideHashable) {
+  filter_state_.setData("hashable", std::make_shared<WideHashableObj>(),
+                        StreamInfo::FilterState::LifeSpan::FilterChain,
+                        StreamInfo::StreamSharingMayImpactPooling::SharedWithUpstreamConnection);
+  auto transport_socket_options = TransportSocketOptionsUtility::fromFilterState(filter_state_);
+  TestTransportSocketFactory factory;
+  std::vector<uint8_t> keys;
+  factory.hashKey(keys, transport_socket_options);
+  const std::vector<uint8_t> expected{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  EXPECT_EQ(expected, keys);
 }
 
 TEST_F(TransportSocketOptionsImplTest, FilterStateNonHashable) {
@@ -148,6 +172,22 @@ TEST_F(TransportSocketOptionsImplTest, DynamicObjects) {
   EXPECT_EQ(http_alpns, transport_socket_options->applicationProtocolListOverride());
   std::vector<std::string> sans{"www.example.com", "example.com"};
   EXPECT_EQ(sans, transport_socket_options->verifySubjectAltNameListOverride());
+}
+
+TEST_F(TransportSocketOptionsImplTest, MismatchedIndexedFilterStateTypesIgnored) {
+  // Storing non-canonical FilterState::Object subtypes under indexed keys via string setData must
+  // be safely ignored by TransportSocketOptionsUtility::fromFilterState without type confusion.
+  filter_state_.setData(UpstreamServerName::key(), std::make_shared<NonHashableObj>(),
+                        StreamInfo::FilterState::LifeSpan::FilterChain);
+  filter_state_.setData(UpstreamSubjectAltNames::key(), std::make_shared<NonHashableObj>(),
+                        StreamInfo::FilterState::LifeSpan::FilterChain);
+  EXPECT_EQ(nullptr, TransportSocketOptionsUtility::fromFilterState(filter_state_));
+
+  setFilterStateObject(ApplicationProtocols::key(), "h2");
+  auto transport_socket_options = TransportSocketOptionsUtility::fromFilterState(filter_state_);
+  ASSERT_NE(nullptr, transport_socket_options);
+  EXPECT_EQ(std::nullopt, transport_socket_options->serverNameOverride());
+  EXPECT_TRUE(transport_socket_options->verifySubjectAltNameListOverride().empty());
 }
 
 TEST_F(TransportSocketOptionsImplTest, DownstreamNetworkNamespace) {
@@ -189,6 +229,30 @@ TEST_F(TransportSocketOptionsImplTest, NetworkNamespaceSharedWithUpstream) {
       dynamic_cast<const DownstreamNetworkNamespace*>(objects.at(0).data_.get());
   ASSERT_NE(nullptr, network_namespace_state);
   EXPECT_EQ(network_namespace_filepath, network_namespace_state->value());
+}
+
+TEST_F(TransportSocketOptionsImplTest, NetworkNamespaceTypedIndexedSharedWithUpstream) {
+  const std::string network_namespace_filepath = "/var/run/netns/staging";
+
+  // Set network namespace as shared with upstream connection via typed indexed API.
+  filter_state_.setIndexedData<StreamInfo::FilterStateIndex::NetworkNamespace>(
+      std::make_unique<DownstreamNetworkNamespace>(network_namespace_filepath),
+      StreamInfo::FilterState::LifeSpan::Connection,
+      StreamInfo::StreamSharingMayImpactPooling::SharedWithUpstreamConnection);
+
+  EXPECT_TRUE(filter_state_.hasIndexedData(StreamInfo::FilterStateIndex::NetworkNamespace));
+  EXPECT_TRUE(filter_state_.hasDataWithName(DownstreamNetworkNamespace::key()));
+  const auto* typed_ns =
+      filter_state_.getIndexedDataReadOnly<StreamInfo::FilterStateIndex::NetworkNamespace>();
+  ASSERT_NE(nullptr, typed_ns);
+  EXPECT_EQ(network_namespace_filepath, typed_ns->value());
+
+  auto transport_socket_options = TransportSocketOptionsUtility::fromFilterState(filter_state_);
+  ASSERT_NE(nullptr, transport_socket_options);
+
+  auto objects = transport_socket_options->downstreamSharedFilterStateObjects();
+  EXPECT_EQ(1, objects.size());
+  EXPECT_EQ(DownstreamNetworkNamespace::key(), objects.at(0).name_);
 }
 
 TEST_F(TransportSocketOptionsImplTest, NetworkNamespaceDynamicObject) {

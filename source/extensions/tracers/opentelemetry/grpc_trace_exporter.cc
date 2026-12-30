@@ -10,10 +10,11 @@ namespace Tracers {
 namespace OpenTelemetry {
 
 OpenTelemetryGrpcTraceExporter::OpenTelemetryGrpcTraceExporter(
-    const Grpc::RawAsyncClientSharedPtr& client)
+    const Grpc::RawAsyncClientSharedPtr& client, std::optional<std::chrono::milliseconds> timeout)
     : client_(client),
       service_method_(*Protobuf::DescriptorPool::generated_pool()->FindMethodByName(
-          "opentelemetry.proto.collector.trace.v1.TraceService.Export")) {}
+          "opentelemetry.proto.collector.trace.v1.TraceService.Export")),
+      request_options_(Http::AsyncClient::RequestOptions().setTimeout(timeout)) {}
 
 void OpenTelemetryGrpcTraceExporter::onCreateInitialMetadata(Http::RequestHeaderMap& metadata) {
   metadata.setReferenceUserAgent(OtlpUtils::getOtlpUserAgentHeader());
@@ -40,8 +41,7 @@ void OpenTelemetryGrpcTraceExporter::onFailure(Grpc::Status::GrpcStatus status,
 }
 
 bool OpenTelemetryGrpcTraceExporter::log(const ExportTraceServiceRequest& request) {
-  client_->send(service_method_, request, *this, Tracing::NullSpan::instance(),
-                Http::AsyncClient::RequestOptions());
+  client_->send(service_method_, request, *this, Tracing::NullSpan::instance(), request_options_);
   OpenTelemetryTraceExporter::logExportedSpans(request);
   return true;
 }

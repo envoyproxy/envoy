@@ -6,6 +6,8 @@
 
 #include "envoy/network/socket.h"
 
+#include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
+
 #include "absl/strings/string_view.h"
 
 namespace Envoy {
@@ -45,7 +47,7 @@ inline constexpr absl::string_view kFilterStateFd = "envoy.reverse_tunnel.fd";
 inline constexpr absl::string_view kFilterStateInitiatorWorkerId =
     "envoy.reverse_tunnel.initiator_worker_id";
 inline constexpr absl::string_view kFilterStateInitiatorConnectionId =
-    "envoy.reverse_tunnel.initiator_connection_id";
+    ReverseConnectionUtility::FILTER_STATE_INITIATOR_CONNECTION_ID;
 
 inline constexpr absl::string_view kLifecycleEventTunnelSetup = "tunnel_setup";
 inline constexpr absl::string_view kLifecycleEventIdlePingSent = "idle_ping_sent";
@@ -67,6 +69,7 @@ inline constexpr absl::string_view kLifecycleCloseReasonIdleReadError = "idle_re
 inline constexpr absl::string_view kLifecycleCloseReasonIdlePingWriteFailure =
     "idle_ping_write_failure";
 inline constexpr absl::string_view kLifecycleCloseReasonIdlePingTimeout = "idle_ping_timeout";
+inline constexpr absl::string_view kLifecycleCloseReasonIdleUnexpectedData = "idle_unexpected_data";
 inline constexpr absl::string_view kLifecycleCloseReasonRemoteClose = "remote_close";
 inline constexpr absl::string_view kLifecycleCloseReasonLocalClose = "local_close";
 inline constexpr absl::string_view kLifecycleCloseReasonExplicitClose = "explicit_close";

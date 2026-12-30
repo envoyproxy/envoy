@@ -1,0 +1,16 @@
+overload_manager:
+  refresh_interval: 0.25s
+  buffer_factory_config:
+    minimum_account_to_track_power_of_two: 20
+  actions:
+  - name: "envoy.overload_actions.reset_high_memory_stream"
+    triggers:
+    - name: "envoy.resource_monitors.fixed_heap"
+      scaled:
+        scaling_threshold: 0.85
+        saturation_threshold: 0.95
+  resource_monitors:
+  - name: "envoy.resource_monitors.fixed_heap"
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.resource_monitors.fixed_heap.v3.FixedHeapConfig
+      max_heap_size_bytes: 2147483648

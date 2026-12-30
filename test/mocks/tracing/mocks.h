@@ -51,6 +51,8 @@ public:
   MOCK_METHOD(std::string, getBaggage, (absl::string_view key));
   MOCK_METHOD(std::string, getTraceId, (), (const));
   MOCK_METHOD(std::string, getSpanId, (), (const));
+  MOCK_METHOD(std::string, getTracestate, (), (const));
+  MOCK_METHOD(void, updateParent, (const TraceContext&, bool), (override));
 
   SpanPtr spawnChild(const Config& config, const std::string& name,
                      SystemTime start_time) override {
@@ -75,6 +77,7 @@ public:
   MOCK_METHOD(Span*, startSpan_,
               (const Config& config, TraceContext& trace_context,
                const StreamInfo::StreamInfo& stream_info, Tracing::Decision tracing_decision));
+  MOCK_METHOD(bool, usesParentSamplingAllowed, (), (const, override));
 };
 
 class MockDriver : public Driver {
@@ -93,6 +96,7 @@ public:
               (const Config& config, TraceContext& trace_context,
                const StreamInfo::StreamInfo& stream_info, const std::string& operation_name,
                Tracing::Decision tracing_decision));
+  MOCK_METHOD(bool, usesParentSamplingAllowed, (), (const, override));
 };
 
 class MockTracerManager : public TracerManager {

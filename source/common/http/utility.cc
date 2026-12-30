@@ -681,7 +681,7 @@ bool Utility::isH3UpgradeRequest(const RequestHeaderMap& headers) {
   return isH2UpgradeRequest(headers);
 }
 
-bool Utility::isWebSocketUpgradeRequest(const RequestHeaderMap& headers) {
+bool Utility::isWebSocketUpgradeRequest(const RequestOrResponseHeaderMap& headers) {
   return (isUpgrade(headers) &&
           absl::EqualsIgnoreCase(headers.getUpgradeValue(),
                                  Http::Headers::get().UpgradeValues.WebSocket));
@@ -796,7 +796,8 @@ Utility::PreparedLocalReplyPtr Utility::prepareLocalReply(const EncodeFunctions&
       std::move(body_text), encode_functions.encode_headers_, encode_functions.encode_data_});
 }
 
-void Utility::encodeLocalReply(const bool& is_reset, PreparedLocalReplyPtr prepared_local_reply) {
+void Utility::encodeLocalReply(absl::FunctionRef<bool()> is_aborted,
+                               PreparedLocalReplyPtr prepared_local_reply) {
   ASSERT(prepared_local_reply != nullptr);
   ResponseHeaderMapPtr response_headers{std::move(prepared_local_reply->response_headers_)};
 
@@ -813,21 +814,22 @@ void Utility::encodeLocalReply(const bool& is_reset, PreparedLocalReplyPtr prepa
 
   const bool bodyless_response = prepared_local_reply->response_body_.empty();
   prepared_local_reply->encode_headers_(std::move(response_headers), bodyless_response);
-  // encode_headers() may have changed the referenced is_reset so we need to test it
-  if (!bodyless_response && !is_reset) {
+  // The encode_headers_ callback may reset or abort the stream, so we check is_aborted() first.
+  if (!bodyless_response && !is_aborted()) {
     Buffer::OwnedImpl buffer(prepared_local_reply->response_body_);
     prepared_local_reply->encode_data_(buffer, true);
   }
 }
 
-void Utility::sendLocalReply(const bool& is_reset, const EncodeFunctions& encode_functions,
+void Utility::sendLocalReply(absl::FunctionRef<bool()> is_aborted,
+                             const EncodeFunctions& encode_functions,
                              const LocalReplyData& local_reply_data) {
-  // encode_headers() may reset the stream, so the stream must not be reset before calling it.
-  ASSERT(!is_reset);
+  // The stream must not be aborted before we encode headers.
+  ASSERT(!is_aborted());
   PreparedLocalReplyPtr prepared_local_reply =
       prepareLocalReply(encode_functions, local_reply_data);
 
-  encodeLocalReply(is_reset, std::move(prepared_local_reply));
+  encodeLocalReply(is_aborted, std::move(prepared_local_reply));
 }
 
 bool Utility::remoteAddressIsTrustedProxy(
@@ -1191,6 +1193,27 @@ const std::string Utility::resetReasonToString(const Http::StreamResetReason res
   }
 
   return "";
+}
+
+bool Utility::isConnectionResetReason(const Http::StreamResetReason reset_reason) {
+  return reset_reason == Http::StreamResetReason::LocalConnectionFailure ||
+         reset_reason == Http::StreamResetReason::RemoteConnectionFailure ||
+         reset_reason == Http::StreamResetReason::ConnectionTermination;
+}
+
+absl::string_view Utility::connectionResetDetails(const Network::Connection& connection,
+                                                  const Http::StreamResetReason reset_reason) {
+  // Only propagate for internal listener connections. Other connections (e.g. TLS) may or may not
+  // record a failure reason for the same close depending on whether the peer reset the TCP
+  // connection, which would make reset details nondeterministic.
+  const auto& remote_address = connection.connectionInfoProvider().remoteAddress();
+  if (isConnectionResetReason(reset_reason) && remote_address != nullptr &&
+      remote_address->type() == Network::Address::Type::EnvoyInternal &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.internal_listener_propagate_close_details")) {
+    return connection.transportFailureReason();
+  }
+  return {};
 }
 
 void Utility::transformUpgradeRequestFromH1toH2(RequestHeaderMap& headers) {

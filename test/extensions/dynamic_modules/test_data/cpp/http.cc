@@ -7,6 +7,8 @@
 
 #include "source/extensions/dynamic_modules/sdk/cpp/sdk.h"
 
+#include "test/extensions/dynamic_modules/test_data/cpp/pending_task.h"
+
 namespace Envoy {
 namespace DynamicModules {
 
@@ -557,6 +559,7 @@ public:
       (void)trace_id;
       auto span_id = span->getSpanID();
       (void)span_id;
+      headers.set("x-span-sampled", span->isSampled() ? "true" : "false");
       auto child = span->spawnChild("child");
       if (child != nullptr) {
         child->setTag("child-key", "child-value");
@@ -780,12 +783,17 @@ public:
   BodyStatus onRequestBody(BodyBuffer&, bool) override {
     // No namespace.
     if (auto val = handle_.getMetadataString("ns_req_body", "key"); val) {
-      assert(false && "expected no metadata");
+      std::abort();
     }
     // Set a string.
     handle_.setMetadata("ns_req_body", "key", "value");
     if (auto val = handle_.getMetadataString("ns_req_body", "key"); !val || *val != "value") {
       assert(false && "metadata key mismatch");
+    }
+    // An empty string value is present.
+    handle_.setMetadata("ns_req_body", "empty_key", "");
+    if (auto val = handle_.getMetadataString("ns_req_body", "empty_key"); !val || !val->empty()) {
+      std::abort();
     }
     // Try getting a string as number.
     if (auto val = handle_.getMetadataNumber("ns_req_body", "key"); val) {
@@ -797,7 +805,7 @@ public:
   HeadersStatus onResponseHeaders(HeaderMap&, bool) override {
     // No namespace.
     if (auto val = handle_.getMetadataString("ns_res_header", "key"); val) {
-      assert(false && "expected no metadata");
+      std::abort();
     }
     // Set a number.
     handle_.setMetadata("ns_res_header", "key", 123.0);
@@ -806,7 +814,7 @@ public:
     }
     // Try getting a number as string.
     if (auto val = handle_.getMetadataString("ns_res_header", "key"); val) {
-      assert(false && "metadata type mismatch");
+      std::abort();
     }
     return HeadersStatus::Continue;
   }
@@ -814,7 +822,7 @@ public:
   BodyStatus onResponseBody(BodyBuffer&, bool) override {
     // No namespace.
     if (auto val = handle_.getMetadataString("ns_res_body", "key"); val) {
-      assert(false && "expected no metadata");
+      std::abort();
     }
     // Set a string.
     handle_.setMetadata("ns_res_body", "key", "value");
@@ -915,14 +923,14 @@ public:
     if (handle_.getWorkerIndex() != 0) {
       std::abort();
     }
-    auto typed_before = handle_.getFilterStateTyped("envoy.test.http_typed_object_for_rust");
+    auto typed_before = handle_.getFilterStateTyped("envoy.test.http_typed_object_for_sdk");
     if (typed_before.has_value()) {
       std::abort();
     }
-    if (!handle_.setFilterStateTyped("envoy.test.http_typed_object_for_rust", "typed_value")) {
+    if (!handle_.setFilterStateTyped("envoy.test.http_typed_object_for_sdk", "typed_value")) {
       std::abort();
     }
-    auto typed_after = handle_.getFilterStateTyped("envoy.test.http_typed_object_for_rust");
+    auto typed_after = handle_.getFilterStateTyped("envoy.test.http_typed_object_for_sdk");
     if (!typed_after.has_value() || *typed_after != "typed_value") {
       std::abort();
     }
@@ -941,6 +949,11 @@ public:
 
   BodyStatus onRequestBody(BodyBuffer&, bool) override {
     testFilterState("req_body_key", "req_body_value");
+    // An empty value is present.
+    handle_.setFilterState("req_body_empty_key", "");
+    if (auto val = handle_.getFilterState("req_body_empty_key"); !val || !val->empty()) {
+      std::abort();
+    }
     return BodyStatus::Continue;
   }
 
@@ -977,7 +990,7 @@ private:
       assert(false && "filter state mismatch");
     }
     if (auto val = handle_.getFilterState("key"); val) {
-      assert(false && "filter state key found");
+      std::abort();
     }
   }
 
@@ -1082,6 +1095,34 @@ public:
 };
 
 REGISTER_HTTP_FILTER_CONFIG_FACTORY(BodyCallbacksConfigFactory, "body_callbacks");
+
+class PendingTaskFilter : public HttpFilter {
+public:
+  PendingTaskFilter(HttpFilterHandle& handle, const std::string& mode) : tasks_(handle, mode) {}
+
+  HeadersStatus onRequestHeaders(HeaderMap&, bool) override {
+    tasks_.start();
+    return HeadersStatus::Stop;
+  }
+  BodyStatus onRequestBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onRequestTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  HeadersStatus onResponseHeaders(HeaderMap&, bool) override { return HeadersStatus::Continue; }
+  BodyStatus onResponseBody(BodyBuffer&, bool) override { return BodyStatus::Continue; }
+  TrailersStatus onResponseTrailers(HeaderMap&) override { return TrailersStatus::Continue; }
+  void onStreamComplete() override {}
+  void onDestroy() override { tasks_.destroy(); }
+
+private:
+  PendingTaskOwner tasks_;
+};
+
+using PendingTaskHttpFactory = PendingTaskFactory<PendingTaskFilter, HttpFilter, HttpFilterHandle,
+                                                  HttpFilterFactory, HttpFilterConfigHandle>;
+using PendingTaskHttpConfigFactory =
+    PendingTaskConfigFactory<PendingTaskHttpFactory, HttpFilterFactory, HttpFilterConfigHandle,
+                             HttpFilterConfigFactory>;
+
+REGISTER_HTTP_FILTER_CONFIG_FACTORY(PendingTaskHttpConfigFactory, "pending_task");
 
 } // namespace DynamicModules
 } // namespace Envoy

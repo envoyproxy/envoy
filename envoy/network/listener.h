@@ -17,6 +17,7 @@
 #include "envoy/network/address.h"
 #include "envoy/network/connection.h"
 #include "envoy/network/connection_balancer.h"
+#include "envoy/network/hot_restart_drain_tracker.h"
 #include "envoy/network/listen_socket.h"
 #include "envoy/network/udp_packet_writer_handler.h"
 #include "envoy/server/overload/load_shed_point.h"
@@ -111,6 +112,9 @@ public:
    * @return factory for creating a listener.
    */
   virtual ActiveUdpListenerFactory& listenerFactory() PURE;
+
+  // Shared drain accounting for this listener's server, resolved on the main thread.
+  virtual std::shared_ptr<HotRestartDrainTracker> hotRestartDrainTracker() PURE;
 
   /**
    * @return factory for writing to a UDP socket.
@@ -515,6 +519,14 @@ public:
   virtual void enable() PURE;
 
   /**
+   * Notify a running stream listener on its worker thread that the whole listener started draining.
+   * Called once, before accepted connections are notified, and not once the listener has stopped.
+   * Other listener types do not receive this notification. It does not apply to temporary disabling
+   * or draining individual filter chains, which may continue to use the listener.
+   */
+  virtual void onDrain() {}
+
+  /**
    * Set the fraction of incoming connections that will be closed immediately
    * after being opened.
    */
@@ -600,7 +612,10 @@ public:
 
   /**
    * Deliver ``data`` to the correct worker by calling ``onDataWorker()``
-   * or ``post()`` on one of the registered workers.
+   * or ``post()`` on one of the registered workers. A ``dest_worker_index`` that is
+   * not one of this instance's workers (a hot restart parent's worker index, when the
+   * parent ran more workers) is delivered to ``dest_worker_index`` modulo the number
+   * of workers.
    */
   virtual void deliver(uint32_t dest_worker_index, UdpRecvData&& data) PURE;
 };

@@ -179,7 +179,7 @@ namespace %s {
   contents << absl::StrFormat(
       R"text(
 
-const ::cc_proto_descriptor_library::internal::FileDescriptorInfo kFileDescriptorInfo{
+ABSL_CONST_INIT const ::cc_proto_descriptor_library::internal::FileDescriptorInfo kFileDescriptorInfo{
     "%s",
     %s,
     kDeps

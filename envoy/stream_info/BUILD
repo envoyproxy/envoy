@@ -33,6 +33,7 @@ envoy_cc_library(
     hdrs = ["filter_state.h"],
     deps = [
         "//envoy/config:typed_config_interface",
+        "//source/common/common:assert_lib",
         "//source/common/common:fmt_lib",
         "//source/common/common:utility_lib",
         "//source/common/protobuf",
@@ -58,6 +59,10 @@ envoy_cc_library(
 envoy_cc_library(
     name = "stream_id_provider_interface",
     hdrs = ["stream_id_provider.h"],
+    deps = [
+        "//envoy/common:pure_lib",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
 )
 
 envoy_cc_library(

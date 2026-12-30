@@ -66,6 +66,7 @@ class UdpUpstream : public Router::GenericUpstream,
 public:
   UdpUpstream(Router::UpstreamToDownstream* upstream_to_downstream, Network::SocketPtr socket,
               Upstream::HostConstSharedPtr host, Event::Dispatcher& dispatcher);
+  ~UdpUpstream() override { *alive_ = false; }
 
   // GenericUpstream
   void encodeData(Buffer::Instance& data, bool end_stream) override;
@@ -79,7 +80,8 @@ public:
   const StreamInfo::BytesMeterSharedPtr& bytesMeter() override { return bytes_meter_; }
 
   // Network::UdpPacketProcessor
-  // Handles data received from the UDP Upstream.
+  // Serializes data received from the UDP Upstream into pending capsules. They are delivered
+  // downstream once the socket read loop is done, since delivering them may destroy this object.
   void processPacket(Network::Address::InstanceConstSharedPtr local_address,
                      Network::Address::InstanceConstSharedPtr peer_address,
                      Buffer::InstancePtr buffer, MonotonicTime receive_time, uint8_t tos,
@@ -107,6 +109,10 @@ public:
 private:
   void onSocketReadReady();
 
+  // Cleared on destruction so the read callback can tell if delivering data destroyed this.
+  const std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
+  // Capsules serialized from the packets received in the current socket read event.
+  Buffer::OwnedImpl pending_capsules_;
   Router::UpstreamToDownstream* upstream_to_downstream_;
   const Network::SocketPtr socket_;
   Upstream::HostConstSharedPtr host_;

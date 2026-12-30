@@ -8,6 +8,7 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/event/dispatcher_impl.h"
 #include "source/common/http/codec_client.h"
+#include "source/common/http/conn_pool_base.h"
 #include "source/common/http/http1/conn_pool.h"
 #include "source/common/http/utility.h"
 #include "source/common/network/raw_buffer_socket.h"
@@ -173,13 +174,22 @@ public:
 struct ActiveTestRequest {
   enum class Type { Pending, CreateConnection, Immediate };
 
-  ActiveTestRequest(Http1ConnPoolImplTest& parent, size_t client_index, Type type)
+  // With expect_pending_timer, the pool is expected to arm a pending request timer for the request.
+  ActiveTestRequest(Http1ConnPoolImplTest& parent, size_t client_index, Type type,
+                    bool expect_pending_timer = false)
       : parent_(parent), client_index_(client_index) {
     uint64_t active_rq_observed =
         parent_.cluster_->resourceManager(Upstream::ResourcePriority::Default).requests().count();
     uint64_t current_rq_total = parent_.cluster_->traffic_stats_->upstream_rq_total_.value();
     if (type == Type::CreateConnection) {
       parent.conn_pool_->expectClientCreate();
+    }
+    if (expect_pending_timer) {
+      // The pool arms the request's timer as it queues the request, before it creates a
+      // connection, so this timer is set up after the connect timer and its newer expectation
+      // takes the first createTimer() call.
+      pending_timer_ = new NiceMock<Event::MockTimer>(&parent.dispatcher_);
+      pending_timer_->timer_destroyed_ = &pending_timer_destroyed_;
     }
 
     if (type == Type::Immediate) {
@@ -239,12 +249,25 @@ struct ActiveTestRequest {
   NiceMock<MockRequestEncoder> request_encoder_;
   Http::ResponseDecoder* inner_decoder_{};
   ConnPoolCallbacks callbacks_;
+  Event::MockTimer* pending_timer_{};
+  bool pending_timer_destroyed_{};
 };
 
 /**
  * Verify that the pool's host is a member of the cluster the pool was constructed with.
  */
 TEST_F(Http1ConnPoolImplTest, Host) { EXPECT_EQ(cluster_.get(), &conn_pool_->host()->cluster()); }
+
+/**
+ * Verify that an HTTP/1 pool refuses to open an idle connection and creates none.
+ */
+TEST_F(Http1ConnPoolImplTest, OpenIdleConnectionNotSupported) {
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).Times(0);
+  EXPECT_EQ(ConnectionPool::OpenIdleConnectionResult::NotSupported,
+            conn_pool_->openIdleConnection());
+  EXPECT_TRUE(conn_pool_->isIdle());
+  CHECK_STATE(0 /*active*/, 0 /*pending*/, 0 /*capacity*/);
+}
 
 /**
  * Verify that connections are drained when requested.
@@ -405,6 +428,24 @@ TEST_F(Http1ConnPoolImplTest, RequestAndResponseWithoutDecoderHandle) {
   dispatcher_.clearDeferredDeleteList();
 }
 
+// An attach context reads use_response_decoder_handle when it is created, so a runtime change
+// applies to the next stream.
+TEST(HttpAttachContextTest, DecoderHandleFollowsRuntimeGuard) {
+  TestScopedRuntime runtime;
+  NiceMock<MockResponseDecoder> decoder;
+  NiceMock<ConnectionPool::MockCallbacks> callbacks;
+  const auto has_decoder_handle = [&]() -> bool {
+    HttpAttachContext context(&decoder, &callbacks);
+    return context.decoder_handle_ != nullptr && context.decoder_handle_->get().has_value();
+  };
+
+  EXPECT_TRUE(has_decoder_handle());
+  runtime.mergeValues({{"envoy.reloadable_features.use_response_decoder_handle", "false"}});
+  EXPECT_FALSE(has_decoder_handle());
+  runtime.mergeValues({{"envoy.reloadable_features.use_response_decoder_handle", "true"}});
+  EXPECT_TRUE(has_decoder_handle());
+}
+
 /**
  * Tests a request that generates a new connection, completes, and then a second request that uses
  * the same connection.
@@ -463,6 +504,47 @@ TEST_F(Http1ConnPoolImplTest, MaxPendingRequests) {
   dispatcher_.clearDeferredDeleteList();
 
   EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_rq_pending_overflow_.value());
+}
+
+/**
+ * Test that a request queued behind a host at its connection limit fails with PendingTimeout once
+ * the cluster's pending request timeout passes, and that a request that got its connection in time
+ * leaves no timer behind.
+ */
+TEST_F(Http1ConnPoolImplTest, PendingRequestTimeout) {
+  ON_CALL(*cluster_, pendingRqTimeout()).WillByDefault(Return(std::chrono::milliseconds(100)));
+  // Allow one connection, so that a second request has to wait for the first one's.
+  cluster_->resetResourceManager(1, 1024, 1024, 1, 1);
+  // Rebuild the pool, which reads the timeout when it is built.
+  upstream_ready_cb_ = new Event::MockSchedulableCallback(&dispatcher_);
+  conn_pool_ = std::make_unique<ConnPoolImplForTest>(dispatcher_, cluster_, random_,
+                                                     upstream_ready_cb_, overload_manager_);
+
+  ActiveTestRequest r1(*this, 0, ActiveTestRequest::Type::CreateConnection,
+                       /*expect_pending_timer=*/true);
+  r1.startRequest();
+  EXPECT_TRUE(r1.pending_timer_destroyed_);
+
+  ActiveTestRequest r2(*this, 0, ActiveTestRequest::Type::Pending, /*expect_pending_timer=*/true);
+  EXPECT_TRUE(r2.pending_timer_->enabled());
+  CHECK_STATE(1 /*active*/, 1 /*pending*/, 0 /*capacity*/);
+
+  EXPECT_CALL(r2.callbacks_.pool_failure_, ready());
+  r2.pending_timer_->invokeCallback();
+  EXPECT_EQ(ConnectionPool::PoolFailureReason::PendingTimeout, r2.callbacks_.reason_);
+  EXPECT_EQ("pending request timeout", r2.callbacks_.transport_failure_reason_);
+  EXPECT_EQ(conn_pool_->host(), r2.callbacks_.host_);
+  EXPECT_EQ(1U, cluster_->traffic_stats_->upstream_rq_pending_timeout_.value());
+  EXPECT_EQ(0U, cluster_->traffic_stats_->upstream_rq_cancelled_.value());
+  CHECK_STATE(1 /*active*/, 0 /*pending*/, 0 /*capacity*/);
+
+  conn_pool_->expectEnableUpstreamReady();
+  r1.completeResponse(false);
+
+  EXPECT_CALL(*conn_pool_, onClientDestroy());
+  conn_pool_->expectAndRunUpstreamReady();
+  conn_pool_->test_clients_[0].connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
+  dispatcher_.clearDeferredDeleteList();
 }
 
 /**

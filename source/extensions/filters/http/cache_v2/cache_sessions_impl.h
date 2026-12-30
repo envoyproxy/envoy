@@ -34,6 +34,13 @@ public:
 
   void setContentLength(uint64_t l) { content_length_ = l; }
 
+  // Moves a lookup that is still waiting for its result to the session that replaced its
+  // original session. The replacement's content length is not known until it has headers.
+  void setSession(std::shared_ptr<CacheSession> entry) {
+    entry_ = std::move(entry);
+    content_length_ = 0;
+  }
+
 private:
   ActiveLookupRequestPtr lookup_;
   std::shared_ptr<CacheSession> entry_;
@@ -99,6 +106,11 @@ public:
     std::unique_ptr<ActiveLookupContext> context_;
   };
 
+  // Creates a session which takes over lookup_subscribers from a session whose cache entry
+  // was replaced. It starts Pending, so that new lookups wait for the same response.
+  CacheSession(std::weak_ptr<CacheSessionsImpl> cache_sessions, const Key& key,
+               std::vector<LookupSubscriber>&& lookup_subscribers);
+
 private:
   enum class State {
     // New state means this is the first client of the cache entry - it should immediately
@@ -123,7 +135,9 @@ private:
     // If the passed-through response turns out to be cacheable (i.e. upstream has changed
     // cache headers), client should update state to Writing, or, if state is already changed,
     // client should abort the new upstream request and use the shared one.
-    NotCacheable
+    NotCacheable,
+    // Failed sessions remain failed for existing readers. New lookups use a new session.
+    Failed
   };
 
   EndStream endStreamAfterHeaders() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
@@ -162,6 +176,18 @@ private:
   void performValidation() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void processSuccessfulValidation(Http::ResponseHeaderMapPtr headers)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
+  // Called when a validation response means the cache entry must be replaced. Readers that
+  // already use this session keep reading its entry, so instead of clearing the entry this
+  // retires the session from new lookups (as for State::Failed) and moves the lookups waiting
+  // on the validation to a new session. If upstream sent a new response, its headers and
+  // upstream_request_ go to the new session; otherwise the new session requests one.
+  void handOverToReplacement(Http::ResponseHeaderMapPtr headers, EndStream end_stream,
+                             bool range_header_was_stripped) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // Called on the replacement session to continue the lookups handed over to it.
+  void takeOverLookups(UpstreamRequestPtr upstream_request, Http::ResponseHeaderMapPtr headers,
+                       EndStream end_stream, bool range_header_was_stripped)
+      ABSL_LOCKS_EXCLUDED(mu_);
 
   // If the headers include vary, update all blocked subscribers with their new keys
   // and returns true. Otherwise returns false.
@@ -214,7 +240,7 @@ private:
   bool canReadBodyRangeFromCacheEntry(BodySubscriber& subscriber);
   void onBodyChunkFromCache(AdjustedByteRange range, Buffer::InstancePtr buffer,
                             EndStream end_stream) ABSL_LOCKS_EXCLUDED(mu_);
-  void onCacheError() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  void onCacheError(bool reset_lookups = true) ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   void doCacheEntryInvalid() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
   void doCacheMiss() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu_);
@@ -252,12 +278,32 @@ private:
   std::vector<TrailerSubscriber> trailer_subscribers_ ABSL_GUARDED_BY(mu_);
   UpstreamRequestPtr upstream_request_ ABSL_GUARDED_BY(mu_);
   bool read_action_in_flight_ ABSL_GUARDED_BY(mu_) = false;
+  // Set when a validation response replaced this session's cache entry. This session keeps
+  // serving the readers it already has; new lookups go to the replacement.
+  std::shared_ptr<CacheSession> replacement_ ABSL_GUARDED_BY(mu_);
 
   // The following fields and functions are only used by CacheSessions.
   friend class CacheSessionsImpl;
   bool inserting() const {
+    std::shared_ptr<CacheSession> replacement;
+    {
+      absl::MutexLock lock(mu_);
+      if (state_ == State::Inserting) {
+        return true;
+      }
+      replacement = replacement_;
+    }
+    // A replaced session stays in entries_ until its key is looked up again, so it must not
+    // expire while its replacement is inserting. Only one session's lock is held at a time.
+    return replacement != nullptr && replacement->inserting();
+  }
+  bool failed() const {
     absl::MutexLock lock(mu_);
-    return state_ == State::Inserting;
+    return state_ == State::Failed;
+  }
+  std::shared_ptr<CacheSession> replacement() const {
+    absl::MutexLock lock(mu_);
+    return replacement_;
   }
   void setExpiry(SystemTime expiry) { expires_at_ = expiry; }
   bool isExpiredAt(SystemTime t) const { return expires_at_ < t && !inserting(); }
@@ -298,8 +344,7 @@ private:
   // their own mutex. Since it's only held for a short time and is related to
   // async operations, it seems unlikely that mutex contention would be a
   // significant bottleneck.
-  absl::flat_hash_map<Key, std::shared_ptr<CacheSession>, MessageUtil, MessageUtil>
-      entries_ ABSL_GUARDED_BY(mu_);
+  absl::flat_hash_map<SerializedKey, std::shared_ptr<CacheSession>> entries_ ABSL_GUARDED_BY(mu_);
 
   friend class CacheSession;
 };

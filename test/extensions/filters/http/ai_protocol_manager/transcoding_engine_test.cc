@@ -212,8 +212,11 @@ TEST(TranscodingEngineTest, TranscodingEngineMaps_OpenAiSchema_PassthroughIr) {
   EXPECT_EQ(payload, original_snapshot);
 
   // Step 2: From IR (IR -> OpenAI)
-  ASSERT_THAT(requestFromIr(engine, LLMProtocol::OpenAiChatCompletions, payload), IsOk());
+  std::optional<std::string> rewritten_path;
+  ASSERT_THAT(requestFromIr(engine, LLMProtocol::OpenAiChatCompletions, payload, &rewritten_path),
+              IsOk());
   EXPECT_EQ(payload, original_snapshot);
+  EXPECT_THAT(rewritten_path, testing::Optional(std::string("/v1/chat/completions")));
 
   // Validate against OpenAI Chat Completions RequestSchema
   const PayloadSchema* openai_schema =
@@ -823,10 +826,10 @@ TEST(TranscodingEngineTest, RegisterPackKeepsSchemasAlreadySetOnThePack) {
   // No schemas are passed as arguments, so the pack's own `dialect_schema` must survive.
   ASSERT_THAT(engine.registerPack(std::move(pack)), IsOk());
 
-  // `model` is `.required()` in Anthropic's schema. If the pack's schema had been cleared, this
-  // payload would transcode without complaint.
+  // `max_tokens` is `.required()` in Anthropic's schema. If the pack's schema had been cleared,
+  // this payload would transcode without complaint.
   nlohmann::json payload = nlohmann::json::parse(R"({
-    "max_tokens": 10,
+    "model": "claude-sonnet-4-20250514",
     "messages": [{"role": "user", "content": "Hi"}]
   })");
 
