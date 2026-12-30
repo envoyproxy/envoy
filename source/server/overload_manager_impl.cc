@@ -462,10 +462,6 @@ bool OverloadAction::updateResourcePressure(const std::string& name, double pres
   if (!it->second->updateValue(pressure)) {
     return false;
   }
-  const auto trigger_new_state = it->second->actionState();
-  active_gauge_.set(trigger_new_state.isSaturated() ? 1 : 0);
-  scale_percent_gauge_.set(trigger_new_state.value().value() * 100);
-
   {
     // Compute the new state as the maximum over all trigger states.
     OverloadActionState new_state = OverloadActionState::inactive();
@@ -478,6 +474,8 @@ bool OverloadAction::updateResourcePressure(const std::string& name, double pres
     state_ = new_state;
   }
 
+  active_gauge_.set(state_.isSaturated() ? 1 : 0);
+  scale_percent_gauge_.set(state_.value().value() * 100);
   return state_.value() != old_state.value();
 }
 
