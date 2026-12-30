@@ -788,6 +788,28 @@ TEST_P(OdCdsIntegrationTest, OnDemandClusterDiscoveryTimesOut) {
 //  - odcds initiates a connection with a request for the cluster
 //  - a response says the there is no such cluster
 //  - request is resumed
+// tests a scenario when:
+//  - making a request whose cluster header has the xdstp: scheme but does not decode
+//  - the request gets 503 without a discovery request
+TEST_P(OdCdsIntegrationTest, OnDemandClusterDiscoveryForUndecodableXdstpCluster) {
+  addPerRouteConfig(OdCdsIntegrationHelper::createPerRouteConfig(
+                        OdCdsIntegrationHelper::createOdCdsConfigSource("odcds_cluster"), 2500),
+                    "integration", {});
+  initialize();
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                 {":path", "/"},
+                                                 {":scheme", "http"},
+                                                 {":authority", "vhost.first"},
+                                                 {"Pick-This-Cluster", "xdstp://a.invalid"}};
+  IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(request_headers);
+  ASSERT_TRUE(response->waitForEndStream());
+  verifyResponse(std::move(response), "503", {}, {});
+  EXPECT_EQ(0, test_server_->counter("cluster_manager.odcds.discovery_attempt")->value());
+
+  cleanupUpstreamAndDownstream();
+}
+
 TEST_P(OdCdsIntegrationTest, OnDemandClusterDiscoveryForNonexistentCluster) {
   access_log_name_ = TestEnvironment::temporaryPath(TestUtility::uniqueFilename());
   addDiscoveryAccessLog(config_helper_, access_log_name_);

@@ -537,6 +537,19 @@ TEST_F(ODCDTest, TestGlobClusterNameDiscoveredWithRuntimeGuardDisabled) {
   EXPECT_EQ(callback_call_count_, 0);
 }
 
+// Check that a requested name with the xdstp: scheme that does not decode is answered as missing
+// without calling into ODCDS.
+TEST_F(ODCDTest, TestUndecodableXdstpClusterNameAnsweredMissingWithoutDiscovery) {
+  EXPECT_CALL(*odcds_, updateOnDemand(_)).Times(0);
+  for (const std::string name :
+       {"xdstp:", "xdstp://auth", "xdstp://auth/", "xdstp://auth//ns/foo"}) {
+    auto handle = odcds_handle_->requestOnDemandClusterDiscovery(
+        name, createCallback(ClusterDiscoveryStatus::Missing), timeout_);
+  }
+  EXPECT_EQ(callback_call_count_, 4);
+  EXPECT_EQ(0, factory_.stats_.counter("cluster_manager.odcds.discovery_attempt").value());
+}
+
 } // namespace
 } // namespace Upstream
 } // namespace Envoy
