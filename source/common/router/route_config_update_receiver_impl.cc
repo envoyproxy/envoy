@@ -370,6 +370,19 @@ void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
                                                    : base_.route_config_name_;
         const std::string alias =
             VhdsSubscription::domainNameToAlias(route_config_name, for_domain);
+        // Checked before the initial wildcard latch below, which would otherwise queue the alias
+        // and subscribe to it once the wildcard response arrives.
+        if (Runtime::runtimeFeatureEnabled("envoy.restart_features.xds_prefix_glob_subscription") &&
+            Envoy::Config::Utility::hasPrefixGlobSuffix(alias)) {
+          // A host of "*" would make the alias the "<route_config_name>/*" glob, which subscribes
+          // to every virtual host of the route configuration. Answer it as not found instead.
+          thread_local_dispatcher.post([route_config_updated_cb] {
+            if (auto callback = route_config_updated_cb.lock()) {
+              (*callback)(false);
+            }
+          });
+          return;
+        }
         if (const auto wildcard_it = requested_vhds_resource_ids_.find(WildcardResourceId);
             wildcard_it != requested_vhds_resource_ids_.end()) {
           if (!wildcard_it->second) {
@@ -382,17 +395,6 @@ void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
             notifyCallback(*config, alias, thread_local_dispatcher, route_config_updated_cb);
             return;
           }
-        }
-        if (Runtime::runtimeFeatureEnabled("envoy.restart_features.xds_prefix_glob_subscription") &&
-            Envoy::Config::Utility::hasPrefixGlobSuffix(alias)) {
-          // A host of "*" would make the alias the "<route_config_name>/*" glob, which subscribes
-          // to every virtual host of the route configuration. Answer it as not found instead.
-          thread_local_dispatcher.post([route_config_updated_cb] {
-            if (auto callback = route_config_updated_cb.lock()) {
-              (*callback)(false);
-            }
-          });
-          return;
         }
         if (Runtime::runtimeFeatureEnabled("envoy.reloadable_features.vhds_answered_alias_cache") &&
             vhdsResourceIdAnswered(alias)) {

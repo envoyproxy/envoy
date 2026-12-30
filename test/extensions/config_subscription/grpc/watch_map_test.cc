@@ -1195,8 +1195,11 @@ TEST(WatchMapTest, EmptyPrefixGlobIsNotSubscribed) {
   WatchMap watch_map("ClusterLoadAssignmentType", &config_validators, {}, dispatcher,
                      /*is_delta=*/true);
   Watch* watch = watch_map.addWatch(callbacks, resource_decoder);
-  EXPECT_ENVOY_BUG(watch_map.updateWatchInterest(watch, {"/*"}),
-                   "the \"/*\" glob is invalid and is not subscribed to");
+  // Config can name "/*", so it is only logged.
+  AddedRemoved empty_glob_added_removed({}, {});
+  EXPECT_LOG_CONTAINS("warn", "the \"/*\" glob is invalid and is not subscribed to",
+                      empty_glob_added_removed = watch_map.updateWatchInterest(watch, {"/*"}));
+  EXPECT_TRUE(empty_glob_added_removed.added_.empty());
 
   // Whether or not "/*" was recorded on the watch above, it never reaches the subscription.
   AddedRemoved added_removed = watch_map.updateWatchInterest(watch, {"ns1/*"});

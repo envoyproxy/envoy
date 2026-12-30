@@ -576,8 +576,9 @@ WatchMap::findAdditions(const absl::flat_hash_set<std::string>& newly_added_to_w
   absl::flat_hash_set<std::string> newly_added_to_subscription;
   for (const auto& name : newly_added_to_watch) {
     if (enable_prefix_glob_subscription_ && name == EmptyPrefixGlob) {
-      // A glob with an empty prefix is invalid, so it is never subscribed to.
-      IS_ENVOY_BUG("WatchMap: the \"/*\" glob is invalid and is not subscribed to");
+      // A glob with an empty prefix is invalid, so it is never subscribed to. Config can name it,
+      // so this is not a bug; the watch is left to its initial fetch timeout.
+      ENVOY_LOG(warn, "WatchMap: the \"/*\" glob is invalid and is not subscribed to");
       continue;
     }
     if (enable_prefix_glob_subscription_ && Utility::isPrefixGlob(name)) {

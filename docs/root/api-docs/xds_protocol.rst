@@ -973,6 +973,45 @@ waiting for a timeout, as would be done in the SotW protocol variants. However, 
 encouraged to use a timeout to protect against the case where the management server fails to send
 a response in a timely manner.
 
+.. _xds_protocol_delta_prefix_glob:
+
+Glob collection subscriptions
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Envoy supports single-level glob collection subscriptions for resource names that are not
+``xdstp://`` URIs, following the `xRFC TP4 proposal <https://github.com/cncf/xds/pull/149>`_, which
+is still an open proposal. They are only supported by the incremental xDS protocol variants.
+
+A client subscribes to the collection ``<prefix>/*`` by listing it in
+:ref:`resource_names_subscribe <envoy_v3_api_field_service.discovery.v3.DeltaDiscoveryRequest.resource_names_subscribe>`.
+The server then sends every resource whose name is ``<prefix>/<id>``, where ``<id>`` is non-empty
+and contains no ``/``. For example, ``foo/*`` covers ``foo/bar``, but not ``foo/bar/baz`` (which
+``foo/bar/*`` covers) or ``foo/``. The prefix must be non-empty, so Envoy never subscribes to
+``/*``. Since a name ending in ``/*`` always refers to a collection, Envoy rejects a response that
+contains a resource with such a name.
+
+The resources received via a glob are tracked like any other resource: their versions are sent in
+:ref:`initial_resource_versions <envoy_v3_api_field_service.discovery.v3.DeltaDiscoveryRequest.initial_resource_versions>`
+when the stream reconnects, and :ref:`heartbeats <xds_protocol_TTL>` and TTLs apply to them. A
+server removes a single member of the collection by listing its name in
+:ref:`removed_resources <envoy_v3_api_field_service.discovery.v3.DeltaDiscoveryResponse.removed_resources>`.
+
+When no resource matches a glob, the server lists ``<prefix>/*`` itself in
+:ref:`removed_resources <envoy_v3_api_field_service.discovery.v3.DeltaDiscoveryResponse.removed_resources>`.
+This tells the client that the collection is empty: Envoy removes every resource it holds under
+the glob, except the resources it also subscribes to by their exact names. The glob itself stays
+subscribed, and the server sends new members as they appear.
+
+Unlike the wildcard (``*``), a glob covers a resource by its name alone, so there is no ambiguity
+to resolve when the client unsubscribes from a specific resource that a subscribed glob also
+covers: Envoy keeps the resource as a member of the glob, and the server does not need to send it
+again. When the client unsubscribes from a glob, Envoy drops the resources it received via the
+glob, except those still covered by the wildcard or subscribed to by their exact names.
+
+This behavior can be disabled by setting the runtime guard
+``envoy.restart_features.xds_prefix_glob_subscription`` to ``false``, in which case a name ending
+in ``/*`` is a plain resource name.
+
 .. _extension_envoy.config_subscription.rest:
 
 REST-JSON polling subscriptions

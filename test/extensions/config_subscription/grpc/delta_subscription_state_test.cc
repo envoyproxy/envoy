@@ -1827,10 +1827,11 @@ TEST_F(DeltaSubscriptionStateTestBlank, WildcardKeepsUnsubscribedExplicitNameAmb
   EXPECT_TRUE(req->initial_resource_versions().empty());
 }
 
-TEST_F(DeltaSubscriptionStateTestBlank, UnsubscribingPrefixGlobDropsAmbiguousResourcesUnderIt) {
+TEST_F(DeltaSubscriptionStateTestBlank, UnsubscribingPrefixGlobDropsExplicitNameKeptUnderIt) {
   updateSubscriptionInterest({"ns1/*", "ns1/a", "other"}, {});
   getNextRequestAckless();
   deliverSimpleDiscoveryResponse({{"ns1/a", "1"}, {"other", "2"}}, {}, "d1");
+  // ns1/a is kept under ns1/*.
   updateSubscriptionInterest({}, {"ns1/a"});
   getNextRequestAckless();
 
@@ -1848,11 +1849,14 @@ TEST_F(DeltaSubscriptionStateTestBlank, UnsubscribingWildcardMovesCoveredResourc
   getNextRequestAckless();
   deliverSimpleDiscoveryResponse({{"ns1/a", "1"}, {"ns2/b", "2"}, {"ns1/c", "3"}}, {}, "d1");
 
-  // ns1/a stays a wildcard resource when ns1/* is added, and ns1/c becomes ambiguous.
-  updateSubscriptionInterest({"ns1/*"}, {"ns1/c"});
+  // ns1/c becomes ambiguous before ns1/* is added; with both in one call, ns1/* would take it.
+  updateSubscriptionInterest({}, {"ns1/c"});
+  getNextRequestAckless();
+  // ns1/a stays a wildcard resource and ns1/c stays ambiguous when ns1/* is added.
+  updateSubscriptionInterest({"ns1/*"}, {});
   getNextRequestAckless();
 
-  // Only what ns1/* still covers is kept.
+  // Only what ns1/* still covers is kept, including the ambiguous ns1/c.
   EXPECT_CALL(*ttl_timer_, disableTimer());
   updateSubscriptionInterest({}, {WildcardStr});
   auto req = getNextRequestAckless();
@@ -1866,9 +1870,15 @@ TEST_F(DeltaSubscriptionStateTestBlank, UnsubscribingWildcardMovesCoveredResourc
   // ns1/a is now tracked under ns1/*, so a body-less resource at its version is a heartbeat.
   EXPECT_CALL(*ttl_timer_, disableTimer());
   deliverDiscoveryResponse(populateRepeatedResource({{"ns1/a", "1"}}), {}, "d2", "n2", true, 0);
-  deliverSimpleDiscoveryResponse({}, {"ns1/a", "ns1/c"}, "d3");
+
+  // Nothing covers ns1/a or the ambiguous ns1/c once ns1/* is gone.
+  EXPECT_CALL(*ttl_timer_, disableTimer());
+  updateSubscriptionInterest({"other"}, {"ns1/*"});
+  getNextRequestAckless();
   markStreamFresh(true);
-  EXPECT_TRUE(getNextRequestAckless()->initial_resource_versions().empty());
+  req = getNextRequestAckless();
+  EXPECT_THAT(req->resource_names_subscribe(), UnorderedElementsAre("other"));
+  EXPECT_TRUE(req->initial_resource_versions().empty());
 }
 
 TEST_F(DeltaSubscriptionStateTestBlank, UnsubscribingPrefixGlobKeepsResourcesCoveredByWildcard) {
@@ -1942,8 +1952,9 @@ TEST_F(DeltaSubscriptionStateTestBlank, PrefixGlobInRemovedResourcesClearsCollec
 TEST_F(DeltaSubscriptionStateTestBlank, PrefixGlobInRemovedResourcesClearsWildcardAndAmbiguous) {
   updateSubscriptionInterest({WildcardStr, "ns1/c"}, {});
   getNextRequestAckless();
-  deliverSimpleDiscoveryResponse({{"ns1/a", "1"}, {"ns1/c", "2"}, {"ns2/b", "3"}}, {}, "d1");
-  // ns1/c becomes ambiguous and ns1/a stays a wildcard resource once ns1/* is added.
+  deliverSimpleDiscoveryResponse({{"ns1/a", "1"}, {"ns1/c", "2"}, {"ns2/b", "3"}, {"ns1/d", "5"}},
+                                 {}, "d1");
+  // ns1/c becomes ambiguous, and ns1/a and ns1/d stay wildcard resources once ns1/* is added.
   updateSubscriptionInterest({}, {"ns1/c"});
   getNextRequestAckless();
   updateSubscriptionInterest({"ns1/*"}, {});
@@ -1953,7 +1964,7 @@ TEST_F(DeltaSubscriptionStateTestBlank, PrefixGlobInRemovedResourcesClearsWildca
   EXPECT_CALL(*ttl_timer_, disableTimer());
   EXPECT_EQ(Grpc::Status::WellKnownGrpcStatus::Ok,
             deliverDiscoveryResponseExpectingRemoved({{"ns1/a", "4"}}, {"ns1/*"}, "d2",
-                                                     {"ns1/*", "ns1/c"})
+                                                     {"ns1/*", "ns1/c", "ns1/d"})
                 .error_detail_.code());
   markStreamFresh(true);
   auto req = getNextRequestAckless();
