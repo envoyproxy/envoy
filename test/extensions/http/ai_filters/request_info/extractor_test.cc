@@ -296,6 +296,28 @@ TEST(RequestInfoExtractorTest, UnspecifiedReadsSharedAttributesOnly) {
   EXPECT_FALSE(attrs.malformed);
 }
 
+TEST(RequestInfoExtractorTest, GeminiInteractionsReadsModelAndStream) {
+  constexpr absl::string_view path = "/v1beta/interactions";
+  RequestAttributes attrs =
+      extract(LLMProtocol::GeminiInteractions,
+              R"({"model":"gemini-3.8-flash","stream":true,"input":"hi"})", path);
+  EXPECT_EQ(attrs.llm_protocol, LLMProtocol::GeminiInteractions);
+  EXPECT_EQ(attrs.model, "gemini-3.8-flash");
+  EXPECT_EQ(attrs.stream, true);
+  EXPECT_FALSE(attrs.malformed);
+
+  // A request for an agent leaves `model` out, or null.
+  for (const std::string& payload : std::vector<std::string>{
+           R"({"agent":"deep-research","stream":false,"input":"hi"})",
+           R"({"model":null,"agent":"deep-research","stream":false,"input":"hi"})",
+       }) {
+    attrs = extract(LLMProtocol::GeminiInteractions, payload, path);
+    EXPECT_TRUE(attrs.model.empty()) << payload;
+    EXPECT_EQ(attrs.stream, false) << payload;
+    EXPECT_FALSE(attrs.malformed) << payload;
+  }
+}
+
 TEST(RequestInfoExtractorTest, AbsentAttributesStayAbsent) {
   for (const LLMProtocol protocol :
        {LLMProtocol::Unspecified, LLMProtocol::OpenAiChatCompletions, LLMProtocol::OpenAiResponses,
