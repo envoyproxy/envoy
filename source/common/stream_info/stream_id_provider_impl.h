@@ -8,6 +8,9 @@
 namespace Envoy {
 namespace StreamInfo {
 
+// Parse the first eight hexadecimal digits used for stable sampling. Ignore the rest of the ID.
+std::optional<uint64_t> parseUuidPrefix(absl::string_view id);
+
 // Simple implementation of StreamIdProvider that returns the unique
 // stream ID.
 class StreamIdProviderImpl : public StreamIdProvider {
@@ -20,7 +23,7 @@ public:
   }
 
   // This is only supported for UUID format ids.
-  std::optional<uint64_t> toInteger() const override;
+  std::optional<uint64_t> toInteger() const override { return parseUuidPrefix(id_); }
 
 private:
   const std::string id_;
