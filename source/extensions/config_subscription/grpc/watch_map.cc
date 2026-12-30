@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <functional>
 
+#include "envoy/config/endpoint/v3/endpoint.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/secret.pb.h"
 #include "envoy/service/discovery/v3/discovery.pb.h"
 
@@ -388,7 +389,7 @@ void WatchMap::onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
   // A name absent from a state-of-the-world response is not evicted: for explicitly named
   // types (EDS, RDS, ...) the server may legitimately send a subset, and the watches that
   // already hold the resource keep it too. The cache follows what those watches hold.
-  if (replay_enabled_) {
+  if (replay_enabled_ && !eds_resources_cache_.has_value()) {
     for (uint32_t resource_idx = 0; resource_idx < resources.size(); ++resource_idx) {
       if (interesting_resources[resource_idx] &&
           !delivery.rejected(resources[resource_idx]->name())) {
@@ -406,7 +407,8 @@ void WatchMap::onConfigUpdate(const std::vector<DecodedResourcePtr>& resources,
         const envoy::config::endpoint::v3::ClusterLoadAssignment& cluster_load_assignment =
             Envoy::Protobuf::DynamicCastMessage<envoy::config::endpoint::v3::ClusterLoadAssignment>(
                 resource.get()->resource());
-        eds_resources_cache_->setResource(resource.get()->name(), cluster_load_assignment);
+        eds_resources_cache_->setResource(resource.get()->name(), cluster_load_assignment,
+                                          version_info);
       }
     }
     // Note: No need to remove resources from the cache, as currently only non-collection
@@ -523,7 +525,7 @@ void WatchMap::onConfigUpdate(
     }
   }
 
-  if (replay_enabled_) {
+  if (replay_enabled_ && !eds_resources_cache_.has_value()) {
     for (const auto& resource : decoded_resources) {
       if (!delivery.rejected(resource->name())) {
         cacheResource(*resource, resource->version());
@@ -543,7 +545,8 @@ void WatchMap::onConfigUpdate(
       const envoy::config::endpoint::v3::ClusterLoadAssignment& cluster_load_assignment =
           Envoy::Protobuf::DynamicCastMessage<envoy::config::endpoint::v3::ClusterLoadAssignment>(
               resource->resource());
-      eds_resources_cache_->setResource(resource->name(), cluster_load_assignment);
+      eds_resources_cache_->setResource(resource->name(), cluster_load_assignment,
+                                        system_version_info);
     }
     // No need to remove resources from the cache, as currently only non-collection
     // subscriptions are supported, and these resources are removed in the call
@@ -627,14 +630,57 @@ void WatchMap::cacheResource(const DecodedResource& resource, const std::string&
                                      CachedResource{std::move(copy), resource.aliases(), version});
 }
 
+bool WatchMap::hasCachedResource(const std::string& name) {
+  if (eds_resources_cache_.has_value()) {
+    return eds_resources_cache_->getResource(name, nullptr).has_value();
+  }
+  return cached_resources_.contains(name);
+}
+
+std::optional<WatchMap::CachedResource> WatchMap::copyCachedResource(const std::string& name) {
+  // Merge into an empty message rather than CopyFrom(); see cacheResource().
+  if (eds_resources_cache_.has_value()) {
+    // The EDS cache holds what the watches already on this name hold. A delta removal does not
+    // clear it, but EdsClusterImpl ignores removals too, so a late watch ends up the same.
+    auto cached = eds_resources_cache_->getResource(name, nullptr);
+    if (!cached.has_value()) {
+      return std::nullopt;
+    }
+    Protobuf::Arena::UniquePtr<Protobuf::Message> copy =
+        Protobuf::Arena::UnsafeWrapUniquePtr(nullptr, cached->New());
+    copy->CheckTypeAndMergeFrom(*cached);
+    return CachedResource{std::move(copy), {}, eds_resources_cache_->resourceVersion(name)};
+  }
+  auto cached = cached_resources_.find(name);
+  if (cached == cached_resources_.end()) {
+    return std::nullopt;
+  }
+  Protobuf::Arena::UniquePtr<Protobuf::Message> copy =
+      Protobuf::Arena::UnsafeWrapUniquePtr(nullptr, cached->second.resource_->New());
+  copy->CheckTypeAndMergeFrom(*cached->second.resource_);
+  return CachedResource{std::move(copy), cached->second.aliases_, cached->second.version_};
+}
+
 void WatchMap::queueReplay(Watch* watch, const std::string& name) {
   // A watch that has already been notified holds a state built from server responses; only a
   // watch that has never heard anything is caught up from the cache.
-  if (!replay_enabled_ || watch->notified_ || !cached_resources_.contains(name) ||
+  if (!replay_enabled_ || watch->notified_ ||
       !Runtime::runtimeFeatureEnabled("envoy.reloadable_features.xds_replay_cached_resources")) {
     return;
   }
+  // EDS replay has its own guard, since it reaches every re-created cluster.
+  if (eds_resources_cache_.has_value() &&
+      !Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.xds_replay_cached_eds_resources")) {
+    return;
+  }
+  if (!hasCachedResource(name)) {
+    return;
+  }
   pending_replays_[watch].insert(name);
+  if (replay_cb_ == nullptr) {
+    replay_cb_ = dispatcher_.createSchedulableCallback([this] { replayCachedResources(); });
+  }
   replay_cb_->scheduleCallbackNextIteration();
 }
 
@@ -655,19 +701,18 @@ void WatchMap::replayCachedResources() {
       // The entry may be gone if a delta removal followed the join, e.g. a watch added from
       // inside the removal's own callbacks, which are not told about the removal. The interest
       // check is defensive: findRemovals() already drops a name the watch stopped watching.
-      auto cached = cached_resources_.find(name);
-      if (cached == cached_resources_.end() || !watch->resource_names_.contains(name)) {
+      if (!watch->resource_names_.contains(name)) {
         continue;
       }
-      // Merge into an empty message rather than CopyFrom(); see cacheResource().
-      Protobuf::Arena::UniquePtr<Protobuf::Message> copy =
-          Protobuf::Arena::UnsafeWrapUniquePtr(nullptr, cached->second.resource_->New());
-      copy->CheckTypeAndMergeFrom(*cached->second.resource_);
-      decoded.push_back(std::make_unique<DecodedResourceImpl>(
-          std::move(copy), name, cached->second.aliases_, cached->second.version_,
-          /*from_cache=*/true));
+      std::optional<CachedResource> cached = copyCachedResource(name);
+      if (!cached.has_value()) {
+        continue;
+      }
+      version = cached->version_;
+      decoded.push_back(std::make_unique<DecodedResourceImpl>(std::move(cached->resource_), name,
+                                                              std::move(cached->aliases_), version,
+                                                              /*from_cache=*/true));
       refs.emplace_back(*decoded.back());
-      version = cached->second.version_;
     }
     if (refs.empty()) {
       continue;
