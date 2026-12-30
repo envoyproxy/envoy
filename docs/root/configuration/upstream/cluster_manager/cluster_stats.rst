@@ -103,7 +103,7 @@ Every cluster has a statistics tree rooted at *cluster.<name>.* with the followi
   upstream_rq_total, Counter, Total requests
   upstream_rq_active, Gauge, Total active requests
   upstream_rq_pending_total, Counter, Total requests pending a connection pool connection
-  upstream_rq_active_overflow, Counter, Total requests rejected because the ``max_requests`` circuit breaker was exhausted while attaching to a ready upstream connection (see ``envoy.reloadable_features.skip_pending_overflow_count_on_active_rq``)
+  upstream_rq_active_overflow, Counter, Total requests rejected because the ``max_requests`` circuit breaker was exhausted while attaching to a ready upstream connection
   upstream_rq_pending_overflow, Counter, Total requests that overflowed connection pool or requests (mainly for HTTP/2 and above) circuit breaking and were failed
   upstream_rq_pending_failure_eject, Counter, Total requests that were failed due to a connection pool connection failure or remote connection termination
   upstream_rq_pending_timeout, Counter, Total waits in a connection pool's queue that were failed because they lasted longer than the :ref:`pending request timeout <envoy_v3_api_field_config.cluster.v3.Cluster.QueuingPolicies.pending_rq_timeout>`
@@ -140,7 +140,7 @@ Every cluster has a statistics tree rooted at *cluster.<name>.* with the followi
   update_success, Counter, Total successful cluster membership updates by service discovery
   update_failure, Counter, Total failed cluster membership updates by service discovery
   update_duration, Histogram, Amount of time in milliseconds spent updating configs
-  update_empty, Counter, Total cluster membership updates ending with empty cluster load assignment and continuing with previous config
+  update_empty, Counter, "Total cluster membership updates ending with empty cluster load assignment and continuing with previous config, or DNS resolutions with no addresses that :ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>` holds"
   update_no_rebuild, Counter, Total successful cluster membership updates that didn't result in any cluster load balancing structure rebuilds
   version, Gauge, Hash of the contents from the last successful API fetch
   warming_state, Gauge, Current cluster warming state

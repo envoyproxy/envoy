@@ -60,6 +60,7 @@ envoy_cc_library(
         "//envoy/runtime:runtime_interface",
         "//envoy/server/overload:thread_local_overload_state",
         "//source/common/common:interval_value",
+        "@abseil-cpp//absl/container:flat_hash_set",
     ],
 )
 
@@ -242,11 +243,21 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "hot_restart_drain_tracker_interface",
+    hdrs = ["hot_restart_drain_tracker.h"],
+    deps = [
+        "//envoy/common:pure_lib",
+        "//envoy/singleton:instance_interface",
+    ],
+)
+
+envoy_cc_library(
     name = "listener_interface",
     hdrs = ["listener.h"],
     deps = [
         ":connection_balancer_interface",
         ":connection_interface",
+        ":hot_restart_drain_tracker_interface",
         ":listen_socket_interface",
         ":udp_packet_writer_handler_interface",
         "//envoy/access_log:access_log_interface",

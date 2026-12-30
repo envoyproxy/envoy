@@ -22,6 +22,7 @@ import sys
 import tempfile
 from typing import Awaitable, Self
 import unittest
+from unittest import mock
 from datetime import datetime, timedelta, timezone
 from aiohttp import client_exceptions, web, ClientSession
 
@@ -240,7 +241,9 @@ def filter_chains(codec_type: str = "AUTO") -> str:
 """
 
 
-def _make_envoy_config_yaml(upstream_port: int, udp_upstream_port: int, file_path: pathlib.Path):
+def _make_envoy_config_yaml(
+        upstream_port: int, udp_upstream_port: int, file_path: pathlib.Path,
+        udp_idle_timeout: str = "60s"):
     file_path.write_text(
         f"""
 admin:
@@ -262,6 +265,7 @@ static_resources:
       typed_config:
         "@type": type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.UdpProxyConfig
         stat_prefix: udp_hotrestart
+        idle_timeout: {udp_idle_timeout}
         matcher:
           on_no_match:
             action:
@@ -356,18 +360,43 @@ class UdpSession(asyncio.DatagramProtocol):
     def datagram_received(self, data: bytes, addr) -> None:
         self.responses.put_nowait(data)
 
-    async def request(self, payload: bytes) -> bytes:
+    async def request(self, payload: bytes, retry: bool = True) -> bytes:
+        async def matching_response() -> bytes:
+            while True:
+                response = await self.responses.get()
+                if response in (payload + b" via-slow", payload + b" via-fast"):
+                    return response
+
         deadline = datetime.now() + timedelta(seconds=STARTUP_TOLERANCE_SECONDS)
         while datetime.now() < deadline:
             self.transport.sendto(payload)
             try:
-                return await asyncio.wait_for(self.responses.get(), timeout=0.5)
+                return await asyncio.wait_for(
+                    matching_response(), timeout=0.5 if retry else STARTUP_TOLERANCE_SECONDS)
             except asyncio.TimeoutError:
-                pass
+                if not retry:
+                    raise
         raise TimeoutError(f"no udp response for {payload!r}")
 
     def close(self) -> None:
         self.transport.close()
+
+
+class UdpSessionTest(unittest.IsolatedAsyncioTestCase):
+
+    async def test_ignores_stale_replies_without_resending(self) -> None:
+        for retry in (True, False):
+            with self.subTest(retry=retry):
+                session = UdpSession()
+                # Keep reply ordering deterministic without network timing.
+                transport = mock.Mock()
+                session.connection_made(transport)
+                for reply in (b"hello via-slow", b"hello via-fast", b"during-drain-0 via-fast"):
+                    session.datagram_received(reply, None)
+                self.assertEqual(
+                    await session.request(b"during-drain-0", retry=retry),
+                    b"during-drain-0 via-fast")
+                transport.sendto.assert_called_once_with(b"during-drain-0")
 
 
 async def _wait_for_envoy_epoch(i: int):
@@ -499,11 +528,13 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         await _wait_for_envoy_epoch(1)
         return process
 
-    async def _start_slow_requests(self) -> list[LineGenerator]:
+    async def _start_slow_requests(self, include_http3: bool = True) -> list[LineGenerator]:
         log.info("making requests")
-        slow_responses = [HttpRequestLineGenerator(ENVOY_URL) for _ in range(PARALLEL_REQUESTS)] + [
-            Http3RequestLineGenerator(ENVOY_HTTPS_URL) for _ in range(PARALLEL_REQUESTS)
-        ]
+        slow_responses = [HttpRequestLineGenerator(ENVOY_URL) for _ in range(PARALLEL_REQUESTS)]
+        if include_http3:
+            slow_responses += [
+                Http3RequestLineGenerator(ENVOY_HTTPS_URL) for _ in range(PARALLEL_REQUESTS)
+            ]
         log.info("waiting for responses to begin")
         for response in slow_responses:
             self.assertEqual(await response.line(), b"start\n")
@@ -517,14 +548,15 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         return udp_session
 
     async def _start_hot_restart_child(
-            self, stack: contextlib.AsyncExitStack, base_id: int) -> asyncio.subprocess.Process:
+            self, stack: contextlib.AsyncExitStack, base_id: int,
+            parent_shutdown_time: int = STARTUP_TOLERANCE_SECONDS * 2) -> asyncio.subprocess.Process:
         log.info(f"starting envoy hot restart for base id {base_id}")
         process = await self._start_envoy(
             stack,
             "--restart-epoch",
             "1",
             "--parent-shutdown-time-s",
-            str(STARTUP_TOLERANCE_SECONDS * 2),
+            str(parent_shutdown_time),
             "--base-id",
             str(base_id),
             "-c",
@@ -548,7 +580,7 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
             udp_session_a: UdpSession) -> UdpSession:
         log.info("checking udp sessions during drain")
         udp_session_b = await self._open_udp_session(stack)
-        response = await udp_session_a.request(b"hello")
+        response = await udp_session_a.request(b"after-child-start")
         self.assertTrue(response.endswith(b" via-slow"), response)
         response = await udp_session_b.request(b"hello")
         self.assertTrue(response.endswith(b" via-fast"), response)
@@ -587,18 +619,47 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
             stack.callback(self.slow_upstream.allow_write_completion.set)
             await self._test_connection_handoffs(stack)
 
-    async def _test_connection_handoffs(self, stack: contextlib.AsyncExitStack) -> None:
+    async def test_connection_handoffs_with_early_parent_termination(self) -> None:
+        # Avoid HTTP/3 time-wait in the parent so this exercises early termination, not the timeout.
+        self.base_envoy_args.extend(
+            ["--terminate-drained-parent", "--config-yaml", "stats_flush_interval: 1s"])
+        _make_envoy_config_yaml(
+            upstream_port=UPSTREAM_SLOW_PORT,
+            udp_upstream_port=UPSTREAM_UDP_SLOW_PORT,
+            file_path=self.slow_config_path,
+            udp_idle_timeout=f"{STARTUP_TOLERANCE_SECONDS * 2}s")
+        async with contextlib.AsyncExitStack() as stack:
+            stack.callback(self.slow_upstream.allow_write_completion.set)
+            await self._test_connection_handoffs(stack, terminate_drained_parent=True)
+
+    async def _test_connection_handoffs(
+            self, stack: contextlib.AsyncExitStack, terminate_drained_parent: bool = False) -> None:
         envoy_process_1 = await self._start_parent_envoy(stack)
-        slow_responses = await self._start_slow_requests()
+        slow_responses = await self._start_slow_requests(
+            include_http3=not terminate_drained_parent)
         udp_session_a = await self._open_udp_session_via_slow(stack)
         base_id = int(self.base_id_path.read_text())
-        await self._start_hot_restart_child(stack, base_id)
+        await self._start_hot_restart_child(
+            stack, base_id,
+            parent_shutdown_time=600 if terminate_drained_parent else STARTUP_TOLERANCE_SECONDS * 2)
+        udp_session_b = await self._assert_udp_sessions_during_drain(stack, udp_session_a)
         await self._assert_new_requests_go_to_fast(
             "new requests after hot restart begins should go to new cluster")
-        udp_session_b = await self._assert_udp_sessions_during_drain(stack, udp_session_a)
         await self._assert_slow_requests_complete_on_old_instance(slow_responses)
+        if terminate_drained_parent:
+            for i in range(3):
+                for session, upstream in [(udp_session_a, b" via-slow"),
+                                          (udp_session_b, b" via-fast")]:
+                    payload = f"during-drain-{i}".encode()
+                    self.assertEqual(await session.request(payload, retry=False), payload + upstream)
+                await asyncio.sleep(1)
+                self.assertIsNone(envoy_process_1.returncode)
         log.info("waiting for parent instance to terminate")
-        await envoy_process_1.wait()
+        if terminate_drained_parent:
+            returncode = await asyncio.wait_for(envoy_process_1.wait(), timeout=30)
+        else:
+            returncode = await envoy_process_1.wait()
+        self.assertEqual(returncode, 0)
         await self._assert_new_requests_go_to_fast(
             "new requests after old instance terminates should go to new cluster",
             request_log="sending second request to fast upstream",

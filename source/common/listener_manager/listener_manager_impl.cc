@@ -49,6 +49,11 @@ namespace Envoy {
 namespace Server {
 namespace {
 
+// When a group drains only filter chains, the workers count the connections left on them after
+// these delays, and the drain completes early once there are none.
+constexpr std::chrono::milliseconds FirstIdleDrainCheckDelay{1000};
+constexpr std::chrono::milliseconds NextIdleDrainCheckDelay{2000};
+
 std::string toString(Network::Socket::Type socket_type) {
   switch (socket_type) {
   case Network::Socket::Type::Stream:
@@ -1413,6 +1418,55 @@ void ListenerManagerImpl::drainGroup(
               });
         }
       });
+
+  // A removed filter chain accepts no new connections, so once its connections are gone there is
+  // nothing left to wait for. Groups that also drain stopped addresses keep the full drain time,
+  // and a drain time shorter than the first check needs no check.
+  if (!nothing_to_drain && server_.options().drainTime() > FirstIdleDrainCheckDelay &&
+      draining_group->numDrainingFilterChains() != 0 &&
+      draining_group->numDrainingAddresses() == 0 &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.release_idle_draining_filter_chains")) {
+    draining_group->setIdleCheck(server_.dispatcher(), [this, draining_group]() -> void {
+      checkDrainingFilterChainsIdle(draining_group);
+    });
+    draining_group->scheduleIdleCheck(FirstIdleDrainCheckDelay);
+  }
+}
+
+void ListenerManagerImpl::checkDrainingFilterChainsIdle(
+    std::list<DrainingFilterChainsManager>::iterator draining_group) {
+  auto filter_chains = std::make_shared<const absl::flat_hash_set<const Network::FilterChain*>>(
+      draining_group->liveDrainingFilterChains());
+  auto pending_workers = std::make_shared<uint64_t>(workers_.size());
+  auto connections = std::make_shared<uint64_t>(0);
+  Event::Dispatcher& main_dispatcher = server_.dispatcher();
+  const uint64_t listener_tag = draining_group->getDrainingListenerTag();
+  std::weak_ptr<bool> alive = draining_group->aliveToken();
+  for (const auto& worker : workers_) {
+    worker->countFilterChainConnections(
+        listener_tag, filter_chains,
+        [&main_dispatcher, draining_group, alive, pending_workers,
+         connections](uint64_t worker_connections) -> void {
+          // The count is called on the worker thread. We post back to the main thread to avoid
+          // locking.
+          main_dispatcher.post(
+              [draining_group, alive, pending_workers, connections, worker_connections]() -> void {
+                if (alive.expired()) {
+                  return;
+                }
+                *connections += worker_connections;
+                if (--*pending_workers != 0) {
+                  return;
+                }
+                if (*connections == 0) {
+                  draining_group->completeDrainSequenceEarly();
+                } else {
+                  draining_group->scheduleIdleCheck(NextIdleDrainCheckDelay);
+                }
+              });
+        });
+  }
 }
 
 void ListenerManagerImpl::drainFilterChains(
@@ -1601,8 +1655,16 @@ void ListenerManagerImpl::stopListener(Network::ListenerConfig& listener,
 }
 
 void ListenerManagerImpl::stopListeners(StopListenersType stop_listeners_type,
-                                        const Network::ExtraShutdownListenerOptions& options) {
+                                        const Network::ExtraShutdownListenerOptions& options,
+                                        std::function<void()> completion) {
   stop_listeners_type_ = stop_listeners_type;
+  // One count for this loop, so the completion cannot run before every listener is posted.
+  auto listeners_pending_stop = std::make_shared<uint64_t>(1);
+  auto on_listener_stopped = [completion = std::move(completion), listeners_pending_stop]() {
+    if (--*listeners_pending_stop == 0 && completion != nullptr) {
+      completion();
+    }
+  };
   for (Network::ListenerConfig& listener : listeners()) {
     if (stop_listeners_type != StopListenersType::InboundOnly ||
         listener.listenerInfo()->direction() == envoy::config::core::v3::INBOUND) {
@@ -1616,7 +1678,8 @@ void ListenerManagerImpl::stopListeners(StopListenersType stop_listeners_type,
       // Close the socket once all workers stopped accepting its connections.
       // This allows clients to fast fail instead of waiting in the accept queue.
       const uint64_t listener_tag = listener.listenerTag();
-      stopListener(listener, options, [this, listener_tag]() {
+      ++*listeners_pending_stop;
+      stopListener(listener, options, [this, listener_tag, on_listener_stopped]() {
         // Only stop the listener if we don't have a record of its tag.
         // This prevents us from double incrementing if listeners are stopped twice.
         // This can happen if the admin endpoint is triggered for inbound_only and then
@@ -1630,9 +1693,11 @@ void ListenerManagerImpl::stopListeners(StopListenersType stop_listeners_type,
             }
           }
         }
+        on_listener_stopped();
       });
     }
   }
+  on_listener_stopped();
 }
 
 void ListenerManagerImpl::onServerDrainStart(Network::DrainDirection direction,

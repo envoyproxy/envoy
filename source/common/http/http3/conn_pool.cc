@@ -20,25 +20,24 @@ namespace Http {
 namespace Http3 {
 namespace {
 
-// Assuming here that happy eyeballs sorting results in the first address being
-// a different address family than the second, make a best effort attempt to
-// return a secondary address family.
+// Return the primary host address, or if `secondary_address_family` is true, make a best effort
+// attempt to return the first address of a different IP address family.
 Network::Address::InstanceConstSharedPtr
 getHostAddress(std::shared_ptr<const Upstream::HostDescription> host,
                bool secondary_address_family) {
   if (!secondary_address_family) {
     return host->address();
   }
-  Upstream::HostDescription::SharedConstAddressVector list_or_null = host->addressListOrNull();
-  if (!list_or_null || list_or_null->size() < 2 || !(*list_or_null)[0]->ip() ||
-      !(*list_or_null)[1]->ip()) {
-    // This function is only called if the parallel address checks in conn_pool_grid.cc
-    // already passed so it should not return here, but if there was a DNS
-    // re-resolve between checking the address list in the grid and checking
-    // here, we'll fail over here rather than fast-fail the connection.
-    return host->address();
+  if (Network::Address::InstanceConstSharedPtr alternate_address =
+          findAlternateFamilyAddress(*host);
+      alternate_address != nullptr) {
+    return alternate_address;
   }
-  return (*list_or_null)[1];
+  // This function is only called if the parallel address checks in conn_pool_grid.cc
+  // already passed so it should not return here, but if there was a DNS
+  // re-resolve between checking the address list in the grid and checking
+  // here, we'll fail over here rather than fast-fail the connection.
+  return host->address();
 }
 
 uint32_t getMaxStreams(const Upstream::ClusterInfo& cluster) {
@@ -48,6 +47,22 @@ uint32_t getMaxStreams(const Upstream::ClusterInfo& cluster) {
 }
 
 } // namespace
+
+Network::Address::InstanceConstSharedPtr
+findAlternateFamilyAddress(const Upstream::HostDescription& host) {
+  Upstream::HostDescription::SharedConstAddressVector list_or_null = host.addressListOrNull();
+  if (!list_or_null || list_or_null->size() < 2 || !(*list_or_null)[0]->ip()) {
+    return nullptr;
+  }
+  const Network::Address::IpVersion primary_version = (*list_or_null)[0]->ip()->version();
+  for (size_t i = 1; i < list_or_null->size(); ++i) {
+    const auto& address = (*list_or_null)[i];
+    if (address->ip() && address->ip()->version() != primary_version) {
+      return address;
+    }
+  }
+  return nullptr;
+}
 
 std::string effectiveSni(const Network::TransportSocketOptionsConstSharedPtr& options,
                          const Upstream::HostDescription& host) {

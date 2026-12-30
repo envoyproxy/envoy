@@ -59,7 +59,9 @@ message A2a {
   // (10485760 bytes).
   //
   // Setting it to 0 would disable the limit. It is not recommended to do so in
-  // production.
+  // production. A body that grows past the stream's buffer limit while the filter holds it
+  // is then still rejected with ``413 Payload Too Large``. That reply counts in
+  // ``downstream_rq_too_large``, not in the filter's ``body_too_large``.
   google.protobuf.UInt32Value max_request_body_size = 3 [(validate.rules).uint32 = {lte: 10485760}];
 
   // Customized configuration for A2A parser.

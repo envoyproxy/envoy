@@ -120,6 +120,7 @@ public:
   bool useDynamicBaseId() const override { return use_dynamic_base_id_; }
   bool skipHotRestartOnNoParent() const override { return skip_hot_restart_on_no_parent_; }
   bool skipHotRestartParentStats() const override { return skip_hot_restart_parent_stats_; }
+  bool terminateDrainedParent() const override { return terminate_drained_parent_; }
   const std::string& baseIdPath() const override { return base_id_path_; }
   uint32_t concurrency() const override { return concurrency_; }
   const std::string& configPath() const override { return config_path_; }
@@ -197,6 +198,7 @@ private:
   bool use_dynamic_base_id_{false};
   bool skip_hot_restart_on_no_parent_{false};
   bool skip_hot_restart_parent_stats_{false};
+  bool terminate_drained_parent_{false};
   std::string base_id_path_;
   uint32_t concurrency_{1};
   std::string config_path_;

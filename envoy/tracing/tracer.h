@@ -21,6 +21,9 @@ public:
   virtual SpanPtr startSpan(const Config& config, TraceContext& trace_context,
                             const StreamInfo::StreamInfo& stream_info,
                             Tracing::Decision tracing_decision) PURE;
+
+  // Whether the tracer uses Decision::parent_sampling_allowed.
+  virtual bool usesParentSamplingAllowed() const { return false; }
 };
 
 using TracerSharedPtr = std::shared_ptr<Tracer>;

@@ -59,6 +59,10 @@ envoy_cc_library(
 envoy_cc_library(
     name = "stream_id_provider_interface",
     hdrs = ["stream_id_provider.h"],
+    deps = [
+        "//envoy/common:pure_lib",
+        "@abseil-cpp//absl/strings:string_view",
+    ],
 )
 
 envoy_cc_library(

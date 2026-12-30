@@ -191,7 +191,8 @@ type ChildSpan interface {
 // IsValidHeaderValue first.
 type HttpFilterHandle interface {
 	// GetMetadataString retrieves the dynamic metadata string value of the stream.
-	// Returns metadata value if found, otherwise an empty UnsafeEnvoyBuffer.
+	// The bool reports whether the key holds a string value, so an empty string value returns an
+	// empty UnsafeEnvoyBuffer and true, and an absent key or a value of another type returns false.
 	GetMetadataString(source MetadataSourceType, metadataNamespace, key string) (UnsafeEnvoyBuffer, bool)
 
 	// GetMetadataNumber retrieves the dynamic metadata number value of the stream.
@@ -274,7 +275,9 @@ type HttpFilterHandle interface {
 	GetMetadataListBool(source MetadataSourceType, metadataNamespace, key string, index int) (bool, bool)
 
 	// GetFilterState retrieves the serialized filter state value of the stream.
-	// Returns filter state value if found, otherwise an empty UnsafeEnvoyBuffer.
+	// The bool reports whether the key holds a string value, so an empty value returns an empty
+	// UnsafeEnvoyBuffer and true, and a key that is absent or does not hold a string value
+	// returns false.
 	// NOTE: The memory of underlying data may not be managed by Go GC. So you should
 	// copy the data if you need to keep it and use it later.
 	GetFilterState(key string) (UnsafeEnvoyBuffer, bool)

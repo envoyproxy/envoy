@@ -415,6 +415,16 @@ fn test_dynamic_metadata_callbacks_on_response_body() {
     .returning(|_, _, _| Some(EnvoyBuffer::new(b"value")))
     .once();
   envoy_filter
+    .expect_set_dynamic_metadata_string()
+    .withf(|ns, key, val| ns == "ns_req_body" && key == "empty_key" && val.is_empty())
+    .return_const(())
+    .once();
+  envoy_filter
+    .expect_get_metadata_string()
+    .withf(|_, ns, key| ns == "ns_req_body" && key == "empty_key")
+    .returning(|_, _, _| Some(EnvoyBuffer::new(b"")))
+    .once();
+  envoy_filter
     .expect_get_metadata_number()
     .withf(|_, ns, key| ns == "ns_req_body" && key == "key")
     .returning(|_, _, _| None)

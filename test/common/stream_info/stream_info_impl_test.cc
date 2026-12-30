@@ -623,7 +623,10 @@ TEST_F(StreamInfoImplTest, StreamIdProvider) {
   EXPECT_EQ(true, stream_info.getStreamIdProvider().has_value());
   EXPECT_EQ("a121e9e1-feae-4136-9e0e-6fac343d56c9",
             stream_info.getStreamIdProvider().value().get().toStringView().value());
-  EXPECT_EQ(true, stream_info.getStreamIdProvider().value().get().toInteger().has_value());
+  EXPECT_EQ(0xa121e9e1u, stream_info.getStreamIdProvider().value().get().toInteger());
+  EXPECT_EQ(UINT32_MAX, StreamIdProviderImpl("FFFFFFFF0").toInteger());
+  EXPECT_FALSE(StreamIdProviderImpl("1234567").toInteger().has_value());
+  EXPECT_FALSE(StreamIdProviderImpl(std::string("12\0abcde", 8)).toInteger().has_value());
 }
 
 TEST_F(StreamInfoImplTest, Details) {
@@ -658,6 +661,15 @@ TEST_F(StreamInfoImplTest, DownstreamTransportFailureReason) {
   stream_info.setDownstreamTransportFailureReason("TLS error");
   EXPECT_FALSE(stream_info.downstreamTransportFailureReason().empty());
   EXPECT_EQ(stream_info.downstreamTransportFailureReason(), "TLS error");
+}
+
+TEST_F(StreamInfoImplTest, ShouldDisableRequestBodyBuffering) {
+  StreamInfoImpl stream_info(test_time_.timeSystem(), nullptr, FilterState::LifeSpan::FilterChain);
+  EXPECT_FALSE(stream_info.shouldDisableRequestBodyBuffering());
+  stream_info.setShouldDisableRequestBodyBuffering(true);
+  EXPECT_TRUE(stream_info.shouldDisableRequestBodyBuffering());
+  stream_info.setShouldDisableRequestBodyBuffering(false);
+  EXPECT_FALSE(stream_info.shouldDisableRequestBodyBuffering());
 }
 
 TEST(UpstreamInfoImplTest, DumpState) {

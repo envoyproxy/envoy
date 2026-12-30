@@ -1466,6 +1466,7 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest, UseOriginalDstNullCallbacks) 
 TEST_F(DynamicModuleListenerFilterAbiCallbackTest, CloseSocketWithDetails) {
   NiceMock<Network::MockIoHandle> io_handle;
   EXPECT_CALL(callbacks_.socket_, ioHandle()).WillOnce(testing::ReturnRef(io_handle));
+  EXPECT_CALL(io_handle, isOpen()).WillOnce(testing::Return(true));
   EXPECT_CALL(io_handle, close())
       .WillOnce(testing::Return(testing::ByMove(Api::IoCallUint64Result(0, Api::IoError::none()))));
   EXPECT_CALL(callbacks_.stream_info_,
@@ -1479,12 +1480,26 @@ TEST_F(DynamicModuleListenerFilterAbiCallbackTest, CloseSocketWithDetails) {
 TEST_F(DynamicModuleListenerFilterAbiCallbackTest, CloseSocketEmptyDetails) {
   NiceMock<Network::MockIoHandle> io_handle;
   EXPECT_CALL(callbacks_.socket_, ioHandle()).WillOnce(testing::ReturnRef(io_handle));
+  EXPECT_CALL(io_handle, isOpen()).WillOnce(testing::Return(true));
   EXPECT_CALL(io_handle, close())
       .WillOnce(testing::Return(testing::ByMove(Api::IoCallUint64Result(0, Api::IoError::none()))));
   // Empty details should not call setConnectionTerminationDetails.
   EXPECT_CALL(callbacks_.stream_info_, setConnectionTerminationDetails(testing::_)).Times(0);
 
   envoy_dynamic_module_type_module_buffer details_buf = {nullptr, 0};
+  envoy_dynamic_module_callback_listener_filter_close_socket(filterPtr(), details_buf);
+}
+
+TEST_F(DynamicModuleListenerFilterAbiCallbackTest, CloseSocketAlreadyClosed) {
+  NiceMock<Network::MockIoHandle> io_handle;
+  EXPECT_CALL(callbacks_.socket_, ioHandle()).WillOnce(testing::ReturnRef(io_handle));
+  EXPECT_CALL(io_handle, isOpen()).WillOnce(testing::Return(false));
+  // A closed socket is not closed again, and the details of its first close are kept.
+  EXPECT_CALL(io_handle, close()).Times(0);
+  EXPECT_CALL(callbacks_.stream_info_, setConnectionTerminationDetails(testing::_)).Times(0);
+
+  char details[] = "filter panic";
+  envoy_dynamic_module_type_module_buffer details_buf = {details, 12};
   envoy_dynamic_module_callback_listener_filter_close_socket(filterPtr(), details_buf);
 }
 

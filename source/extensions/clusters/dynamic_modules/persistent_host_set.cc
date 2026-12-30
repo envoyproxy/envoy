@@ -3,11 +3,7 @@
 #include <memory>
 #include <vector>
 
-#include "envoy/upstream/locality.h"
-
 #include "source/common/common/persistent_hash_map.h"
-
-#include "absl/container/flat_hash_map.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -51,7 +47,9 @@ struct PersistentViews {
 class PartitionsSnapshotImpl : public HostSetSnapshot {
 public:
   PersistentViews hosts;
+  // In HostsPerLocality order.
   std::vector<PersistentViews> localities;
+  bool has_local_locality{false};
   // See PersistentHostSet::healthChangedHosts().
   std::optional<HostsByHost> health_changed;
 };
@@ -80,14 +78,14 @@ HostVector toHostVector(const HostsByHost& hosts) {
 }
 
 // Builds one per-locality flat view from the snapshot's buckets.
-HostsPerLocalityConstSharedPtr perLocality(const std::vector<PersistentViews>& localities,
+HostsPerLocalityConstSharedPtr perLocality(const PartitionsSnapshotImpl& snapshot,
                                            HostsByHost PersistentViews::* view) {
   std::vector<HostVector> buckets;
-  buckets.reserve(localities.size());
-  for (const PersistentViews& bucket : localities) {
+  buckets.reserve(snapshot.localities.size());
+  for (const PersistentViews& bucket : snapshot.localities) {
     buckets.push_back(toHostVector(bucket.*view));
   }
-  return std::make_shared<HostsPerLocalityImpl>(std::move(buckets), false);
+  return std::make_shared<HostsPerLocalityImpl>(std::move(buckets), snapshot.has_local_locality);
 }
 
 // One partition view, keyed by host. Adding or removing a host is O(log N) and copying the view is
@@ -150,7 +148,7 @@ struct PersistentHostSet::Partitions {
   void add(const HostSharedPtr& host) {
     all.add(host);
     health.place(host);
-    LocalityPartitions& bucket = localityFor(host->locality());
+    LocalityPartitions& bucket = localities[host->locality()];
     bucket.all.add(host);
     bucket.health.place(host);
   }
@@ -161,15 +159,16 @@ struct PersistentHostSet::Partitions {
     if (health_changed.has_value()) {
       health_changed->erase(host.get());
     }
-    const auto it = locality_index.find(host->locality());
-    if (it == locality_index.end()) {
+    const auto it = localities.find(host->locality());
+    if (it == localities.end()) {
       return;
     }
-    const size_t index = it->second;
-    LocalityPartitions& bucket = *localities[index];
+    LocalityPartitions& bucket = it->second;
     bucket.all.remove(host.get());
     bucket.health.remove(host.get());
-    eraseLocalityIfEmpty(index);
+    if (bucket.all.size() == 0) {
+      localities.erase(it);
+    }
   }
 
   void reclassifyAll() {
@@ -182,55 +181,32 @@ struct PersistentHostSet::Partitions {
       return false;
     }
     health.place(host);
-    const auto it = locality_index.find(host->locality());
-    if (it != locality_index.end()) {
-      localities[it->second]->health.place(host);
+    const auto it = localities.find(host->locality());
+    if (it != localities.end()) {
+      it->second.health.place(host);
     }
     return true;
   }
 
-  std::shared_ptr<PartitionsSnapshotImpl> snapshot() const {
+  std::shared_ptr<PartitionsSnapshotImpl>
+  snapshot(OptRef<const envoy::config::core::v3::Locality> local_locality) const {
     auto snapshot = std::make_shared<PartitionsSnapshotImpl>();
     snapshot->hosts = {all.hosts(), health.healthy.hosts(), health.degraded.hosts(),
                        health.excluded.hosts()};
     snapshot->localities.reserve(localities.size());
-    for (const auto& bucket : localities) {
-      snapshot->localities.push_back(bucket->views());
-    }
+    snapshot->has_local_locality = forEachLocalityLocalFirst(
+        localities, local_locality, [&snapshot](const LocalityPartitions& bucket) {
+          snapshot->localities.push_back(bucket.views());
+        });
     snapshot->health_changed = health_changed;
     return snapshot;
-  }
-
-  LocalityPartitions& localityFor(const envoy::config::core::v3::Locality& locality) {
-    const auto [it, inserted] = locality_index.try_emplace(locality, localities.size());
-    if (inserted) {
-      localities.push_back(std::make_unique<LocalityPartitions>());
-    }
-    return *localities[it->second];
-  }
-
-  // Drops an emptied bucket, keeping the order of the others.
-  void eraseLocalityIfEmpty(size_t index) {
-    if (localities[index]->all.size() != 0) {
-      return;
-    }
-    localities.erase(localities.begin() + index);
-    absl::erase_if(locality_index, [index](const auto& entry) { return entry.second == index; });
-    for (auto& [_, bucket_index] : locality_index) {
-      if (bucket_index > index) {
-        --bucket_index;
-      }
-    }
   }
 
   IndexedHosts all;
   HealthViews health;
   // Buckets are created by the first host of a locality and dropped with the last one, so none is
-  // empty and there is no local locality.
-  std::vector<std::unique_ptr<LocalityPartitions>> localities;
-  absl::flat_hash_map<envoy::config::core::v3::Locality, size_t, Upstream::LocalityHash,
-                      Upstream::LocalityEqualTo>
-      locality_index;
+  // empty.
+  LocalityMap<LocalityPartitions> localities;
   // Members whose health changed since the last hand-out, or nullopt when that is unknown. Removed
   // hosts leave it, and a host flipped twice is listed once.
   std::optional<HostsByHost> health_changed{std::in_place};
@@ -278,8 +254,7 @@ ExcludedHostVectorConstSharedPtr PersistentHostSet::excludedHostsPtr() const {
 
 HostsPerLocalityConstSharedPtr PersistentHostSet::hostsPerLocalityPtr() const {
   if (flat_.hosts_per_locality == nullptr) {
-    flat_.hosts_per_locality =
-        perLocality(asImpl(*currentSnapshot()).localities, &PersistentViews::all);
+    flat_.hosts_per_locality = perLocality(asImpl(*currentSnapshot()), &PersistentViews::all);
   }
   return flat_.hosts_per_locality;
 }
@@ -287,7 +262,7 @@ HostsPerLocalityConstSharedPtr PersistentHostSet::hostsPerLocalityPtr() const {
 HostsPerLocalityConstSharedPtr PersistentHostSet::healthyHostsPerLocalityPtr() const {
   if (flat_.healthy_hosts_per_locality == nullptr) {
     flat_.healthy_hosts_per_locality =
-        perLocality(asImpl(*currentSnapshot()).localities, &PersistentViews::healthy);
+        perLocality(asImpl(*currentSnapshot()), &PersistentViews::healthy);
   }
   return flat_.healthy_hosts_per_locality;
 }
@@ -295,7 +270,7 @@ HostsPerLocalityConstSharedPtr PersistentHostSet::healthyHostsPerLocalityPtr() c
 HostsPerLocalityConstSharedPtr PersistentHostSet::degradedHostsPerLocalityPtr() const {
   if (flat_.degraded_hosts_per_locality == nullptr) {
     flat_.degraded_hosts_per_locality =
-        perLocality(asImpl(*currentSnapshot()).localities, &PersistentViews::degraded);
+        perLocality(asImpl(*currentSnapshot()), &PersistentViews::degraded);
   }
   return flat_.degraded_hosts_per_locality;
 }
@@ -303,7 +278,7 @@ HostsPerLocalityConstSharedPtr PersistentHostSet::degradedHostsPerLocalityPtr() 
 HostsPerLocalityConstSharedPtr PersistentHostSet::excludedHostsPerLocalityPtr() const {
   if (flat_.excluded_hosts_per_locality == nullptr) {
     flat_.excluded_hosts_per_locality =
-        perLocality(asImpl(*currentSnapshot()).localities, &PersistentViews::excluded);
+        perLocality(asImpl(*currentSnapshot()), &PersistentViews::excluded);
   }
   return flat_.excluded_hosts_per_locality;
 }
@@ -418,7 +393,7 @@ HostSetSnapshotConstSharedPtr PersistentHostSet::currentSnapshot() const {
     return nullptr;
   }
   if (partitions_snapshot_ == nullptr) {
-    partitions_snapshot_ = partitions_->snapshot();
+    partitions_snapshot_ = partitions_->snapshot(local_locality_);
   }
   return partitions_snapshot_;
 }

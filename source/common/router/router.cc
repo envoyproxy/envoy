@@ -69,6 +69,44 @@ bool schemeIsHttp(const Http::RequestHeaderMap& downstream_headers,
 
 constexpr uint64_t TimeoutPrecisionFactor = 100;
 
+// Internal to the router. Marks an upstream connection whose termination outlier detection has
+// already counted.
+constexpr absl::string_view ConnectionTerminationCountedFilterStateName =
+    "envoy.router.outlier_detection_connection_termination_counted";
+
+class ConnectionTerminationCounted : public StreamInfo::FilterState::Object {};
+
+// Returns true if outlier detection has already counted the termination of the upstream connection
+// the request ran on, and marks that connection as counted otherwise. Every in-tree upstream that
+// raises ConnectionTermination hands onPoolReady the stream info of its upstream connection, so
+// every stream on that connection shares its filter state, and of the streams that one close resets
+// only the first counts. This relies on ConnectionTermination being raised only when the connection
+// closes, since a marked connection counts no later termination, so an upstream filter that resets
+// one stream of an open connection with ConnectionTermination leaves that connection's later close
+// uncounted. No in-tree upstream filter resets with that reason. On HTTP/3 the per-stream mapping
+// of QUIC_STREAM_CONNECTION_ERROR keeps to that, since quiche decodes no IETF RESET_STREAM or
+// STOP_SENDING code to it and Envoy does not negotiate RESET_STREAM_AT.
+bool checkAndMarkConnectionTerminationCounted(UpstreamRequest& upstream_request) {
+  const StreamInfo::FilterStateSharedPtr& filter_state =
+      upstream_request.streamInfo().upstreamInfo()->upstreamFilterState();
+  // Defensive. Every in-tree upstream raises ConnectionTermination after onPoolReady, which sets
+  // the upstream filter state. Only an upstream filter that resets its stream with
+  // ConnectionTermination before then finds a null one, which counts as before.
+  if (filter_state == nullptr) {
+    return false;
+  }
+  if (filter_state->getDataReadOnly<ConnectionTerminationCounted>(
+          ConnectionTerminationCountedFilterStateName) != nullptr) {
+    return true;
+  }
+  // This replaces an object of another type under this name, which only config or a loaded
+  // extension can set.
+  filter_state->setData(ConnectionTerminationCountedFilterStateName,
+                        std::make_shared<ConnectionTerminationCounted>(),
+                        StreamInfo::FilterState::LifeSpan::Connection);
+  return false;
+}
+
 } // namespace
 
 absl::StatusOr<std::unique_ptr<FilterConfig>>
@@ -889,6 +927,9 @@ bool Filter::continueDecodeHeaders(Http::RequestHeaderMap& headers, bool end_str
       *this, std::move(generic_conn_pool), can_send_early_data, can_use_http3,
       static_cast<bool>(upstream_half_close_enabled_) /*enable_half_close*/);
   LinkedList::moveIntoList(std::move(upstream_request), upstream_requests_);
+  if (end_stream) {
+    downstream_end_stream_received_ = true;
+  }
   upstream_requests_.front()->acceptHeadersFromRouter(end_stream);
   if (destroyed_) {
     return false;
@@ -1161,10 +1202,15 @@ Http::FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_strea
 
   const bool retry_enabled = !retry_complete_ && retry_state_ && retry_state_->enabled();
   const bool redirect_enabled = route_entry_ && route_entry_->internalRedirectPolicy().enabled();
+  const bool disable_body_buffering = callbacks_->streamInfo().shouldDisableRequestBodyBuffering();
   const uint64_t effective_buffer_limit = calculateEffectiveBufferLimit();
 
-  bool buffering = (retry_enabled || redirect_enabled) && (!request_buffer_overflowed_) &&
-                   !responseCompletedWithoutUpstreamRequest();
+  if (disable_body_buffering && data.length() > 0) {
+    skipped_request_body_buffering_ = true;
+  }
+
+  bool buffering = !disable_body_buffering && (retry_enabled || redirect_enabled) &&
+                   (!request_buffer_overflowed_) && !responseCompletedWithoutUpstreamRequest();
 
   // Check if we would exceed buffer limits, regardless of current buffering state
   // This ensures error details are set even if retry state was cleared due to upstream reset.
@@ -1225,6 +1271,7 @@ Http::FilterDataStatus Filter::decodeData(Buffer::Instance& data, bool end_strea
   }
   if (end_stream) {
     shadow_streams_.clear();
+    downstream_end_stream_received_ = true;
   }
   if (buffering) {
     if (!upstream_requests_.empty()) {
@@ -1307,6 +1354,7 @@ Http::FilterTrailersStatus Filter::decodeTrailers(Http::RequestTrailerMap& trail
   // a backoff timer.
   ASSERT(upstream_requests_.size() <= 1);
   downstream_trailers_ = &trailers;
+  downstream_end_stream_received_ = true;
   if (!upstream_requests_.empty()) {
     upstream_requests_.front()->acceptTrailersFromRouter(trailers);
     // An upstream HTTP filter local reply can reset or complete the downstream stream and destroy
@@ -1552,7 +1600,8 @@ void Filter::onSoftPerTryTimeout(UpstreamRequest& upstream_request) {
                          std::optional<uint64_t>(enumToInt(timeout_response_code_)));
   upstream_request.outlierDetectionTimeoutRecorded(true);
 
-  if (!downstream_response_started_ && !retry_complete_ && retry_state_) {
+  if (!downstream_response_started_ && !retry_complete_ && retry_state_ &&
+      canRetryWithBodyBufferingState()) {
     RetryStatus retry_status = retry_state_->shouldHedgeRetryPerTryTimeout(
         [this, can_use_http3 = upstream_request.upstreamStreamOptions().can_use_http3_]() -> void {
           // Without any knowledge about what's going on in the connection pool, retry the request
@@ -1728,7 +1777,7 @@ bool Filter::maybeRetryReset(Http::StreamResetReason reset_reason,
   // or if we've already retried this upstream request (currently only possible if a per
   // try timeout occurred and hedge_on_per_try_timeout is enabled).
   if (downstream_response_started_ || retry_complete_ || !retry_state_ ||
-      upstream_request.retried()) {
+      upstream_request.retried() || !canRetryWithBodyBufferingState()) {
     return false;
   }
   RetryState::Http3Used was_using_http3 = RetryState::Http3Used::Unknown;
@@ -1811,13 +1860,25 @@ void Filter::onUpstreamReset(Http::StreamResetReason reset_reason,
 
   const bool dropped = reset_reason == Http::StreamResetReason::Overflow;
 
+  // A closing upstream connection resets every stream it carries, so count the lost connection
+  // once rather than once per stream.
+  const bool connection_termination_counted =
+      reset_reason == Http::StreamResetReason::ConnectionTermination &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.outlier_detection_count_connection_termination_once") &&
+      checkAndMarkConnectionTerminationCounted(upstream_request);
+  if (connection_termination_counted) {
+    ENVOY_STREAM_LOG(debug, "upstream connection termination already counted for outlier detection",
+                     *callbacks_);
+  }
+
   // Ignore upstream reset caused by a resource overflow.
   // Currently, circuit breakers can only produce this reset reason.
   // It means that this reason is cluster-wise, not upstream-related.
   // Therefore removing an upstream in the case of an overloaded cluster
   // would make the situation even worse.
   // https://github.com/envoyproxy/envoy/issues/25487
-  if (!dropped) {
+  if (!dropped && !connection_termination_counted) {
     // TODO: The reset may also come from upstream over the wire. In this case it should be
     // treated as external origin error and distinguished from local origin error.
     // This matters only when running OutlierDetection with split_external_local_origin_errors
@@ -2089,7 +2150,7 @@ void Filter::onUpstreamHeaders(uint64_t response_code, Http::ResponseHeaderMapPt
 
   // Check if this upstream request was already retried, for instance after
   // hitting a per try timeout. Don't retry it if we already have.
-  if (!retry_complete_ && retry_state_) {
+  if (!retry_complete_ && retry_state_ && canRetryWithBodyBufferingState()) {
     if (upstream_request.retried()) {
       // We already retried this request (presumably for a per try timeout) so
       // we definitely won't retry it again. Check if we would have retried it
@@ -2393,7 +2454,8 @@ bool Filter::setupRedirect(const Http::ResponseHeaderMap& headers) {
   const uint64_t status_code = Http::Utility::getResponseStatus(headers);
 
   // Redirects are not supported for streaming requests yet.
-  if (downstream_end_stream_ && (!request_buffer_overflowed_) && location != nullptr &&
+  if (downstream_end_stream_ && (!request_buffer_overflowed_) &&
+      (!skipped_request_body_buffering_) && location != nullptr &&
       convertRequestHeadersForInternalRedirect(*downstream_headers_, headers, *location,
                                                status_code) &&
       callbacks_->recreateStream(&headers)) {
@@ -2407,6 +2469,9 @@ bool Filter::setupRedirect(const Http::ResponseHeaderMap& headers) {
     ENVOY_STREAM_LOG(debug, "Internal redirect failed: request incomplete", *callbacks_);
   } else if (request_buffer_overflowed_) {
     ENVOY_STREAM_LOG(debug, "Internal redirect failed: request body overflow", *callbacks_);
+  } else if (skipped_request_body_buffering_) {
+    ENVOY_STREAM_LOG(debug, "Internal redirect failed: request body buffering disabled",
+                     *callbacks_);
   } else if (location == nullptr) {
     ENVOY_STREAM_LOG(debug, "Internal redirect failed: missing location header", *callbacks_);
   }
@@ -2804,15 +2869,18 @@ void Filter::continueDoRetry(bool can_send_early_data, bool can_use_http3,
                                    *downstream_headers_, !config_->suppress_envoy_headers_,
                                    grpc_request_, hedging_params_.hedge_on_per_try_timeout_);
 
+  const bool replay_decoding_buffer =
+      !callbacks_->streamInfo().shouldDisableRequestBodyBuffering() &&
+      callbacks_->decodingBuffer() != nullptr;
   UpstreamRequest* upstream_request_tmp = upstream_request.get();
   LinkedList::moveIntoList(std::move(upstream_request), upstream_requests_);
   upstream_requests_.front()->acceptHeadersFromRouter(
-      !callbacks_->decodingBuffer() && !downstream_trailers_ && downstream_end_stream_);
+      !replay_decoding_buffer && !downstream_trailers_ && downstream_end_stream_);
   // It's possible we got immediately reset which means the upstream request we just
   // added to the front of the list might have been removed, so we need to check to make
   // sure we don't send data on the wrong request.
   if (!upstream_requests_.empty() && (upstream_requests_.front().get() == upstream_request_tmp)) {
-    if (callbacks_->decodingBuffer()) {
+    if (replay_decoding_buffer) {
       // If we are doing a retry we need to make a copy.
       Buffer::OwnedImpl copy(*callbacks_->decodingBuffer());
       upstream_requests_.front()->acceptDataFromRouter(copy, !downstream_trailers_ &&

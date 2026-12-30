@@ -17,6 +17,7 @@
 
 #include "source/common/common/interval_value.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "absl/types/span.h"
 
 namespace Envoy {
@@ -47,6 +48,10 @@ public:
 // is isolated rather than cascading through all layers, mocks, etc.
 struct ExtraShutdownListenerOptions {
   OptRef<NonDispatchedUdpPacketHandler> non_dispatched_udp_packet_handler_;
+  // Hot restart parent only: report whether this UDP listener has drained.
+  bool check_hot_restart_drain_{false};
+  // Hot restart parent only: stop reading the UDP socket once the child reads it.
+  bool stop_udp_reading_{false};
 };
 
 /**
@@ -162,6 +167,17 @@ public:
    * @param listener supplies the listener config passed to stopListenerAddresses().
    */
   virtual void removeListenerAddresses(const ListenerConfig& listener) PURE;
+
+  /**
+   * @param listener_tag supplies the tag passed to addListener().
+   * @param filter_chains supplies the filter chains to count the connections of.
+   * @return the number of connections of the listener, on its active and stopped addresses, that
+   *         use one of the filter chains. A listener that cannot count its connections by filter
+   *         chain reports at least one.
+   */
+  virtual uint64_t numConnectionsOnFilterChains(
+      uint64_t listener_tag,
+      const absl::flat_hash_set<const FilterChain*>& filter_chains) const PURE;
 
   /**
    * Stop all listeners. This will not close any connections and is used for draining.

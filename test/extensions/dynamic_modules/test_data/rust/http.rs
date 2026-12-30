@@ -1147,6 +1147,14 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for DynamicMetadataCallbacksFilter {
     );
     assert!(ns_req_body.is_some());
     assert_eq!(ns_req_body.unwrap().as_slice(), b"value");
+    // An empty string value is present.
+    envoy_filter.set_dynamic_metadata_string("ns_req_body", "empty_key", "");
+    let empty = envoy_filter.get_metadata_string(
+      abi::envoy_dynamic_module_type_metadata_source::Dynamic,
+      "ns_req_body",
+      "empty_key",
+    );
+    assert!(empty.is_some_and(|v| v.as_slice().is_empty()));
     // Try getting a string as number.
     let ns_req_body = envoy_filter.get_metadata_number(
       abi::envoy_dynamic_module_type_metadata_source::Dynamic,
@@ -1468,6 +1476,10 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for FilterStateCallbacksFilter {
     assert_eq!(filter_state.unwrap().as_slice(), b"req_body_value");
     let filter_state = envoy_filter.get_filter_state_bytes(b"key");
     assert!(filter_state.is_none());
+    // An empty value is present.
+    envoy_filter.set_filter_state_bytes(b"req_body_empty_key", b"");
+    let empty = envoy_filter.get_filter_state_bytes(b"req_body_empty_key");
+    assert!(empty.is_some_and(|v| v.as_slice().is_empty()));
     abi::envoy_dynamic_module_type_on_http_filter_request_body_status::Continue
   }
 

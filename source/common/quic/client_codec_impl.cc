@@ -43,16 +43,31 @@ QuicHttpClientConnectionImpl::newStream(Http::ResponseDecoder& response_decoder)
 
 void QuicHttpClientConnectionImpl::onUnderlyingConnectionAboveWriteBufferHighWatermark() {
   quic_client_session_.PerformActionOnActiveStreams([](quic::QuicStream* quic_stream) {
+    // Not every active stream is an Envoy codec stream: a WebTransport session activates
+    // QUICHE-owned data streams which have no watermark callbacks.
+    // TODO(wbpcode): WebTransport data streams rely only on WebTransportStreamBridge and QUICHE
+    // flow control, whose CanWrite() is gated by the 512 MiB quic_buffered_data_threshold. Give
+    // the bridge a dedicated buffer bound.
+    auto* stream = quicStreamToEnvoyClientStream(quic_stream);
+    if (stream == nullptr) {
+      return true;
+    }
     ENVOY_LOG(debug, "runHighWatermarkCallbacks on stream {}", quic_stream->id());
-    quicStreamToEnvoyClientStream(quic_stream)->runHighWatermarkCallbacks();
+    stream->runHighWatermarkCallbacks();
     return true;
   });
 }
 
 void QuicHttpClientConnectionImpl::onUnderlyingConnectionBelowWriteBufferLowWatermark() {
   quic_client_session_.PerformActionOnActiveStreams([](quic::QuicStream* quic_stream) {
+    // Not every active stream is an Envoy codec stream: a WebTransport session activates
+    // QUICHE-owned data streams which have no watermark callbacks.
+    auto* stream = quicStreamToEnvoyClientStream(quic_stream);
+    if (stream == nullptr) {
+      return true;
+    }
     ENVOY_LOG(debug, "runLowWatermarkCallbacks on stream {}", quic_stream->id());
-    quicStreamToEnvoyClientStream(quic_stream)->runLowWatermarkCallbacks();
+    stream->runLowWatermarkCallbacks();
     return true;
   });
 }

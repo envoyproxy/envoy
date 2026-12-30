@@ -155,6 +155,29 @@ toEnvoyDetectedCloseType(envoy_dynamic_module_type_detected_close_type close_typ
   return std::nullopt;
 }
 
+// Moves the front slice of `buffer` to the caller. A slice with its own storage moves without a
+// copy, and one backed by a buffer fragment is copied.
+// extractMutableFrontSlice() runs the slice's drain trackers and credits its memory account first,
+// so the slice that leaves refers to nothing else and can be freed on any thread. The out
+// parameters are checked before the slice leaves, so a bad call loses no bytes.
+bool takeFrontSlice(Buffer::Instance* buffer,
+                    envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr* slice_out,
+                    envoy_dynamic_module_type_network_filter_buffer_slice_data* data) {
+  if (buffer == nullptr || slice_out == nullptr || data == nullptr || buffer->length() == 0) {
+    return false;
+  }
+  Buffer::SliceDataPtr slice = buffer->extractMutableFrontSlice();
+  // A drain also releases the zero-length fragments that now lead the buffer, such as the one the
+  // HTTP/1 codec adds to count a written response, and once the buffer is empty no later take
+  // reaches them. A drain of no bytes releases only those.
+  buffer->drain(0);
+  const absl::Span<uint8_t> bytes = slice->getMutableData();
+  data->ptr = reinterpret_cast<char*>(bytes.data());
+  data->length = bytes.size();
+  *slice_out = slice.release();
+  return true;
+}
+
 } // namespace
 
 extern "C" {
@@ -248,6 +271,27 @@ bool envoy_dynamic_module_callback_network_filter_drain_write_buffer(
     return true;
   }
   return false;
+}
+
+bool envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr* slice,
+    envoy_dynamic_module_type_network_filter_buffer_slice_data* data) {
+  auto* filter = static_cast<DynamicModuleNetworkFilter*>(filter_envoy_ptr);
+  return takeFrontSlice(filter->currentReadBuffer(), slice, data);
+}
+
+bool envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice(
+    envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr* slice,
+    envoy_dynamic_module_type_network_filter_buffer_slice_data* data) {
+  auto* filter = static_cast<DynamicModuleNetworkFilter*>(filter_envoy_ptr);
+  return takeFrontSlice(filter->currentWriteBuffer(), slice, data);
+}
+
+void envoy_dynamic_module_callback_network_filter_buffer_slice_delete(
+    envoy_dynamic_module_type_network_filter_buffer_slice_module_ptr slice) {
+  delete static_cast<Buffer::SliceData*>(slice);
 }
 
 bool envoy_dynamic_module_callback_network_filter_prepend_read_buffer(

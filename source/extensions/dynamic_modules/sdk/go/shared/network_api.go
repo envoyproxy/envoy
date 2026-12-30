@@ -7,8 +7,18 @@ type NetworkFilter interface {
 	// been created for it.
 	//
 	// Returning NetworkFilterStatusContinue lets iteration proceed to later filters immediately.
-	// Returning NetworkFilterStatusStop pauses iteration until the filter later calls
-	// NetworkFilterHandle.ContinueReading.
+	// Returning NetworkFilterStatusStop keeps the later filters waiting. They start when the filter
+	// calls NetworkFilterHandle.ContinueReading or NetworkFilterHandle.InjectReadData, or returns
+	// NetworkFilterStatusContinue from OnRead, as EmptyNetworkFilter does. They also start when an
+	// earlier filter continues with an empty buffer, for example after it consumed all the data,
+	// since OnRead is not called for an empty buffer before the end of the stream.
+	//
+	// A filter that waits for a decision returns NetworkFilterStatusStop from OnRead until it has
+	// the decision. When the decision arrives outside OnRead, the filter then calls
+	// ContinueReading, since Envoy does not call OnRead when the decision arrives. Such a filter is
+	// placed first in the chain. A later filter such as the TCP proxy can keep reads disabled at
+	// least until it starts, so OnRead may not be called while the later filters wait, and a
+	// decision that needs data from the connection may never come.
 	OnNewConnection() NetworkFilterStatus
 
 	// OnRead is called when data has been read from the downstream side and is about to continue
@@ -16,14 +26,21 @@ type NetworkFilter interface {
 	//
 	// data exposes the current read buffer owned by Envoy. endOfStream is true when the downstream
 	// side has half-closed and this callback is processing the final read data. Returning
-	// NetworkFilterStatusStop pauses iteration until ContinueReading is called.
+	// NetworkFilterStatusContinue invokes the later filters, also when OnNewConnection returned
+	// NetworkFilterStatusStop. NetworkFilterStatusStop does not invoke them for this read. Data
+	// from the connection that the filter leaves in the buffer stays there, and the next call sees
+	// it again, but there is no next call until more data or the end of the stream arrives, reads
+	// are enabled again, or an earlier filter continues or injects data. Outside OnRead,
+	// NetworkFilterHandle.ContinueReading passes the data on without waiting. Envoy does not keep
+	// data that an earlier filter injected, so the filter copies what it needs of it before it
+	// returns NetworkFilterStatusStop.
 	OnRead(data NetworkBuffer, endOfStream bool) NetworkFilterStatus
 
 	// OnWrite is called when data is about to be written in the upstream -> downstream direction.
 	//
 	// data exposes the current write buffer owned by Envoy. endOfStream is true when this callback
-	// is processing the final write-side data. Returning NetworkFilterStatusStop pauses iteration
-	// until ContinueReading is called.
+	// is processing the final write-side data. Returning NetworkFilterStatusStop does not invoke
+	// the later write filters for this write, and ContinueReading does not resume it.
 	OnWrite(data NetworkBuffer, endOfStream bool) NetworkFilterStatus
 
 	// OnEvent is called for connection lifecycle events such as connect, remote close, and local
