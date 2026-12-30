@@ -5768,6 +5768,271 @@ TEST_F(McpJsonRestBridgeFilterTest, EncodeTrailersWithBufferedBodyToolsCall) {
   EXPECT_EQ(filter_->encodeTrailers(response_trailers), Http::FilterTrailersStatus::Continue);
 }
 
+TEST_F(McpJsonRestBridgeFilterTest, NonStreamingSseResponseMultipleChunks) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  Buffer::OwnedImpl request_body(
+      R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(request_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+
+  Protobuf::Struct expected_response_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_ok",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 200
+  })json",
+                            expected_response_metadata);
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                 ProtoEq(expected_response_metadata)));
+
+  response_headers_ = {{":status", "200"}, {"content-type", "text/event-stream; charset=utf-8"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1("data: {\"a\": 1}\n\ndata: {\"b\": ");
+  EXPECT_EQ(filter_->encodeData(chunk1, /*end_stream=*/false),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+
+  Buffer::OwnedImpl chunk2("2}\r\n\r\n: keepalive\n\ndata: line1\ndata: line2\n\ndata: dropped");
+  EXPECT_EQ(filter_->encodeData(chunk2, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+
+  const std::string expected =
+      R"json({"id":123,"jsonrpc":"2.0","result":{"content":[{"text":"{\"a\": 1}","type":"text"},{"text":"{\"b\": 2}","type":"text"},{"text":"line1\nline2","type":"text"}],"isError":false}})json";
+  EXPECT_EQ(nlohmann::json::parse(chunk2.toString()), nlohmann::json::parse(expected));
+  EXPECT_THAT(response_headers_.getStatusValue(), StrEq("200"));
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
+  EXPECT_THAT(response_headers_.getContentLengthValue(), StrEq(std::to_string(expected.size())));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, NonStreamingSseResponseCommentsOnlyReturnsEmptyContent) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  Buffer::OwnedImpl request_body(
+      R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(request_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+
+  response_headers_ = {{":status", "200"}, {"content-type", "TEXT/EVENT-STREAM"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl body(": comment\n\nevent: ping\nid: 1\n\n");
+  EXPECT_EQ(filter_->encodeData(body, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+
+  EXPECT_EQ(nlohmann::json::parse(body.toString()),
+            nlohmann::json::parse(
+                R"json({"id":123,"jsonrpc":"2.0","result":{"content":[],"isError":false}})json"));
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, NonStreamingSseResponseHeadersOnlyReturnsEmptyContent) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  Buffer::OwnedImpl request_body(
+      R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(request_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+
+  const std::string expected =
+      R"json({"id":123,"jsonrpc":"2.0","result":{"content":[],"isError":false}})json";
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false))
+      .WillOnce([&expected](Buffer::Instance& data, bool) {
+        EXPECT_EQ(nlohmann::json::parse(data.toString()), nlohmann::json::parse(expected));
+      });
+
+  response_headers_ = {{":status", "200"}, {"content-type", "text/event-stream"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/true),
+            Http::FilterHeadersStatus::Continue);
+  EXPECT_THAT(response_headers_.getStatusValue(), StrEq("200"));
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
+  EXPECT_THAT(response_headers_.getContentLengthValue(), StrEq(std::to_string(expected.size())));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, NonStreamingSseResponseErrorStatus) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  Buffer::OwnedImpl request_body(
+      R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(request_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+
+  Protobuf::Struct expected_response_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_response_http_status_error",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 502
+  })json",
+                            expected_response_metadata);
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                 ProtoEq(expected_response_metadata)));
+
+  response_headers_ = {{":status", "502"}, {"content-type", "text/event-stream"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl body("data: upstream failure\n\n");
+  EXPECT_EQ(filter_->encodeData(body, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+
+  EXPECT_EQ(
+      nlohmann::json::parse(body.toString()),
+      nlohmann::json::parse(
+          R"json({"id":123,"jsonrpc":"2.0","result":{"content":[{"text":"upstream failure","type":"text"}],"isError":true}})json"));
+  EXPECT_THAT(response_headers_.getStatusValue(), StrEq("200"));
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, NonStreamingSseResponsePreserves401Status) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  Buffer::OwnedImpl request_body(
+      R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(request_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+
+  response_headers_ = {{":status", "401"}, {"content-type", "text/event-stream"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl body("data: unauthorized\n\n");
+  EXPECT_EQ(filter_->encodeData(body, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+
+  EXPECT_EQ(
+      nlohmann::json::parse(body.toString()),
+      nlohmann::json::parse(
+          R"json({"id":123,"jsonrpc":"2.0","result":{"content":[{"text":"unauthorized","type":"text"}],"isError":true}})json"));
+  EXPECT_THAT(response_headers_.getStatusValue(), StrEq("401"));
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, NonStreamingSseResponseInvalidUtf8) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  Buffer::OwnedImpl request_body(
+      R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(request_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+
+  Protobuf::Struct expected_response_metadata;
+  MessageUtil::loadFromJson(R"json({
+    "status": "mcp_json_rest_bridge_response_tools_call_invalid_utf8",
+    "method": "tools/call",
+    "params": {
+      "name": "get_api_key"
+    },
+    "backend_response_code": 200
+  })json",
+                            expected_response_metadata);
+  EXPECT_CALL(decoder_callbacks_.stream_info_,
+              setDynamicMetadata("envoy.filters.http.mcp_json_rest_bridge",
+                                 ProtoEq(expected_response_metadata)));
+
+  response_headers_ = {{":status", "200"}, {"content-type", "text/event-stream"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl body("data: bad-\xF1\n\n");
+  EXPECT_EQ(filter_->encodeData(body, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+
+  EXPECT_EQ(
+      nlohmann::json::parse(body.toString()),
+      nlohmann::json::parse(
+          R"json({"id":123,"jsonrpc":"2.0","result":{"content":[{"text":"Backend response returns an invalid UTF-8 payload.","type":"text"}],"isError":true}})json"));
+  EXPECT_THAT(response_headers_.getStatusValue(), StrEq("200"));
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, NonStreamingSseResponseStatelessIncludesResultType) {
+  proto_config_.mutable_server_info()->mutable_max_supported_protocol_version()->set_value(
+      "2026-07-28");
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"},
+                      {":path", "/mcp"},
+                      {"mcp-protocol-version", "2026-07-28"},
+                      {"mcp-method", "tools/call"},
+                      {"mcp-name", "get_api_key"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  Buffer::OwnedImpl request_body(
+      R"json({"jsonrpc":"2.0","id":123,"method":"tools/call","params":{"name":"get_api_key","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}})json");
+  EXPECT_EQ(filter_->decodeData(request_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+
+  response_headers_ = {{":status", "200"}, {"content-type", "text/event-stream"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl body("data: {\"a\": 1}\n\ndata: {\"b\": 2}\n\n");
+  EXPECT_EQ(filter_->encodeData(body, /*end_stream=*/true), Http::FilterDataStatus::Continue);
+
+  EXPECT_EQ(
+      nlohmann::json::parse(body.toString()),
+      nlohmann::json::parse(
+          R"json({"id":123,"jsonrpc":"2.0","result":{"content":[{"text":"{\"a\": 1}","type":"text"},{"text":"{\"b\": 2}","type":"text"}],"isError":false,"resultType":"complete"}})json"));
+}
+
+TEST_F(McpJsonRestBridgeFilterTest, EncodeTrailersWithBufferedSseBodyToolsCall) {
+  ASSERT_OK(makeFilter());
+
+  request_headers_ = {{":method", "POST"}, {":path", "/mcp"}};
+  EXPECT_EQ(filter_->decodeHeaders(request_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+  Buffer::OwnedImpl request_body(
+      R"json({"jsonrpc":"2.0","id":345,"method":"tools/call","params":{"name":"get_api_key"}})json");
+  EXPECT_EQ(filter_->decodeData(request_body, /*end_stream=*/true),
+            Http::FilterDataStatus::Continue);
+
+  response_headers_ = {{":status", "200"}, {"content-type", "text/event-stream"}};
+  EXPECT_EQ(filter_->encodeHeaders(response_headers_, /*end_stream=*/false),
+            Http::FilterHeadersStatus::StopIteration);
+
+  Buffer::OwnedImpl chunk1("data: first\n\n");
+  EXPECT_EQ(filter_->encodeData(chunk1, /*end_stream=*/false),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+
+  Buffer::OwnedImpl chunk2("data: second\n\n");
+  EXPECT_EQ(filter_->encodeData(chunk2, /*end_stream=*/false),
+            Http::FilterDataStatus::StopIterationNoBuffer);
+
+  Http::TestResponseTrailerMapImpl response_trailers;
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(_, false)).WillOnce([&](Buffer::Instance& data, bool) {
+    EXPECT_EQ(
+        nlohmann::json::parse(data.toString()),
+        nlohmann::json::parse(
+            R"json({"id":345,"jsonrpc":"2.0","result":{"content":[{"text":"first","type":"text"},{"text":"second","type":"text"}],"isError":false}})json"));
+  });
+
+  EXPECT_EQ(filter_->encodeTrailers(response_trailers), Http::FilterTrailersStatus::Continue);
+  EXPECT_THAT(response_headers_.getContentTypeValue(), StrEq("application/json"));
+}
+
 TEST_F(McpJsonRestBridgeFilterTest, ToolsListLocalPerRouteConfig) {
   proto_config_.Clear();
   ASSERT_OK(makeFilter());

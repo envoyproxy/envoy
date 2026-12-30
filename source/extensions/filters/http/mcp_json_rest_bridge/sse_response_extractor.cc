@@ -14,18 +14,10 @@ namespace Envoy {
 namespace Extensions {
 namespace HttpFilters {
 namespace McpJsonRestBridge {
+namespace {
 
-absl::StatusOr<std::vector<std::string>> SseResponseExtractor::processChunk(absl::string_view chunk,
-                                                                            bool end_stream) {
-  if (max_response_body_size_ > 0 && (buffer_.size() + chunk.size()) > max_response_body_size_) {
-    return absl::InvalidArgumentError("Response body limit exceeded");
-  }
+std::vector<std::string> parseEvents(absl::string_view& buffer_view, bool end_stream) {
   std::vector<std::string> event_payloads;
-  buffer_.append(chunk.data(), chunk.size());
-
-  absl::string_view buffer_view = buffer_;
-  const uint64_t length = buffer_.size();
-
   while (!buffer_view.empty()) {
     // Safely handles chunk boundaries and all line-ending formats
     Http::Sse::SseParser::FindEventEndResult result =
@@ -47,7 +39,25 @@ absl::StatusOr<std::vector<std::string>> SseResponseExtractor::processChunk(absl
 
     buffer_view = buffer_view.substr(result.next_start);
   }
+  return event_payloads;
+}
 
+} // namespace
+
+std::vector<std::string> SseResponseExtractor::extractEvents(absl::string_view body) {
+  return parseEvents(body, /*end_stream=*/true);
+}
+
+absl::StatusOr<std::vector<std::string>> SseResponseExtractor::processChunk(absl::string_view chunk,
+                                                                            bool end_stream) {
+  if (max_response_body_size_ > 0 && (buffer_.size() + chunk.size()) > max_response_body_size_) {
+    return absl::InvalidArgumentError("Response body limit exceeded");
+  }
+  buffer_.append(chunk.data(), chunk.size());
+
+  absl::string_view buffer_view = buffer_;
+  const uint64_t length = buffer_.size();
+  std::vector<std::string> event_payloads = parseEvents(buffer_view, end_stream);
   buffer_.erase(0, length - buffer_view.size());
 
   return event_payloads;

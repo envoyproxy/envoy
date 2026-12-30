@@ -97,6 +97,19 @@ TEST(SseResponseExtractorLimitTest, EnforcesLimit) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
+TEST(SseResponseExtractorBufferedTest, ExtractEventsFromBufferedBody) {
+  EXPECT_THAT(
+      SseResponseExtractor::extractEvents("event: ping\n\ndata: {\"a\": 1}\r\n\r\n: comment\n\n"
+                                          "data: line one\ndata: line two\n\ndata: incomplete"),
+      ElementsAre("{\"a\": 1}", "line one\nline two"));
+}
+
+TEST(SseResponseExtractorBufferedTest, ExtractEventsEmptyAndNoData) {
+  EXPECT_THAT(SseResponseExtractor::extractEvents(""), IsEmpty());
+  EXPECT_THAT(SseResponseExtractor::extractEvents(": comment\n\nevent: ping\nid: 1\n\n"),
+              IsEmpty());
+}
+
 } // namespace
 } // namespace McpJsonRestBridge
 } // namespace HttpFilters
