@@ -128,7 +128,7 @@ public:
         return hot_restart_drain_tracker_;
       }
       const std::shared_ptr<Network::HotRestartDrainTracker> hot_restart_drain_tracker_ =
-          std::make_shared<Network::HotRestartDrainTracker>();
+          std::make_shared<Network::HotRestartDrainTrackerImpl>();
       Network::ActiveUdpListenerFactory& listenerFactory() override { return *listener_factory_; }
       Network::UdpPacketWriterFactory& packetWriterFactory() override { return *writer_factory_; }
       Network::UdpListenerWorkerRouter&

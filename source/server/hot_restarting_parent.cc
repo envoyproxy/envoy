@@ -176,7 +176,7 @@ void HotRestartingParent::onSocketEvent() {
       internal_->exportDrainStatusToChild(wrapped_reply.mutable_reply()->mutable_drain_status(),
                                           wrapped_request->request().drain_status(),
                                           udp_forwarding_rpc_stream_.sendQueueDatagrams() == 0);
-      main_rpc_stream_.sendHotRestartMessage(child_address_, wrapped_reply);
+      main_rpc_stream_.sendHotRestartMessage(child_address_, wrapped_reply, /*allow_failure=*/true);
       break;
     }
 
@@ -318,22 +318,46 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
         [stopping = std::make_shared<Network::HotRestartDrainTracker::Scope>(
              hot_restart_drain_tracker_)]() mutable { stopping.reset(); });
   }
-  if (!draining_ || !udp_forwarding_flushed || server_->listenerManager().numConnections() != 0 ||
-      !server_->listenerManager().listeners(ListenerManager::ListenerState::WARMING).empty()) {
+  if (!draining_) {
+    return;
+  }
+  const auto blocked = [this](absl::string_view reason) {
+    const MonotonicTime now = server_->timeSource().monotonicTime();
+    if (!last_drain_log_time_.has_value() ||
+        now - last_drain_log_time_.value() >= std::chrono::seconds(30)) {
+      last_drain_log_time_ = now;
+      ENVOY_LOG_MISC(info, "hot restart parent is still draining: {}", reason);
+    }
+  };
+  if (!udp_forwarding_flushed) {
+    blocked("UDP forwarding queue is not empty");
+    return;
+  }
+  if (server_->listenerManager().numConnections() != 0) {
+    blocked("downstream connections remain");
+    return;
+  }
+  if (!server_->listenerManager().listeners(ListenerManager::ListenerState::WARMING).empty()) {
+    blocked("listeners are warming");
     return;
   }
   bool has_udp_listener = false;
   for (Network::ListenerConfig& listener :
        server_->listenerManager().listeners(ListenerManager::ListenerState::ALL)) {
     // These paths need drain accounting beyond TCP connection resources.
-    if (listener.internalListenerConfig().has_value() ||
-        listener.handOffRestoredDestinationConnections()) {
+    if (listener.internalListenerConfig().has_value()) {
+      blocked("internal listeners require the parent shutdown timeout");
+      return;
+    }
+    if (listener.handOffRestoredDestinationConnections()) {
+      blocked("restored-destination handoff requires the parent shutdown timeout");
       return;
     }
     if (listener.udpListenerConfig().has_value()) {
       if (!listener.udpListenerConfig()->config().has_quic_options() &&
           !Runtime::runtimeFeatureEnabled(
               "envoy.reloadable_features.udp_hot_restart_session_handoff")) {
+        blocked("raw UDP session handoff is disabled");
         return;
       }
       // Closing a socket the child did not inherit (with fewer workers, or a listener missing from
@@ -341,6 +365,7 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
       for (auto& factory : listener.listenSocketFactories()) {
         for (uint32_t worker = 0; worker < server_->options().concurrency(); ++worker) {
           if (!udp_sockets_inherited_.contains(factory->getListenSocket(worker))) {
+            blocked("the child did not inherit every UDP socket");
             return;
           }
         }
@@ -351,12 +376,14 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
     for (auto& factory : listener.listenSocketFactories()) {
       for (uint32_t worker = 0; worker < server_->options().concurrency(); ++worker) {
         if (factory->getListenSocket(worker)->isOpen()) {
+          blocked("TCP listening sockets remain open");
           return;
         }
       }
     }
     // This includes accepted sockets still running listener filters or queued for balancing.
     if (listener.openConnections().count() != 0) {
+      blocked("accepted connections are still pending");
       return;
     }
   }
@@ -372,6 +399,8 @@ void HotRestartingParent::Internal::exportDrainStatusToChild(
     ready_at_last_check_ = !udp_listeners_active;
     // Wait one more check for async work that outlives connections, such as access logs.
     status->set_ready_to_terminate(was_ready && ready_at_last_check_);
+  } else {
+    blocked("tracked work remains, including UDP sessions, queued packets or upstream flushes");
   }
 }
 

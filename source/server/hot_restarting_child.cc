@@ -355,9 +355,14 @@ std::optional<bool> HotRestartingChild::parentReadyToTerminate() {
   wrapped_request.mutable_request()->mutable_drain_status()->set_stop_udp_listeners(
       stop_udp_listeners);
   // A parent that already exited must not take the child down with it.
-  if (!main_rpc_stream_.sendHotRestartMessage(parent_address_, wrapped_request,
-                                              /*allow_failure=*/true)) {
-    onParentUnreachable("the drain status request could not be sent");
+  switch (main_rpc_stream_.trySendHotRestartMessage(parent_address_, wrapped_request)) {
+  case RpcStream::SendResult::Sent:
+    break;
+  case RpcStream::SendResult::ConnectionRefused:
+    onParentGone("its socket refused the drain status request");
+    return std::nullopt;
+  case RpcStream::SendResult::TimedOut:
+    onParentUnreachable("the drain status request timed out");
     return std::nullopt;
   }
 

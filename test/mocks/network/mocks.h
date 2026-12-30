@@ -495,7 +495,7 @@ public:
     return hot_restart_drain_tracker_;
   }
   const std::shared_ptr<HotRestartDrainTracker> hot_restart_drain_tracker_ =
-      std::make_shared<HotRestartDrainTracker>();
+      std::make_shared<HotRestartDrainTrackerImpl>();
 
   MOCK_METHOD(ActiveUdpListenerFactory&, listenerFactory, ());
   MOCK_METHOD(UdpPacketWriterFactory&, packetWriterFactory, ());

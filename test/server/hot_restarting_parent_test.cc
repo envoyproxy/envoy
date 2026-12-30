@@ -1,3 +1,4 @@
+#include <cstring>
 #include <memory>
 
 #include "envoy/config/metrics/v3/stats.pb.h"
@@ -19,6 +20,7 @@
 #include "test/server/hot_restart_udp_forwarding_test_helper.h"
 #include "test/server/utility.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/simulated_time_system.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 
@@ -41,7 +43,7 @@ public:
   MOCK_METHOD(void, sendHotRestartMessage, (envoy::HotRestartMessage && msg));
 };
 
-class HotRestartingParentTest : public testing::Test {
+class HotRestartingParentTest : public testing::Test, public Event::TestUsingSimulatedTime {
 public:
   Network::Address::InstanceConstSharedPtr ipv4_test_addr_1_ =
       Network::Utility::parseInternetAddressAndPortNoThrow("127.0.0.1:12345");
@@ -769,6 +771,28 @@ TEST_F(HotRestartingParentReadinessTest, NeverReadyWithRestoredDestinationHandof
   EXPECT_FALSE(readyToTerminate());
 }
 
+TEST_F(HotRestartingParentReadinessTest, NeverReadyWithInternalListener) {
+  class MockInternalListenerConfig : public Network::InternalListenerConfig {
+  public:
+    MOCK_METHOD(Network::InternalListenerRegistry&, internalListenerRegistry, ());
+  };
+  testing::StrictMock<MockInternalListenerConfig> internal_config;
+  ON_CALL(listener_, internalListenerConfig())
+      .WillByDefault(Return(Network::InternalListenerConfigOptRef{internal_config}));
+  hot_restarting_parent_.drainListeners();
+  EXPECT_FALSE(readyToTerminate());
+}
+
+TEST_F(HotRestartingParentReadinessTest, LogsBlockingReasonPeriodicallyAfterDrainingStarts) {
+  ON_CALL(server_.listener_manager_, numConnections()).WillByDefault(Return(1));
+  EXPECT_LOG_NOT_CONTAINS("info", "hot restart parent is still draining", drainStatus());
+  hot_restarting_parent_.drainListeners();
+  EXPECT_LOG_CONTAINS("info", "downstream connections remain", drainStatus());
+  EXPECT_LOG_NOT_CONTAINS("info", "hot restart parent is still draining", drainStatus());
+  simTime().advanceTimeWait(std::chrono::seconds(30));
+  EXPECT_LOG_CONTAINS("info", "downstream connections remain", drainStatus());
+}
+
 TEST_F(HotRestartingParentReadinessTest, WaitsForEveryWorkerAcceptorToClose) {
   hot_restarting_parent_.drainListeners();
   ON_CALL(server_.options_, concurrency()).WillByDefault(Return(2));
@@ -845,7 +869,7 @@ public:
     parent_ = std::make_unique<HotRestartingParent>(0, 0, socket_path_, 0);
     helper_ = std::make_unique<HotRestartParentUdpForwardingTestHelper>(*parent_);
     EXPECT_CALL(dispatcher_, createFileEvent_(_, _, _, Event::FileReadyType::Read))
-        .WillOnce(Return(nullptr));
+        .WillOnce(testing::DoAll(testing::SaveArg<1>(&main_file_ready_callback_), Return(nullptr)));
     retry_timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
     parent_->initialize(dispatcher_, server_);
   }
@@ -874,6 +898,7 @@ public:
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls{&os_sys_calls_};
   NiceMock<Event::MockDispatcher> dispatcher_;
   NiceMock<MockInstance> server_;
+  Event::FileReadyCb main_file_ready_callback_;
   NiceMock<Event::MockTimer>* retry_timer_{};
   std::unique_ptr<HotRestartingParent> parent_;
   std::unique_ptr<HotRestartParentUdpForwardingTestHelper> helper_;
@@ -890,6 +915,28 @@ TEST_F(HotRestartingParentUdpForwardingTest, ForwardsWithoutBlockingWhenChildSoc
   EXPECT_EQ(forwarded(), 1);
   EXPECT_EQ(retries(), 0);
   EXPECT_EQ(dropped(), 0);
+}
+
+TEST_F(HotRestartingParentUdpForwardingTest, DrainStatusReplyToleratesExitedChild) {
+  HotRestartMessage request;
+  request.mutable_request()->mutable_drain_status();
+  std::string serialized;
+  ASSERT_TRUE(request.SerializeToString(&serialized));
+  const uint64_t length = htobe64(serialized.size());
+  std::string wire(reinterpret_cast<const char*>(&length), sizeof(length));
+  wire += serialized;
+  EXPECT_CALL(os_sys_calls_, recvmsg(_, _, _))
+      .WillOnce([&](int, msghdr* message, int) {
+        EXPECT_LE(wire.size(), message->msg_iov[0].iov_len);
+        memcpy(message->msg_iov[0].iov_base, wire.data(), wire.size());
+        message->msg_controllen = 0;
+        message->msg_flags = 0;
+        return Api::SysCallSizeResult{static_cast<ssize_t>(wire.size()), 0};
+      })
+      .WillOnce(Return(Api::SysCallSizeResult{-1, EAGAIN}));
+  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _))
+      .WillOnce(Return(Api::SysCallSizeResult{-1, ECONNREFUSED}));
+  EXPECT_TRUE(main_file_ready_callback_(Event::FileReadyType::Read).ok());
 }
 
 TEST_F(HotRestartingParentUdpForwardingTest, QueuesWhenChildSocketIsFullAndRetriesOnTimer) {

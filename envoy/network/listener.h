@@ -17,6 +17,7 @@
 #include "envoy/network/address.h"
 #include "envoy/network/connection.h"
 #include "envoy/network/connection_balancer.h"
+#include "envoy/network/hot_restart_drain_tracker.h"
 #include "envoy/network/listen_socket.h"
 #include "envoy/network/udp_packet_writer_handler.h"
 #include "envoy/server/overload/load_shed_point.h"
@@ -33,7 +34,6 @@ namespace Network {
 constexpr uint32_t DefaultMaxConnectionsToAcceptPerSocketEvent = UINT32_MAX;
 
 class ActiveUdpListenerFactory;
-class HotRestartDrainTracker;
 class UdpListenerWorkerRouter;
 
 class ListenSocketFactory;

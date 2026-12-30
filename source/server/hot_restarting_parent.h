@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <set>
 
 #include "envoy/network/connection_handler.h"
@@ -74,6 +75,7 @@ public:
     // UDP sockets passed to the child, keyed by owner so a freed socket never matches a new one.
     std::set<std::weak_ptr<Network::Socket>, std::owner_less<>> udp_sockets_inherited_;
     bool ready_at_last_check_{false};
+    std::optional<MonotonicTime> last_drain_log_time_;
   };
 
 private:

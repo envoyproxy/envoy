@@ -774,7 +774,9 @@ class UdpListenerReadFilter {
 public:
   virtual ~UdpListenerReadFilter() = default;
 
-  // Stateful filters must account for all sessions and buffered work before opting into early exit.
+  // Called on the listener's worker during hot restart drain checks. Stateful filters must account
+  // for all sessions and buffered work. Once true, no new work may start for this drain. Returning
+  // false defers early termination; never reporting drained falls back to --parent-shutdown-time-s.
   virtual bool isDrained() const { return false; }
 
   /**

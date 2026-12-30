@@ -468,10 +468,28 @@ TEST_F(HotRestartingChildWaitingForParentTest, ParentReadyToTerminateAfterUdpTak
 }
 
 TEST_F(HotRestartingChildWaitingForParentTest, ParentThatExitedIsNotReadyToTerminate) {
+  testing::StrictMock<testing::MockFunction<void()>> drained_callback;
+  hot_restarting_child_->registerParentDrainedCallback(test_listener_addr_,
+                                                       drained_callback.AsStdFunction());
   EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _))
       .WillOnce(Return(Api::SysCallSizeResult{-1, ECONNREFUSED}));
+  EXPECT_CALL(drained_callback, Call());
   EXPECT_EQ(std::nullopt, hot_restarting_child_->parentReadyToTerminate());
   EXPECT_TRUE(helper_->parentUnresponsive());
+  EXPECT_TRUE(helper_->parentTerminated());
+  EXPECT_EQ(std::nullopt, hot_restarting_child_->parentReadyToTerminate());
+  hot_restarting_child_->sendParentTerminateRequest();
+}
+
+TEST_F(HotRestartingChildWaitingForParentTest, DrainStatusSendTimeoutKeepsDrainsPending) {
+  testing::StrictMock<testing::MockFunction<void()>> drained_callback;
+  hot_restarting_child_->registerParentDrainedCallback(test_listener_addr_,
+                                                       drained_callback.AsStdFunction());
+  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).WillOnce(Return(Api::SysCallSizeResult{-1, EAGAIN}));
+  EXPECT_EQ(std::nullopt, hot_restarting_child_->parentReadyToTerminate());
+  EXPECT_TRUE(helper_->parentUnresponsive());
+  EXPECT_FALSE(helper_->parentTerminated());
+  EXPECT_EQ(std::nullopt, hot_restarting_child_->parentReadyToTerminate());
 }
 
 TEST_F(HotRestartingChildWaitingForParentTest, OlderParentIsAskedForDrainStatusOnce) {

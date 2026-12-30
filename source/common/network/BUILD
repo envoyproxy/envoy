@@ -532,7 +532,7 @@ envoy_cc_library(
     srcs = ["hot_restart_drain_tracker.cc"],
     hdrs = ["hot_restart_drain_tracker.h"],
     deps = [
-        "//envoy/singleton:instance_interface",
+        "//envoy/network:hot_restart_drain_tracker_interface",
         "//envoy/singleton:manager_interface",
     ],
 )
