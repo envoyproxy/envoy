@@ -52,6 +52,9 @@ public:
     current_active_ = otherHistogramIndex();
   }
 
+  // Safe on the main thread, as only merge() touches the swapped-out histogram until the next swap.
+  bool mergePending() const { return hist_num_buckets(histograms_[otherHistogramIndex()]) > 0; }
+
   // Stats::Histogram
   Histogram::Unit unit() const override {
     // If at some point ThreadLocalHistogramImpl will hold a pointer to its parent we can just
@@ -125,6 +128,9 @@ public:
   void markUnused() override;
   bool hidden() const override;
 
+  // Eviction checks this over used(), which stays false until merge() collects a thread's values.
+  bool usedOrUnmerged() const;
+
   // RefcountInterface
   void incRefCount() override;
   bool decRefCount() override;
@@ -137,6 +143,7 @@ public:
 
 private:
   bool usedLockHeld() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(merge_lock_);
+  bool mergePendingLockHeld() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(merge_lock_);
   std::vector<Stats::ParentHistogram::Bucket>
   detailedlBucketsHelper(const histogram_t& histogram) const;
 
