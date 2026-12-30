@@ -392,5 +392,16 @@ TEST(GrpcContextTest, PrependGrpcFrameHeader) {
   EXPECT_EQ(buffer->toString(), header_string + "test");
 }
 
+TEST(GrpcContextTest, IsBinaryHeaderKey) {
+  EXPECT_FALSE(Common::isBinaryHeaderKey(""));
+  EXPECT_FALSE(Common::isBinaryHeaderKey("bin"));
+  EXPECT_FALSE(Common::isBinaryHeaderKey("-bin"));
+  EXPECT_FALSE(Common::isBinaryHeaderKey("-BIN"));
+  EXPECT_FALSE(Common::isBinaryHeaderKey("foo-bin-bar"));
+  EXPECT_TRUE(Common::isBinaryHeaderKey("a-bin"));
+  EXPECT_TRUE(Common::isBinaryHeaderKey("grpc-trace-bin"));
+  EXPECT_TRUE(Common::isBinaryHeaderKey("Foo-BIN"));
+}
+
 } // namespace Grpc
 } // namespace Envoy

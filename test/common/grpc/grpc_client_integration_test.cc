@@ -5,8 +5,15 @@
 
 #endif
 
+#include "envoy/http/header_map.h"
+#include "envoy/tracing/trace_context.h"
+#include "envoy/tracing/trace_driver.h"
+
 #include "test/common/grpc/grpc_client_integration_test_harness.h"
 #include "test/test_common/test_runtime.h"
+
+#include "absl/strings/string_view.h"
+#include "gtest/gtest.h"
 
 using testing::Eq;
 
@@ -605,9 +612,139 @@ TEST_P(GrpcClientIntegrationTest, ReplyNoTrailers) {
   dispatcher_helper_.runDispatcher();
 }
 
-// Validate that sending client initial metadata works.
+// Validate that sending client initial metadata works with the runtime guard enabled:
+// Base64-encoded "-bin" values from GrpcService.initial_metadata, tracer injectContext (both
+// unpadded and padded Base64 starting with \x00\x00), and onCreateInitialMetadata are sent
+// single-encoded on the wire, invalid Base64 falls back cleanly, and non-"-bin" headers are
+// untouched.
 TEST_P(GrpcClientIntegrationTest, StreamClientInitialMetadata) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map", "true"}});
+
+  service_wide_initial_metadata_.emplace_back(Http::LowerCaseString("static-binary-metadata-bin"),
+                                              "5L2g5aW977yM5LiW55WM44CC");
+  service_wide_initial_metadata_.emplace_back(Http::LowerCaseString("static-padded-bin"),
+                                              "44GT44KT44Gr44Gh44GvIOS4lueVjA==");
+  service_wide_initial_metadata_.emplace_back(Http::LowerCaseString("plain-base64-looking"),
+                                              "AAABAgM=");
+  expected_service_wide_initial_metadata_ = TestMetadata{
+      {Http::LowerCaseString("static-binary-metadata-bin"), "5L2g5aW977yM5LiW55WM44CC"},
+      {Http::LowerCaseString("static-padded-bin"),
+       // libgrpc strips trailing '=' padding when re-encoding "-bin" headers on the wire.
+       clientType() == ClientType::EnvoyGrpc ? "44GT44KT44Gr44Gh44GvIOS4lueVjA=="
+                                             : "44GT44KT44Gr44Gh44GvIOS4lueVjA"},
+      {Http::LowerCaseString("plain-base64-looking"), "AAABAgM="},
+  };
   initialize();
+
+  // Unpadded Base64 of 29 bytes starting with \x00\x00, and padded Base64 of \x00\x00\x01\x02\x03.
+  constexpr absl::string_view kUnpaddedTraceBin = "AABAQUJDREVGR0hJSktMTU5PAWFiY2RlZmdoAgE";
+  constexpr absl::string_view kPaddedRefKeyBin = "AAABAgM=";
+  constexpr absl::string_view kUnpaddedRefKeyBin = "AAABAgM";
+
+  Tracing::MockSpan parent_span;
+  auto* child_span = new NiceMock<Tracing::MockSpan>();
+  EXPECT_CALL(parent_span, spawnChild_(_, _, _)).WillOnce(Return(child_span));
+  EXPECT_CALL(*child_span, injectContext(_, _))
+      .WillOnce([kUnpaddedTraceBin, kPaddedRefKeyBin](Tracing::TraceContext& trace_context,
+                                                      const Tracing::UpstreamContext&) {
+        // Use custom "-bin" trace keys rather than "grpc-trace-bin" because some gRPC builds
+        // register a client Census filter that overwrites "grpc-trace-bin" on live channels.
+        trace_context.set("x-trace-bin", kUnpaddedTraceBin);
+        static const Tracing::TraceContextHandler kRefKeyBinHandler("x-trace-refkey-bin");
+        kRefKeyBinHandler.setRefKey(trace_context, kPaddedRefKeyBin);
+      });
+
+  const TestMetadata initial_metadata = {
+      {Http::LowerCaseString("foo"), "bar"},
+      {Http::LowerCaseString("baz"), "blah"},
+      {Http::LowerCaseString("-bin"), "AAABAgM="},
+      {Http::LowerCaseString("hello-world-in-japanese-bin"), "44GT44KT44Gr44Gh44GvIOS4lueVjA=="},
+      {Http::LowerCaseString("trailing-comma-bin"), "AAAB,"},
+      {Http::LowerCaseString("comma-ows-bin"), "AAAB , AAAC"},
+      {Http::LowerCaseString("only-comma-bin"), ","},
+      {Http::LowerCaseString("short-pad-bin"), "AA="},
+      {Http::LowerCaseString("extra-pad-bin"), "AAAB=="},
+      {Http::LowerCaseString("invalid-base64-bin"), "not!base64"},
+      {Http::LowerCaseString("whitespace-bin"), "hello world"},
+      {Http::LowerCaseString("bad-padbits-bin"), "Zh=="},
+  };
+  auto stream = createStream(
+      initial_metadata,
+      TestMetadata{{Http::LowerCaseString("foo"), "bar"},
+                   {Http::LowerCaseString("baz"), "blah"},
+                   // Bare "-bin" (length 4) is NOT treated as binary metadata by Envoy or libgrpc's
+                   // metadata validator (grpc_key_is_binary_header requires length >= 5), so
+                   // GoogleGrpc must not Base64-decode "AAABAgM=" into NUL bytes (which libgrpc
+                   // would reject). Libgrpc's chttp2 hpack_encoder still checks EndsWith("-bin")
+                   // on the wire, so GoogleGrpc emits Base64("AAABAgM=") while EnvoyGrpc forwards
+                   // "AAABAgM=" verbatim.
+                   {Http::LowerCaseString("-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? "AAABAgM=" : "QUFBQkFnTT0"},
+                   {Http::LowerCaseString("hello-world-in-japanese-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? "44GT44KT44Gr44Gh44GvIOS4lueVjA=="
+                                                          : "44GT44KT44Gr44Gh44GvIOS4lueVjA"},
+                   {Http::LowerCaseString("short-pad-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? "AA=" : "QUE9"},
+                   {Http::LowerCaseString("extra-pad-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? "AAAB==" : "QUFBQj09"},
+                   {Http::LowerCaseString("x-trace-bin"), std::string(kUnpaddedTraceBin)},
+                   {Http::LowerCaseString("x-trace-refkey-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? std::string(kPaddedRefKeyBin)
+                                                          : std::string(kUnpaddedRefKeyBin)},
+                   {Http::LowerCaseString("invalid-base64-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? "not!base64" : "bm90IWJhc2U2NA"},
+                   {Http::LowerCaseString("whitespace-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? "hello world" : "aGVsbG8gd29ybGQ"},
+                   {Http::LowerCaseString("bad-padbits-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? "Zh==" : "Wmg9PQ"}},
+      &parent_span);
+
+  // Verify empty segments in comma-joined "-bin" values: EnvoyGrpc forwards the single
+  // comma-delimited header verbatim, while GoogleGrpc emits separate HTTP/2 header entries
+  // (including the empty binary values) rather than falling back to encoding literal commas.
+  const auto trailing_comma = stream_headers_->get(Http::LowerCaseString("trailing-comma-bin"));
+  const auto comma_ows = stream_headers_->get(Http::LowerCaseString("comma-ows-bin"));
+  const auto only_comma = stream_headers_->get(Http::LowerCaseString("only-comma-bin"));
+  if (clientType() == ClientType::EnvoyGrpc) {
+    ASSERT_EQ(trailing_comma.size(), 1);
+    EXPECT_EQ(trailing_comma[0]->value().getStringView(), "AAAB,");
+    ASSERT_EQ(comma_ows.size(), 1);
+    EXPECT_EQ(comma_ows[0]->value().getStringView(), "AAAB , AAAC");
+    ASSERT_EQ(only_comma.size(), 1);
+    EXPECT_EQ(only_comma[0]->value().getStringView(), ",");
+  } else {
+    ASSERT_EQ(trailing_comma.size(), 2);
+    EXPECT_EQ(trailing_comma[0]->value().getStringView(), "AAAB");
+    EXPECT_EQ(trailing_comma[1]->value().getStringView(), "");
+    ASSERT_EQ(comma_ows.size(), 2);
+    EXPECT_EQ(comma_ows[0]->value().getStringView(), "AAAB");
+    EXPECT_EQ(comma_ows[1]->value().getStringView(), "AAAC");
+    ASSERT_EQ(only_comma.size(), 2);
+    EXPECT_EQ(only_comma[0]->value().getStringView(), "");
+    EXPECT_EQ(only_comma[1]->value().getStringView(), "");
+  }
+
+  stream->sendServerTrailers(Status::WellKnownGrpcStatus::Ok, "", empty_metadata_, true);
+  dispatcher_helper_.runDispatcher();
+}
+
+// Validate legacy stream initial metadata behavior when the runtime guard is disabled:
+// initial_metadata and onCreateInitialMetadata "-bin" headers are encoded from raw bytes on the
+// wire.
+TEST_P(GrpcClientIntegrationTest, StreamClientInitialMetadataLegacyGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map", "false"}});
+
+  service_wide_initial_metadata_.emplace_back(Http::LowerCaseString("static-binary-metadata-bin"),
+                                              "你好，世界。");
+  expected_service_wide_initial_metadata_ = TestMetadata{
+      {Http::LowerCaseString("static-binary-metadata-bin"), "5L2g5aW977yM5LiW55WM44CC"},
+  };
+  initialize();
+
   const TestMetadata initial_metadata = {
       {Http::LowerCaseString("foo"), "bar"},
       {Http::LowerCaseString("baz"), "blah"},
@@ -626,14 +763,87 @@ TEST_P(GrpcClientIntegrationTest, StreamClientInitialMetadata) {
   dispatcher_helper_.runDispatcher();
 }
 
-// Validate that sending client initial metadata works.
+// Validate that sending client initial metadata works on unary requests with the runtime guard
+// enabled, including tracer-injected "-bin" headers, Base64-encoded initial_metadata /
+// onCreateInitialMetadata, invalid Base64 fallback, and untouched non-"-bin" headers.
 TEST_P(GrpcClientIntegrationTest, RequestClientInitialMetadata) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map", "true"}});
+
+  service_wide_initial_metadata_.emplace_back(Http::LowerCaseString("static-binary-metadata-bin"),
+                                              "5L2g5aW977yM5LiW55WM44CC");
+  service_wide_initial_metadata_.emplace_back(Http::LowerCaseString("static-padded-bin"),
+                                              "44GT44KT44Gr44Gh44GvIOS4lueVjA==");
+  service_wide_initial_metadata_.emplace_back(Http::LowerCaseString("plain-base64-looking"),
+                                              "AAABAgM=");
+  expected_service_wide_initial_metadata_ = TestMetadata{
+      {Http::LowerCaseString("static-binary-metadata-bin"), "5L2g5aW977yM5LiW55WM44CC"},
+      {Http::LowerCaseString("static-padded-bin"),
+       clientType() == ClientType::EnvoyGrpc ? "44GT44KT44Gr44Gh44GvIOS4lueVjA=="
+                                             : "44GT44KT44Gr44Gh44GvIOS4lueVjA"},
+      {Http::LowerCaseString("plain-base64-looking"), "AAABAgM="},
+  };
   initialize();
+
+  constexpr absl::string_view kUnpaddedTraceBin = "AABAQUJDREVGR0hJSktMTU5PAWFiY2RlZmdoAgE";
+  constexpr absl::string_view kPaddedRefKeyBin = "AAABAgM=";
+  constexpr absl::string_view kUnpaddedRefKeyBin = "AAABAgM";
+
   const TestMetadata initial_metadata = {
       {Http::LowerCaseString("foo"), "bar"},
       {Http::LowerCaseString("baz"), "blah"},
+      {Http::LowerCaseString("hello-world-in-japanese-bin"), "44GT44KT44Gr44Gh44GvIOS4lueVjA=="},
+      {Http::LowerCaseString("invalid-base64-bin"), "not!base64"},
   };
-  auto request = createRequest(initial_metadata);
+  auto request = createRequest(
+      initial_metadata, /*expect_upstream_request=*/true,
+      TestMetadata{{Http::LowerCaseString("foo"), "bar"},
+                   {Http::LowerCaseString("baz"), "blah"},
+                   {Http::LowerCaseString("hello-world-in-japanese-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? "44GT44KT44Gr44Gh44GvIOS4lueVjA=="
+                                                          : "44GT44KT44Gr44Gh44GvIOS4lueVjA"},
+                   {Http::LowerCaseString("x-trace-bin"), std::string(kUnpaddedTraceBin)},
+                   {Http::LowerCaseString("x-trace-refkey-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? std::string(kPaddedRefKeyBin)
+                                                          : std::string(kUnpaddedRefKeyBin)},
+                   {Http::LowerCaseString("invalid-base64-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? "not!base64" : "bm90IWJhc2U2NA"}},
+      [kUnpaddedTraceBin, kPaddedRefKeyBin](Tracing::TraceContext& trace_context,
+                                            const Tracing::UpstreamContext&) {
+        trace_context.set("x-trace-bin", kUnpaddedTraceBin);
+        static const Tracing::TraceContextHandler kRefKeyBinHandler("x-trace-refkey-bin");
+        kRefKeyBinHandler.setRefKey(trace_context, kPaddedRefKeyBin);
+      });
+  request->sendReply();
+  dispatcher_helper_.runDispatcher();
+}
+
+// Validate legacy unary request initial metadata behavior when the runtime guard is disabled:
+// initial_metadata and onCreateInitialMetadata "-bin" headers are encoded from raw bytes on the
+// wire.
+TEST_P(GrpcClientIntegrationTest, RequestClientInitialMetadataLegacyGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map", "false"}});
+
+  service_wide_initial_metadata_.emplace_back(Http::LowerCaseString("static-binary-metadata-bin"),
+                                              "你好，世界。");
+  expected_service_wide_initial_metadata_ = TestMetadata{
+      {Http::LowerCaseString("static-binary-metadata-bin"), "5L2g5aW977yM5LiW55WM44CC"},
+  };
+  initialize();
+
+  const TestMetadata initial_metadata = {
+      {Http::LowerCaseString("foo"), "bar"},
+      {Http::LowerCaseString("hello-world-in-japanese-bin"), "こんにちは 世界"},
+  };
+  auto request = createRequest(
+      initial_metadata, /*expect_upstream_request=*/true,
+      TestMetadata{{Http::LowerCaseString("foo"), "bar"},
+                   {Http::LowerCaseString("hello-world-in-japanese-bin"),
+                    clientType() == ClientType::EnvoyGrpc ? "44GT44KT44Gr44Gh44GvIOS4lueVjA=="
+                                                          : "44GT44KT44Gr44Gh44GvIOS4lueVjA"}});
   request->sendReply();
   dispatcher_helper_.runDispatcher();
 }
@@ -657,6 +867,7 @@ TEST_P(GrpcClientIntegrationTest, ServerInitialMetadata) {
   const TestMetadata initial_metadata = {
       {Http::LowerCaseString("foo"), "bar"},
       {Http::LowerCaseString("baz"), "blah"},
+      {Http::LowerCaseString("-bin"), "AAABAgM="},
       {Http::LowerCaseString("hello-world-in-japanese-bin"),
        "44GT44KT44Gr44Gh44GvIOS4lueVjA==" /*"こんにちは 世界"*/},
   };

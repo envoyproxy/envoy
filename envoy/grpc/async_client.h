@@ -120,6 +120,9 @@ public:
 
   /**
    * Called when populating the headers to send with initial metadata.
+   * When the Base64 "-bin" HeaderMap runtime guard is enabled (disabled by default), values for
+   * binary metadata headers (keys ending in "-bin") must be Base64-encoded (padded or unpadded),
+   * matching Http::HeaderMap across Envoy.
    * @param metadata initial metadata reference.
    */
   virtual void onCreateInitialMetadata(Http::RequestHeaderMap& metadata) PURE;
@@ -154,6 +157,9 @@ public:
 
   /**
    * Called when populating the headers to send with initial metadata.
+   * When the Base64 "-bin" HeaderMap runtime guard is enabled (disabled by default), values for
+   * binary metadata headers (keys ending in "-bin") must be Base64-encoded (padded or unpadded),
+   * matching Http::HeaderMap across Envoy.
    * @param metadata initial metadata reference.
    */
   virtual void onCreateInitialMetadata(Http::RequestHeaderMap& metadata) PURE;

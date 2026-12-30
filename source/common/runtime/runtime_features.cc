@@ -144,6 +144,11 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_filter_manager_per_filter_buffer);
 RUNTIME_GUARD(envoy_reloadable_features_fix_http3_early_data_timing);
 RUNTIME_GUARD(envoy_reloadable_features_flush_clear_text_before_secure_transport);
 RUNTIME_GUARD(envoy_reloadable_features_geoip_sanitize_geo_headers);
+// When enabled (default false), gRPC async clients (EnvoyGrpc and GoogleGrpc) treat "-bin" metadata
+// values in Http::HeaderMap as already Base64-encoded (matching the rest of Envoy), stopping
+// EnvoyGrpc from re-encoding them and Base64-decoding them at the libgrpc boundary in GoogleGrpc.
+// See https://github.com/envoyproxy/envoy/issues/49627.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_grpc_async_client_base64_bin_headers_in_header_map);
 // When enabled, a request is only treated as gRPC for the purpose of local replies if it uses the
 // POST method, as the gRPC over HTTP/2 protocol requires. A GET or HEAD request that carries a gRPC
 // content type then gets an ordinary HTTP local reply (e.g. 503) instead of a trailers-only 200.

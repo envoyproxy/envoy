@@ -8,9 +8,8 @@
 #include "source/common/common/base64.h"
 #include "source/common/config/well_known_names.h"
 #include "source/common/grpc/async_client_impl.h"
+#include "source/common/grpc/common.h"
 #include "source/common/protobuf/utility.h"
-
-#include "absl/strings/match.h"
 
 #ifdef ENVOY_GOOGLE_GRPC
 #include "source/common/grpc/google_async_client_impl.h"
@@ -116,8 +115,11 @@ GoogleAsyncClientFactoryImpl::GoogleAsyncClientFactoryImpl(
     }
 
     // Validate value
-    // Binary base64 encoded - handled by the GRPC library
-    if (!::absl::EndsWith(header.key(), "-bin") &&
+    // Binary metadata ("-bin") skips ASCII validation; values are expected to be Base64-encoded in
+    // Http::HeaderMap when
+    // envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map is enabled, or
+    // encoded by libgrpc when disabled.
+    if (!Common::isBinaryHeaderKey(header.key()) &&
         !validateGrpcCompatibleAsciiHeaderValue(header.value())) {
       creation_status = absl::InvalidArgumentError(fmt::format(
           "Illegal ASCII value for gRPC initial metadata header key: {}.", header.key()));

@@ -359,6 +359,11 @@ message GrpcService {
   // be injected. For more information, including details on header value syntax, see the
   // documentation on :ref:`custom request headers
   // <config_http_conn_man_headers_custom_request_headers>`.
+  //
+  // For ``Grpc::AsyncClient`` consumers (both ``envoy_grpc`` and ``google_grpc``), when the
+  // Base64 ``-bin`` HeaderMap runtime guard is enabled (disabled by default), values for binary
+  // metadata headers (keys ending in ``-bin``) must already be Base64-encoded (padded or unpadded),
+  // matching ``Http::HeaderMap`` elsewhere in Envoy.
   repeated HeaderValue initial_metadata = 5;
 
   // Optional default retry policy for RPCs or streams initiated toward this gRPC service.

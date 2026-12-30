@@ -1,29 +1,84 @@
 #include "source/common/grpc/google_async_client_impl.h"
 
-#include "envoy/common/time.h"
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "envoy/config/core/v3/grpc_service.pb.h"
+#include "envoy/common/time.h"
+#include "envoy/http/header_map.h"
 #include "envoy/http/protocol.h"
 #include "envoy/stats/scope.h"
 
 #include "source/common/common/base64.h"
 #include "source/common/common/empty_string.h"
 #include "source/common/common/lock_guard.h"
+#include "source/common/common/logger.h"
 #include "source/common/common/utility.h"
 #include "source/common/config/datasource.h"
 #include "source/common/grpc/common.h"
 #include "source/common/grpc/google_grpc_creds_impl.h"
 #include "source/common/grpc/google_grpc_utils.h"
 #include "source/common/router/header_parser.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/tracing/http_tracer_impl.h"
 
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_split.h"
+#include "absl/strings/string_view.h"
 #include "grpcpp/support/proto_buffer_reader.h"
 
 namespace Envoy {
 namespace Grpc {
 namespace {
 static constexpr int DefaultBufferLimitBytes = 1024 * 1024;
+
+std::string decodeBase64Segment(absl::string_view segment) {
+  // Base64::decodeWithoutPadding strips trailing '=' without verifying 4-character quantum
+  // alignment, which would accept malformed padding such as "AA=", "AAA==", or "AAAB==".
+  // Require strict 4-character length alignment whenever '=' padding is present.
+  return absl::StrContains(segment, '=') ? Base64::decode(segment)
+                                         : Base64::decodeWithoutPadding(segment);
 }
+
+absl::string_view stripHttpOws(absl::string_view segment) {
+  while (!segment.empty() && (segment.front() == ' ' || segment.front() == '\t')) {
+    segment.remove_prefix(1);
+  }
+  while (!segment.empty() && (segment.back() == ' ' || segment.back() == '\t')) {
+    segment.remove_suffix(1);
+  }
+  return segment;
+}
+
+// Decodes a Base64-encoded (padded or unpadded) "-bin" header value, or a comma-delimited list of
+// Base64-encoded "-bin" values (per gRPC over HTTP/2, e.g. from HeaderMap::appendCopy()).
+// Trims HTTP optional whitespace (SP/HTAB) around commas when comma-delimited; empty segments
+// represent empty binary values. Single values without commas are not trimmed so whitespace-only
+// or space-padded legacy values fall back rather than decoding silently. Returns decoded values on
+// success, or std::nullopt if any non-empty segment fails Base64 decoding.
+std::optional<std::vector<std::string>> decodeBinHeaderValues(absl::string_view value) {
+  const bool is_comma_delimited = absl::StrContains(value, ',');
+  std::vector<std::string> results;
+  for (absl::string_view segment : absl::StrSplit(value, ',')) {
+    if (is_comma_delimited) {
+      segment = stripHttpOws(segment);
+    }
+    if (segment.empty()) {
+      results.emplace_back();
+      continue;
+    }
+    std::string decoded = decodeBase64Segment(segment);
+    if (decoded.empty()) {
+      return std::nullopt;
+    }
+    results.push_back(std::move(decoded));
+  }
+  return results;
+}
+} // namespace
 
 GoogleAsyncClientThreadLocal::GoogleAsyncClientThreadLocal(Api::Api& api)
     : completion_thread_(api.threadFactory().createThread([this] { completionThread(); },
@@ -216,17 +271,34 @@ void GoogleAsyncStreamImpl::initialize(bool /*buffer_body_for_retry*/) {
   // request headers should not be stored in stream_info.
   // Maybe put it to parent_context?
   parent_.metadata_parser_->evaluateHeaders(*initial_metadata, options_.parent_context.stream_info);
+
   Tracing::HttpTraceContext trace_context(*initial_metadata);
   Tracing::UpstreamContext upstream_context(nullptr,                          // host_
                                             nullptr,                          // cluster_
                                             Tracing::ServiceType::GoogleGrpc, // service_type_
                                             true                              // async_client_span_
   );
-  current_span_->injectContext(trace_context, upstream_context);
+  activeSpan().injectContext(trace_context, upstream_context);
   callbacks_.onCreateInitialMetadata(*initial_metadata);
-  initial_metadata->iterate([this](const Http::HeaderEntry& header) {
-    ctxt_.AddMetadata(std::string(header.key().getStringView()),
-                      std::string(header.value().getStringView()));
+
+  const bool decode_bin_headers = Runtime::runtimeFeatureEnabled(
+      "envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map");
+  initial_metadata->iterate([this, decode_bin_headers](const Http::HeaderEntry& header) {
+    const absl::string_view key = header.key().getStringView();
+    const absl::string_view value = header.value().getStringView();
+    if (decode_bin_headers && Common::isBinaryHeaderKey(key)) {
+      auto decoded_values = decodeBinHeaderValues(value);
+      if (decoded_values.has_value()) {
+        const std::string key_str(key);
+        for (const std::string& decoded : *decoded_values) {
+          addClientContextMetadata(key_str, decoded);
+        }
+        return Http::HeaderMap::Iterate::Continue;
+      }
+      ENVOY_LOG_EVERY_POW_2(
+          warn, "Failed to base64-decode binary gRPC metadata header '{}'; sending raw value", key);
+    }
+    addClientContextMetadata(std::string(key), std::string(value));
     return Http::HeaderMap::Iterate::Continue;
   });
   // Invoke stub call.
@@ -449,6 +521,8 @@ void GoogleAsyncStreamImpl::metadataTranslate(
   // representation data structures in Envoy and Google gRPC.
   for (const auto& it : grpc_metadata) {
     auto key = Http::LowerCaseString(std::string(it.first.data(), it.first.size()));
+    // libgrpc's incoming HPACK parser Base64-decodes any key ending in "-bin" (including bare
+    // "-bin"), so re-encode all "-bin" keys here to keep raw binary bytes out of Http::HeaderMap.
     if (absl::EndsWith(key.get(), "-bin")) {
       auto value = Base64::encode(it.second.data(), it.second.size());
       header_map.addCopy(key, value);
@@ -537,13 +611,6 @@ void GoogleAsyncRequestImpl::detach() {
 }
 
 void GoogleAsyncRequestImpl::onCreateInitialMetadata(Http::RequestHeaderMap& metadata) {
-  Tracing::HttpTraceContext trace_context(metadata);
-  Tracing::UpstreamContext upstream_context(nullptr,                          // host_
-                                            nullptr,                          // cluster_
-                                            Tracing::ServiceType::GoogleGrpc, // service_type_
-                                            true                              // async_client_span_
-  );
-  current_span_->injectContext(trace_context, upstream_context);
   callbacks_.onCreateInitialMetadata(metadata);
 }
 
