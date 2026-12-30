@@ -392,18 +392,20 @@ TEST_P(DynamicModulesIntegrationTest, GoHttpFilterFactoryReturningNilFailsClosed
 }
 
 TEST_P(DynamicModulesIntegrationTest, GoHttpFilterCreateSharedDataReachesTheStream) {
-  // The control for the two cases below: data a successful Create stores stays under its key.
-  runGoCreateSharedDataTest("filter_new_set_data", "200", "set", "present");
+  // The control for the two cases below: data a successful Create stores reaches the stream's
+  // other filters, stays out of the stream's dynamic metadata, and neither a value written into the
+  // old metadata key nor an object stored under the old key name hides it.
+  runGoCreateSharedDataTest("filter_new_set_data", "200", "blank", "present");
 }
 
-TEST_P(DynamicModulesIntegrationTest, GoHttpFilterFactoryReturningNilReleasesItsSharedData) {
-  // A Create that stores shared data and returns nil must release the data and blank its key,
-  // since a key left in the stream's metadata would name the address of released data.
+TEST_P(DynamicModulesIntegrationTest, GoHttpFilterFactoryReturningNilBlanksItsSharedData) {
+  // A Create that stores shared data and returns nil must blank its key, since the 500 still runs
+  // the response hooks of the stream's other filters.
   runGoCreateSharedDataTest("filter_new_nil_set_data", "500", "blank", "absent");
 }
 
-TEST_P(DynamicModulesIntegrationTest, GoHttpFilterConstructorPanicReleasesItsSharedData) {
-  // A Create that stores shared data and then panics must release and blank it the same way.
+TEST_P(DynamicModulesIntegrationTest, GoHttpFilterConstructorPanicBlanksItsSharedData) {
+  // A Create that stores shared data and then panics must blank it the same way.
   runGoCreateSharedDataTest("filter_new_panic_set_data", "500", "blank", "absent");
 }
 

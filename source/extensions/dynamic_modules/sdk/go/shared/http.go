@@ -113,8 +113,9 @@ const (
 	FilterStateStreamSharingSharedWithUpstreamConnectionOnce
 )
 
-// FilterStateObjectDestroyer is optionally implemented by values passed to SetFilterStateObject.
-// OnFilterStateObjectDestroy is called once when Envoy destroys the filter state entry.
+// FilterStateObjectDestroyer is optionally implemented by values passed to SetFilterStateObject or
+// SetData. OnFilterStateObjectDestroy is called once each time Envoy destroys a filter state entry
+// that holds the value, so a value stored twice is called twice.
 type FilterStateObjectDestroyer interface {
 	OnFilterStateObjectDestroy()
 }
@@ -349,7 +350,12 @@ type HttpFilterHandle interface {
 	GetData(key string) any
 
 	// SetData sets internal data for cross-phase communication.
-	// This data is not included in DynamicMetadata responses.
+	// This data is not included in DynamicMetadata responses. It is kept in the stream's filter
+	// state, so the filters of this module on the stream read it, and it is released with the
+	// stream's filter state, which calls OnFilterStateObjectDestroy on a value that implements
+	// FilterStateObjectDestroyer. A second SetData of the same key replaces the value and releases
+	// the old one inside that call. When the stream's filter state is not accessible, nothing is
+	// stored and the value is released at once.
 	SetData(key string, value any)
 
 	// SendLocalResponse sends a local reply to the client and terminates the stream.

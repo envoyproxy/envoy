@@ -20,11 +20,11 @@ handleToFilterStateObject(uintptr_t handle) {
 */
 import "C"
 import (
+	"crypto/rand"
 	_ "embed"
 	"fmt"
 	"runtime"
 	"runtime/cgo"
-	"strconv"
 	"sync"
 	"unsafe"
 
@@ -45,10 +45,6 @@ type httpFilterConfigWrapperPerRoute struct {
 }
 
 type httpFilterWrapper = dymHttpFilterHandle
-
-type httpFilterSharedDataWrapper struct {
-	data any
-}
 
 const numManagerShards = 32
 
@@ -72,13 +68,6 @@ func (m *manager[T]) unwrap(itemPtr unsafe.Pointer) *T {
 	return (*T)(itemPtr)
 }
 
-func (m *manager[T]) search(key uintptr) *T {
-	index := key % numManagerShards
-	m.mutex[index].Lock()
-	defer m.mutex[index].Unlock()
-	return m.data[index][key]
-}
-
 func (m *manager[T]) remove(itemPtr unsafe.Pointer) {
 	index := uintptr(itemPtr) % numManagerShards
 	m.mutex[index].Lock()
@@ -97,7 +86,6 @@ func newManager[T any]() *manager[T] {
 var configManager = newManager[httpFilterConfigWrapper]()
 var configPerRouteManager = newManager[httpFilterConfigWrapperPerRoute]()
 var pluginManager = newManager[httpFilterWrapper]()
-var sharedDataManager = newManager[httpFilterSharedDataWrapper]()
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -573,7 +561,6 @@ type dymHttpFilterHandle struct {
 	calloutCallbacks map[uint64]shared.HttpCalloutCallback
 	streamCallbacks  map[uint64]shared.HttpStreamCallback
 
-	recordedSharedData []unsafe.Pointer
 	// createSharedDataKeys holds the keys SetData wrote while Create ran, which a failed Create
 	// blanks.
 	createSharedDataKeys []string
@@ -1147,54 +1134,33 @@ func (h *dymHttpFilterHandle) GetFilterStateObject(key string) (value any, found
 	return cgo.Handle(uintptr(unsafe.Pointer(object))).Value(), true
 }
 
+// sharedDataKeyPrefix keeps the filter state keys of GetData and SetData apart from the keys a
+// module sets itself and from those of any other Go module in the process. A cgo.Handle names a
+// value only in the Go runtime that made it, and every runtime numbers its handles from 1, so a
+// handle another Go module stored under the same key would name an unrelated value here, which may
+// belong to another stream. The token drawn once per runtime keeps each module to its own keys.
+var sharedDataKeyPrefix = "composer.shared_data." + rand.Text() + "."
+
 func (h *dymHttpFilterHandle) GetData(key string) any {
-	buf, found := h.GetMetadataString(shared.MetadataSourceTypeDynamic,
-		"composer.shared_data", key)
-	if !found {
-		return nil
-	}
-	// Convert string back to uintptr safely.
-	uintValue, err := strconv.ParseUint(buf.ToUnsafeString(), 10, 64)
-	if err != nil {
-		return nil
-	}
-	pointer := uintptr(uintValue)
-	// Use search rather than unwrap because the go runtime will complain
-	// the pointer parsed from string `pointer arithmetic result points to invalid allocation`.
-	wrapper := sharedDataManager.search(pointer)
-	if wrapper == nil {
-		return nil
-	}
-	return wrapper.data
+	value, _ := h.GetFilterStateObject(sharedDataKeyPrefix + key)
+	return value
 }
 
 func (h *dymHttpFilterHandle) SetData(key string, value any) {
-	wrapper := &httpFilterSharedDataWrapper{data: value}
-	pointer := sharedDataManager.record(wrapper)
-	h.recordedSharedData = append(h.recordedSharedData, pointer)
+	// SetFilterStateObject destroys the value and returns false when the stream's filter state is
+	// not accessible, and SetData has no result to report that through.
 	if h.plugin == nil {
 		// Create has not returned, so this key is blanked if it fails.
 		h.createSharedDataKeys = append(h.createSharedDataKeys, key)
 	}
-
-	// Covert pointer to uintptr to string safely.
-	stringValue := strconv.FormatUint(uint64(uintptr(pointer)), 10)
-	h.SetMetadata("composer.shared_data", key, stringValue)
+	h.SetFilterStateObject(sharedDataKeyPrefix+key, value, shared.FilterStateLifeSpanFilterChain)
 }
 
-func (h *dymHttpFilterHandle) clearData() {
-	for _, pointer := range h.recordedSharedData {
-		sharedDataManager.remove(pointer)
-	}
-}
-
-// releaseFailedCreateData releases what Create stored for a filter Envoy did not get, and blanks
-// each key it set. The 500 still runs the response hooks of the stream's other filters, so a key
-// left in the metadata would name the address of released data.
+// releaseFailedCreateData blanks each key Create set for a filter Envoy did not get. The 500
+// still runs the response hooks of the stream's other filters, which would otherwise read it.
 func (h *dymHttpFilterHandle) releaseFailedCreateData() {
-	h.clearData()
 	for _, key := range h.createSharedDataKeys {
-		h.SetMetadata("composer.shared_data", key, "")
+		h.SetFilterStateObject(sharedDataKeyPrefix+key, nil, shared.FilterStateLifeSpanFilterChain)
 	}
 }
 
@@ -2338,8 +2304,10 @@ func envoy_dynamic_module_on_http_filter_new(
 	// Create the plugin wrapper.
 
 	pluginWrapper := newDymStreamPluginHandle(hostPluginPtr)
-	// No later hook reaches a wrapper Envoy did not get, so release what Create stored or scheduled
-	// when it returns no filter or panics. This runs before the panic barrier above.
+	// No later hook reaches a wrapper Envoy did not get, so close what Create scheduled when it
+	// returns no filter or panics. Envoy answers that stream with a 500, which still runs the other
+	// filters' response hooks, so blank what Create stored too. This runs before the panic barrier
+	// above.
 	defer func() {
 		if modulePtr == nil {
 			closeScheduler(&pluginWrapper.scheduler)
@@ -2481,7 +2449,6 @@ func envoy_dynamic_module_on_http_filter_stream_complete(
 		return
 	}
 	pluginWrapper.streamCompleted = true
-	pluginWrapper.clearData()
 	pluginWrapper.plugin.OnStreamComplete()
 }
 
