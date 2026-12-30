@@ -380,6 +380,123 @@ key:
   test_server_->waitForCounter("http.config_test.rds.foo_route1.update_success", Ge(1));
 }
 
+// On-demand scoped RDS with the route tables served over delta RDS, so that the server can say that
+// a table does not exist.
+class OnDemandScopedRdsMissingRouteTableIntegrationTest : public OnDemandScopedRdsIntegrationTest {
+protected:
+  void initializeWithDeltaRds() {
+    config_helper_.prependFilter(R"EOF(
+    name: envoy.filters.http.on_demand
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.on_demand.v3.OnDemand
+    )EOF");
+    // The fixture's modifier sets up the scoped routes that the one below changes.
+    setupModifications();
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          hcm.mutable_scoped_routes()
+              ->mutable_rds_config_source()
+              ->mutable_api_config_source()
+              ->set_api_type(envoy::config::core::v3::ApiConfigSource::DELTA_GRPC);
+        });
+    on_server_init_function_ = [this]() {
+      createScopedRdsStream();
+      const std::string scope = R"EOF(
+name: foo_scope1
+route_configuration_name: foo_route1
+on_demand: true
+key:
+  fragments:
+    - string_key: foo
+)EOF";
+      sendSrdsResponse({scope}, {scope}, {}, "1");
+    };
+    initialize();
+    registerTestServerPorts({"http"});
+    codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+  }
+
+  IntegrationStreamDecoderPtr request() {
+    return codec_client_->makeHeaderOnlyRequest(
+        Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                       {":path", "/meh"},
+                                       {":authority", "sni.lyft.com"},
+                                       {":scheme", "http"},
+                                       {"Addr", "x-foo-key=foo"}});
+  }
+
+  // Waits for the subscription to the route table and answers that there is none.
+  void answerRouteTableMissing() {
+    createRdsStream("foo_route1");
+    FakeStream* stream = rds_upstream_info_.stream_by_resource_name_["foo_route1"].get();
+    envoy::service::discovery::v3::DeltaDiscoveryRequest discovery_request;
+    ASSERT_TRUE(stream->waitForGrpcMessage(*dispatcher_, discovery_request));
+    EXPECT_THAT(discovery_request.resource_names_subscribe(), testing::ElementsAre("foo_route1"));
+    sendRouteTables({}, {"foo_route1"}, "1");
+  }
+
+  void sendRouteTables(const std::vector<envoy::config::route::v3::RouteConfiguration>& added,
+                       const std::vector<std::string>& removed, const std::string& version) {
+    sendDeltaDiscoveryResponse<envoy::config::route::v3::RouteConfiguration>(
+        Config::TestTypeUrl::get().RouteConfiguration, added, removed, version,
+        rds_upstream_info_.stream_by_resource_name_["foo_route1"].get(), {}, {});
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsAndGrpcTypes, OnDemandScopedRdsMissingRouteTableIntegrationTest,
+                         DELTA_SOTW_GRPC_CLIENT_INTEGRATION_PARAMS);
+
+// A request waiting for a route table that does not exist gets a 404.
+TEST_P(OnDemandScopedRdsMissingRouteTableIntegrationTest, MissingRouteTableReplies404) {
+  initializeWithDeltaRds();
+
+  auto response = request();
+  answerRouteTableMissing();
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("404", response->headers().getStatusValue());
+  cleanupUpstreamAndDownstream();
+}
+
+// The missing route table is remembered, and picked up once the server creates it.
+TEST_P(OnDemandScopedRdsMissingRouteTableIntegrationTest, MissingRouteTableIsRemembered) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.srds_missing_route_config_cache",
+                                    "true");
+  initializeWithDeltaRds();
+
+  auto first = request();
+  answerRouteTableMissing();
+  ASSERT_TRUE(first->waitForEndStream());
+  EXPECT_EQ("404", first->headers().getStatusValue());
+
+  // Answered without another answer from the server.
+  auto second = request();
+  ASSERT_TRUE(second->waitForEndStream());
+  EXPECT_EQ("404", second->headers().getStatusValue());
+
+  // The subscription was kept, so the table is pushed when it is created.
+  sendRouteTables({TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(R"EOF(
+name: foo_route1
+virtual_hosts:
+- name: integration
+  domains: ["*"]
+  routes:
+  - match: { prefix: "/" }
+    route: { cluster: cluster_0 }
+)EOF")},
+                  {}, "2");
+  test_server_->waitForCounter("http.config_test.rds.foo_route1.update_success", Ge(1));
+  test_server_->waitForWorkerThreads();
+
+  auto third = request();
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(third->waitForEndStream());
+  EXPECT_EQ("200", third->headers().getStatusValue());
+  cleanupUpstreamAndDownstream();
+}
+
 class OnDemandVhdsIntegrationTest : public VhdsIntegrationTest {
   void initialize() override {
     config_helper_.prependFilter(R"EOF(
