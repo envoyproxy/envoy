@@ -449,7 +449,9 @@ public:
   virtual ~Scheduler();
 
   /**
-   * Schedules a function for deferred execution.
+   * Schedules a function for deferred execution. Once the filter or the config that the scheduler
+   * came from is destroyed, the functions that have not run are destroyed without running, and so
+   * is any function scheduled later, on the thread that schedules it.
    * @param func The function to schedule.
    */
   virtual void schedule(std::function<void()> func) = 0;

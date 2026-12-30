@@ -140,6 +140,15 @@ envoy_cc_test_library(
     ],
 )
 
+envoy_cc_test_library(
+    name = "pending_task_lib",
+    hdrs = ["pending_task.h"],
+    deps = [
+        "//source/extensions/dynamic_modules:dynamic_modules_lib",
+        "//test/test_common:status_utility_lib",
+    ],
+)
+
 # We have targets for the tests of SDK itself here so that //test/... will be able to run them.
 go_test(
     name = "go_sdk_scheduler_test",

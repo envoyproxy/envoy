@@ -8,6 +8,7 @@
 #include "source/extensions/stat_sinks/dynamic_modules/sink.h"
 #include "source/extensions/stat_sinks/dynamic_modules/sink_config.h"
 
+#include "test/extensions/dynamic_modules/pending_task.h"
 #include "test/extensions/dynamic_modules/stat_sink/test_util.h"
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/server/server_factory_context.h"
@@ -101,6 +102,25 @@ TEST_F(DynamicModuleStatsSinkTest, DestructorCallsConfigDestroy) {
   config_.reset();
   EXPECT_EQ(1, recorder.config_destroy_calls);
   g_recorder = nullptr;
+}
+
+TEST_F(DynamicModuleStatsSinkTest, GoTasksThatNeverRunAreReleased) {
+  ON_CALL(context_.dispatcher_, post(_)).WillByDefault([](Event::PostCb) {});
+  const Extensions::DynamicModules::PendingTaskModule module(
+      Extensions::DynamicModules::testSharedObjectPath("stat_sink_integration_test", "go"));
+
+  for (const std::string mode : {"before_destroy", "in_destroy", "throw_in_destroy"}) {
+    SCOPED_TRACE(mode);
+    auto config = newDynamicModuleStatsSinkConfig("pending_task", mode, module.load(), context_);
+    ASSERT_OK(config);
+    const std::weak_ptr<void> target = config.value()->scheduler_target_;
+    config.value().reset();
+    module.expectReleased("sink", target);
+  }
+
+  EXPECT_FALSE(
+      newDynamicModuleStatsSinkConfig("pending_task", "no_config", module.load(), context_).ok());
+  module.expectReleased("failed sink", {});
 }
 
 // Verify flush() calls the module with a non-null snapshot context.
