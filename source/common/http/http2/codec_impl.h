@@ -600,6 +600,8 @@ protected:
     ResponseDecoder& response_decoder_;
     absl::variant<ResponseHeaderMapPtr, ResponseTrailerMapPtr> headers_or_trailers_;
     std::string upgrade_type_;
+    // The Sec-WebSocket-Key of the upgrade, for the Sec-WebSocket-Accept of its 101 response.
+    std::string websocket_key_;
     HeadersState headers_state_ = HeadersState::Response;
   };
 

@@ -480,6 +480,59 @@ TEST(HttpUtility, H1H2H1Response) {
   ASSERT_EQ(converted_headers, original_headers);
 }
 
+// An HTTP/1.1 WebSocket upgrade goes upstream as an extended CONNECT, whose 200 response has no
+// Sec-WebSocket-Accept: the 101 made from it gets the one matching the request's key (RFC 6455
+// section 1.3 example).
+TEST(HttpUtility, H1H2H1WebSocketSynthesizesAccept) {
+  TestRequestHeaderMapImpl request = {{":method", "GET"},
+                                      {"upgrade", "websocket"},
+                                      {"connection", "upgrade"},
+                                      {"sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="}};
+  const std::string key = Utility::websocketKeyForAccept(request);
+  EXPECT_EQ("dGhlIHNhbXBsZSBub25jZQ==", key);
+  Utility::transformUpgradeRequestFromH1toH2(request);
+
+  TestResponseHeaderMapImpl response = {{":status", "200"}};
+  Utility::transformUpgradeResponseFromH2toH1(response, "websocket", key);
+  EXPECT_TRUE(Utility::isWebSocketUpgradeRequest(response));
+  EXPECT_EQ("101", response.getStatusValue());
+  EXPECT_EQ("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", response.get_("sec-websocket-accept"));
+
+  // An accept sent by the upstream is kept.
+  TestResponseHeaderMapImpl with_accept = {{":status", "200"}, {"sec-websocket-accept", "x"}};
+  Utility::transformUpgradeResponseFromH3toH1(with_accept, "websocket", key);
+  EXPECT_EQ("x", with_accept.get_("sec-websocket-accept"));
+
+  // A failed upgrade is not changed.
+  TestResponseHeaderMapImpl failed = {{":status", "403"}};
+  Utility::transformUpgradeResponseFromH2toH1(failed, "websocket", key);
+  EXPECT_FALSE(failed.has("sec-websocket-accept"));
+}
+
+TEST(HttpUtility, WebSocketKeyForAccept) {
+  TestRequestHeaderMapImpl other_upgrade = {{":method", "GET"},
+                                            {"upgrade", "foo"},
+                                            {"connection", "upgrade"},
+                                            {"sec-websocket-key", "a"}};
+  EXPECT_EQ("", Utility::websocketKeyForAccept(other_upgrade));
+
+  TestRequestHeaderMapImpl two_keys = {{":method", "GET"},
+                                       {"upgrade", "websocket"},
+                                       {"connection", "upgrade"},
+                                       {"sec-websocket-key", "a"},
+                                       {"sec-websocket-key", "b"}};
+  EXPECT_EQ("", Utility::websocketKeyForAccept(two_keys));
+
+  TestRequestHeaderMapImpl one_key = {{":method", "GET"},
+                                      {"upgrade", "websocket"},
+                                      {"connection", "upgrade"},
+                                      {"sec-websocket-key", "a"}};
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.http1_synthesize_websocket_accept", "false"}});
+  EXPECT_EQ("", Utility::websocketKeyForAccept(one_key));
+}
+
 // Users of the transformation functions should not expect the results to be
 // identical. Because the headers are always added in a set order, the original
 // header order may not be preserved.

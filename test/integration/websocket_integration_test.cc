@@ -214,12 +214,11 @@ void WebsocketIntegrationTest::performUpgrade(
   // Verify the upgrade response was received downstream.
   response_->waitForHeaders();
   if (!upgrade_should_fail) {
-    // Envoy strips the accept for a key it generated, but forwards the accept for a client's key.
+    // Envoy strips the accept for a key it generated. A client's key gets its accept, which an
+    // HTTP/1.1 upstream sends and Envoy makes for an HTTP/2 or HTTP/3 one.
     validateUpgradeResponseHeaders(
-        response_->headers(),
-        upgrade_request_headers.get(Http::Headers::get().SecWebSocketKey).empty()
-            ? upgrade_response_headers
-            : upstream_response_headers);
+        response_->headers(), withWebSocketAccept(Http::CodecType::HTTP1, upgrade_request_headers,
+                                                  upgrade_response_headers));
   }
 }
 
@@ -1056,7 +1055,9 @@ TEST_P(WebsocketIntegrationTest, Http1UpgradeRetryWithFilterChain) {
   EXPECT_EQ("101", response_->headers().Status()->value().getStringView());
   EXPECT_EQ("upgrade", response_->headers().Connection()->value().getStringView());
   EXPECT_EQ("websocket", response_->headers().Upgrade()->value().getStringView());
-  validateUpgradeResponseHeaders(response_->headers(), success_response_headers);
+  validateUpgradeResponseHeaders(
+      response_->headers(), withWebSocketAccept(Http::CodecType::HTTP1, upgradeRequestHeaders(),
+                                                upgradeResponseHeaders()));
   test_server_->waitForCounter("cluster.cluster_0.upstream_rq_retry_success", Eq(1));
 
   // Verify successful websocket connection by sending bidirectional data

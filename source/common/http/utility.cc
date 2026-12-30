@@ -27,6 +27,7 @@
 #include "source/common/network/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/websocket/handshake.h"
 
 #include "absl/container/node_hash_set.h"
 #include "absl/strings/match.h"
@@ -1263,17 +1264,33 @@ void Utility::transformUpgradeRequestFromH3toH1(RequestHeaderMap& headers) {
 }
 
 void Utility::transformUpgradeResponseFromH2toH1(ResponseHeaderMap& headers,
-                                                 absl::string_view upgrade) {
+                                                 absl::string_view upgrade,
+                                                 absl::string_view websocket_key) {
   if (getResponseStatus(headers) == 200) {
     headers.setUpgrade(upgrade);
     headers.setReferenceConnection(Http::Headers::get().ConnectionValues.Upgrade);
     headers.setStatus(101);
+    if (!websocket_key.empty() && headers.get(Http::Headers::get().SecWebSocketAccept).empty()) {
+      headers.setCopy(Http::Headers::get().SecWebSocketAccept,
+                      WebSocket::computeAccept(websocket_key));
+    }
   }
 }
 
 void Utility::transformUpgradeResponseFromH3toH1(ResponseHeaderMap& headers,
-                                                 absl::string_view upgrade) {
-  transformUpgradeResponseFromH2toH1(headers, upgrade);
+                                                 absl::string_view upgrade,
+                                                 absl::string_view websocket_key) {
+  transformUpgradeResponseFromH2toH1(headers, upgrade, websocket_key);
+}
+
+std::string Utility::websocketKeyForAccept(const RequestHeaderMap& headers) {
+  if (!isWebSocketUpgradeRequest(headers) ||
+      !Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.http1_synthesize_websocket_accept")) {
+    return {};
+  }
+  const auto keys = headers.get(Http::Headers::get().SecWebSocketKey);
+  return keys.size() == 1 ? std::string(keys[0]->value().getStringView()) : std::string();
 }
 
 std::string Utility::PercentEncoding::encode(absl::string_view value,
