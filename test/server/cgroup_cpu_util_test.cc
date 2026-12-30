@@ -215,11 +215,10 @@ TEST_F(CgroupCpuUtilTest, UnescapePath_InvalidEscapeNotEnoughChars) {
   EXPECT_EQ(result, "/a/b\\04");
 }
 
-TEST_F(CgroupCpuUtilTest, UnescapePath_InvalidEscapeNonOctal) {
-  std::string input = "/a/b\\xyz";
-  std::string result = CgroupCpuUtil::TestUtil::unescapePath(input);
-  // Should keep backslash as-is when invalid
-  EXPECT_EQ(result, "/a/b\\xyz");
+TEST_F(CgroupCpuUtilTest, UnescapePath_InvalidOctalEscape) {
+  for (const char* path : {"/a/b\\xyz", "/a/b\\048", "/a/b\\400"}) {
+    EXPECT_EQ(CgroupCpuUtil::TestUtil::unescapePath(path), path);
+  }
 }
 
 // =============================================================================
@@ -418,6 +417,7 @@ TEST_F(CgroupCpuUtilTest, EscapeUnescape_Roundtrip) {
       "/a/b/c",    "/a/b b/c",
       "/a/b\tb/c", "/a/b\nb/c",
       "/a/b\\b/c", "\\b/c",
+      "/a/ 0/c",   "/a/\\7/c",
       "/a/\\",     "/my path/with spaces/and\ttabs/and\nnewlines\\backslash"};
 
   for (const auto& original : test_cases) {
@@ -791,10 +791,11 @@ TEST_F(CgroupCpuUtilTest, DetectorImpl_V2DetectedLimitLogged) {
 }
 
 TEST_F(CgroupCpuUtilTest, DetectorImpl_V2DetectedLimitWithNonRootMount) {
-  fs_.setFileContents("/proc/self/mountinfo",
-                      "25 21 0:22 /kubepods.slice/pod123 /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n");
+  fs_.setFileContents(
+      "/proc/self/mountinfo",
+      "25 21 0:22 /kubepods.slice/pod123 /sys/fs/cgroup/team\\0401 rw - cgroup2 cgroup2 rw\n");
   fs_.setFileContents("/proc/self/cgroup", "0::/kubepods.slice/pod123/containerA\n");
-  fs_.setFileContents("/sys/fs/cgroup/containerA/cpu.max", "250000 100000\n");
+  fs_.setFileContents("/sys/fs/cgroup/team 1/containerA/cpu.max", "250000 100000\n");
 
   CgroupDetectorImpl detector;
   auto limit = detector.getCpuLimit(fs_);

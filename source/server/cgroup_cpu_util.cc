@@ -5,7 +5,9 @@
 #include "source/server/cgroup_cpu_util.h"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
+#include <cstdint>
 
 #include "source/common/common/logger.h"
 
@@ -610,43 +612,19 @@ std::string CgroupCpuUtil::unescapePath(absl::string_view path) {
       continue;
     }
 
-    // Start of escape sequence: backslash followed by 3 octal digits
-    // Escape sequence is always 4 characters: one backslash and three digits
+    // A backslash must be followed by three octal digits.
     if (i + 3 >= path.length()) {
-      // Invalid escape sequence - not enough characters
       ENVOY_LOG_MISC(warn, "Invalid escape sequence in path '{}' at position {}", path, i);
       result += c; // Keep the backslash as-is
       continue;
     }
 
-    // Parse three octal digits using `std::strtol`
-    // Extract exactly 3 characters after the backslash
-    if (i + 3 >= path.length()) {
-      // Not enough characters for complete octal sequence
-      ENVOY_LOG_MISC(warn, "Incomplete octal escape sequence in path '{}' at position {}", path, i);
-      result += c; // Keep the backslash as-is
-      continue;
-    }
-
-    absl::string_view octal_str = path.substr(i + 1, 3);
-
-    // Validate all characters are valid octal digits (0-7)
-    bool valid = std::all_of(octal_str.begin(), octal_str.end(),
-                             [](char c) { return c >= '0' && c <= '7'; });
-
-    if (!valid) {
-      // Invalid octal digits found
-      ENVOY_LOG_MISC(warn, "Invalid octal escape sequence in path '{}' at position {}", path, i);
-      result += c; // Keep the backslash as-is
-      continue;
-    }
-
-    // Convert octal string to integer
-    char* end;
-    long decoded = std::strtol(octal_str.data(), &end, 8);
-
-    // Verify conversion was successful and complete
-    if (end != octal_str.data() + 3 || decoded > 255) {
+    // The next character in the path may itself be an octal digit.
+    const char* begin = path.data() + i + 1;
+    const char* end = begin + 3;
+    uint8_t decoded;
+    const auto [ptr, ec] = std::from_chars(begin, end, decoded, 8);
+    if (ec != std::errc{} || ptr != end) {
       ENVOY_LOG_MISC(warn, "Invalid octal escape sequence in path '{}' at position {}", path, i);
       result += c; // Keep the backslash as-is
       continue;
