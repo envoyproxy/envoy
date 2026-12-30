@@ -110,12 +110,13 @@ type HttpFilter interface {
 	// OnStreamComplete is called when the stream processing is complete and before access logs
 	// are flushed.
 	// This is a good place to do any final processing or cleanup before the request is fully
-	// completed.
+	// completed. It is not called for an upstream filter, nor for a filter whose configuration
+	// disabled it with HttpFilterConfigHandle.DisableHooks.
 	OnStreamComplete()
 
 	// OnDestroy is called when the HTTP filter instance is being destroyed. This is called
-	// after OnStreamComplete and access logs are flushed. This is a good place to release
-	// any per-stream resources.
+	// after OnStreamComplete, when it is called, and after access logs are flushed. This is a good
+	// place to release any per-stream resources.
 	OnDestroy()
 
 	// OnLocalReply is called when a local reply is being sent. The filter can either let the

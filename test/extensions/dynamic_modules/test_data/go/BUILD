@@ -22,6 +22,8 @@ test_program(name = "header_formatter_integration_test")
 
 test_program(name = "http")
 
+test_program(name = "http_disabled_hooks")
+
 test_program(name = "http_integration_test")
 
 test_program(name = "listener_integration_test")

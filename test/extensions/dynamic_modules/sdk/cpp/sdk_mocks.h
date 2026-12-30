@@ -92,6 +92,7 @@ public:
               (override));
   MOCK_METHOD(std::unique_ptr<LoadShedPoint>, getLoadShedPoint, (std::string_view name),
               (override));
+  MOCK_METHOD(bool, disableHooks, (uint64_t hooks), (override));
   MOCK_METHOD(bool, logEnabled, (LogLevel level), (override));
   MOCK_METHOD(void, log, (LogLevel level, std::string_view message, std::source_location location),
               (override));

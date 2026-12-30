@@ -104,6 +104,7 @@ envoy_extension_cc_dyn_module_test(
         "//test/extensions/dynamic_modules/test_data/c:no_op",
         "//test/extensions/dynamic_modules/test_data/c:no_op_no_optional_abi",
         "//test/extensions/dynamic_modules/test_data/go:http",
+        "//test/extensions/dynamic_modules/test_data/go:http_disabled_hooks",
         "//test/extensions/dynamic_modules/test_data/go:http_integration_test",
         "//test/extensions/dynamic_modules/test_data/rust:http",
         "//test/extensions/dynamic_modules/test_data/rust:http_disabled_hooks",
@@ -113,6 +114,7 @@ envoy_extension_cc_dyn_module_test(
         "//bazel:asan_build": [],
         "//conditions:default": [
             "//test/extensions/dynamic_modules/test_data/cpp:http",
+            "//test/extensions/dynamic_modules/test_data/cpp:http_disabled_hooks",
             "//test/extensions/dynamic_modules/test_data/cpp:http_integration_test",
         ],
     }),

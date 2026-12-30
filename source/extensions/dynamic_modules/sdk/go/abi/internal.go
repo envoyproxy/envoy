@@ -1210,10 +1210,20 @@ func (h *dymHttpFilterHandle) SetData(key string, value any) {
 	h.SetMetadata("composer.shared_data", key, stringValue)
 }
 
+// completeStream marks the stream completed and releases the data the filter stored with SetData
+// and its scheduler.
+func (h *dymHttpFilterHandle) completeStream() {
+	h.streamCompleted = true
+	h.clearData()
+	h.scheduler = nil
+}
+
 func (h *dymHttpFilterHandle) clearData() {
 	for _, pointer := range h.recordedSharedData {
 		sharedDataManager.remove(pointer)
 	}
+	// A later release removes only what was stored since, never an address another filter reused.
+	h.recordedSharedData = nil
 }
 
 // releaseFailedCreateData releases what Create stored for a filter Envoy did not get, and blanks
@@ -2133,6 +2143,13 @@ func (h *dymConfigHandle) GetLoadShedPoint(name string) shared.LoadShedPoint {
 	return newLoadShedPoint(loadShedPoint)
 }
 
+func (h *dymConfigHandle) DisableHooks(hooks shared.SkippableHttpFilterHook) bool {
+	// Passed on as is, so a value with a bit Envoy does not define disables nothing there, rather
+	// than the bits this SDK defines.
+	return bool(C.envoy_dynamic_module_callback_http_filter_config_disable_hooks(
+		h.hostConfigPtr, C.uint64_t(hooks)))
+}
+
 func (h *dymConfigHandle) HttpCallout(
 	cluster string, headers [][2]string, body []byte, timeoutMs uint64,
 	cb shared.HttpCalloutCallback) (shared.HttpCalloutInitResult, uint64) {
@@ -2412,10 +2429,16 @@ func envoy_dynamic_module_on_http_filter_destroy(
 		return
 	}
 	pluginWrapper.streamDestoried = true
+	// The stream complete hook releases the data the filter stored until then, and a configuration
+	// that disables that hook, and an upstream filter, get no stream complete call. So the data that
+	// any hook stored since, OnDestroy included, is released after OnDestroy, even when it panics.
+	defer func() {
+		pluginWrapper.completeStream()
+		pluginManager.remove(unsafe.Pointer(pluginPtr))
+	}()
 	if pluginWrapper.plugin != nil {
 		pluginWrapper.plugin.OnDestroy()
 	}
-	pluginManager.remove(unsafe.Pointer(pluginPtr))
 }
 
 //export envoy_dynamic_module_on_http_filter_request_headers
@@ -2524,9 +2547,7 @@ func envoy_dynamic_module_on_http_filter_stream_complete(
 	if pluginWrapper == nil || pluginWrapper.plugin == nil {
 		return
 	}
-	pluginWrapper.streamCompleted = true
-	pluginWrapper.clearData()
-	pluginWrapper.scheduler = nil
+	pluginWrapper.completeStream()
 	pluginWrapper.plugin.OnStreamComplete()
 }
 

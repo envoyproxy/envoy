@@ -350,6 +350,20 @@ enum class HttpFilterStreamResetReason : uint32_t {
   LocalRefusedStreamReset,
 };
 
+/**
+ * The per-stream HttpFilter hooks that HttpFilterConfigHandle::disableHooks can disable. Each value
+ * is one bit, so a set of hooks is the bitwise OR of their values. onRequestHeaders cannot be
+ * disabled.
+ */
+namespace SkippableHttpFilterHook {
+inline constexpr uint64_t RequestBody = 0x1;
+inline constexpr uint64_t RequestTrailers = 0x2;
+inline constexpr uint64_t ResponseHeaders = 0x4;
+inline constexpr uint64_t ResponseBody = 0x8;
+inline constexpr uint64_t ResponseTrailers = 0x10;
+inline constexpr uint64_t StreamComplete = 0x20;
+} // namespace SkippableHttpFilterHook
+
 enum class SocketOptionState : uint32_t {
   Prebind,
   Bound,
@@ -1306,6 +1320,33 @@ public:
   virtual std::unique_ptr<LoadShedPoint> getLoadShedPoint(std::string_view name) = 0;
 
   /**
+   * Tells Envoy not to call some per-stream hooks for every filter created from this
+   * configuration, so a hook that a filter keeps as a no-op costs no call into the module. A call
+   * adds its hooks to those that earlier calls disabled.
+   *
+   * Envoy goes on with the stream as if a disabled hook had returned Continue, so disable only a
+   * hook whose implementation always returns Continue and does nothing else, since the work of any
+   * other is silently lost, including the end of stream that the body, trailers and response
+   * headers hooks report. A disabled hook continues its direction, so a filter that can stop a
+   * direction, such as one whose onRequestHeaders waits for a callout, must not disable that
+   * direction's later hooks. A filter whose onStreamComplete is disabled learns that the stream
+   * ended only from onDestroy. The hooks stay disabled for every filter of the configuration,
+   * whatever per-route configuration it resolves.
+   *
+   * This can only be called while the filter config is being created, i.e. from
+   * HttpFilterConfigFactory::create, and only on that thread, and Envoy reports a call off that
+   * thread as a bug. A module built with this SDK needs an
+   * Envoy that defines the callback, as it does for every callback the SDK binds.
+   *
+   * @param hooks The bitwise OR of the SkippableHttpFilterHook values of the hooks to disable,
+   * passed on to Envoy as is.
+   * @return True if Envoy accepted the call, including for 0, and false if it disabled none of the
+   * hooks, because the configuration was already created, the call was made off that thread, or
+   * hooks holds a bit that the Envoy running the module does not define.
+   */
+  virtual bool disableHooks(uint64_t hooks) = 0;
+
+  /**
    * Checks if logging is enabled for the given log level.
    * @param level The log level to check.
    * @return True if logging is enabled, false otherwise.
@@ -1475,14 +1516,15 @@ public:
   /**
    * Called when the stream processing is complete and before access logs are flushed.
    * This is a good place to do any final processing or cleanup before the request is fully
-   * completed. It is not called after another hook of the filter threw.
+   * completed. It is not called after another hook of the filter threw, for an upstream filter,
+   * nor for a filter whose configuration disabled it with HttpFilterConfigHandle::disableHooks.
    */
   virtual void onStreamComplete() = 0;
 
   /**
    * Called when the HTTP filter instance is being destroyed. This is called
-   * after onStreamComplete and access logs are flushed. This is a good place to release
-   * any per-stream resources.
+   * after onStreamComplete, when it is called, and after access logs are flushed. This is a good
+   * place to release any per-stream resources.
    */
   virtual void onDestroy() = 0;
 
