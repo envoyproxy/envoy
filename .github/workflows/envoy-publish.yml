@@ -121,6 +121,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      id-token: write
       packages: write
     if: >-
       !cancelled()

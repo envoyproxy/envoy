@@ -54,6 +54,7 @@ env:
   _TS_0: &ts-diskspace envoyproxy/toolshed/actions/diskspace@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
   _TS_1: &ts-jq envoyproxy/toolshed/actions/jq@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
   _TS_2: &ts-oci-collector envoyproxy/toolshed/actions/oci/collector@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
+  _TS_3: &ts-checkout envoyproxy/toolshed/actions/github/checkout@e147a4bd976af564a93ba9fa5166cb8c42e98ec3  # actions-v0.4.44
 
 jobs:
   # Two jobs of the same steps, as the permissions of a job cannot depend on whether it is trusted:
@@ -65,6 +66,7 @@ jobs:
     runs-on: ${{ inputs.runs-on }}
     permissions:
       contents: read
+      id-token: write
       packages: write
     steps: &manifest-steps
     - uses: *ts-diskspace
@@ -226,6 +228,20 @@ jobs:
             additional-tags:
             - tools-v${{ inputs.version-major }}.${{ inputs.version-minor }}-latest
 
+    - name: Checkout image SBOM helper
+      if: >-
+        ${{ inputs.trusted && (inputs.target-branch == 'main' || !inputs.dev) }}
+      uses: *ts-checkout
+      with:
+        # This is the commit of the workflow file, not the image's request SHA.
+        # The helper is tooling from main, so older release branches can use it.
+        branch: ${{ job.workflow_sha }}
+        ancestor-check: false
+        config: |
+          repository: ${{ job.workflow_repository }}
+          fetch-depth: 1
+        token: ${{ github.token }}
+
     - name: Collect and push OCI artifacts
       # Extract the images concurrently, and push their manifests 8 at a time.
       uses: *ts-oci-collector
@@ -238,6 +254,74 @@ jobs:
         dockerhub-password: ${{ inputs.trusted && secrets.dockerhub-write-token || '' }}
         ghcr-username: ${{ inputs.trusted && github.actor || '' }}
         ghcr-token: ${{ inputs.trusted && github.token || '' }}
+
+    - name: Install image SBOM tools
+      if: >-
+        ${{ inputs.trusted && (inputs.target-branch == 'main' || !inputs.dev) }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v skopeo > /dev/null; then
+            export DEBIAN_FRONTEND=noninteractive
+            sudo apt-get -qq update -y
+            sudo apt-get -qq install -y --no-install-recommends skopeo
+        fi
+        tools_dir="${RUNNER_TEMP}/image-sbom-tools"
+        mkdir -p "${tools_dir}"
+        syft_version=v1.58.0
+        cosign_version=v2.6.6
+        case "$(uname -m)" in
+        x86_64)
+            syft_arch=amd64
+            syft_sha256=8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8
+            cosign_arch=amd64
+            cosign_sha256=5fa3aa8eb78b8bdb29f129ee080a7581b411fa2240e270174f8b0ce18ef78905
+            ;;
+        aarch64|arm64)
+            syft_arch=arm64
+            syft_sha256=3d9c44f7ce58599d3bd81461dfec1db79d0df5590485376831b079896448b1e2
+            cosign_arch=arm64
+            cosign_sha256=542d347f063b024a68bdf6f84927f5093b9684c843021a04b0ecdf2fef9e39d7
+            ;;
+        *)
+            echo "unsupported image SBOM tool architecture: $(uname -m)" >&2
+            exit 1
+            ;;
+        esac
+        syft_asset="syft_${syft_version#v}_linux_${syft_arch}.tar.gz"
+        curl -fsSL --retry 3 -o "${tools_dir}/syft.tar.gz" \
+            "https://github.com/anchore/syft/releases/download/${syft_version}/${syft_asset}"
+        echo "${syft_sha256}  ${tools_dir}/syft.tar.gz" | sha256sum -c -
+        tar -xzf "${tools_dir}/syft.tar.gz" -C "${tools_dir}"
+        cosign_asset="cosign-linux-${cosign_arch}"
+        curl -fsSL --retry 3 -o "${tools_dir}/cosign" \
+            "https://github.com/sigstore/cosign/releases/download/${cosign_version}/${cosign_asset}"
+        echo "${cosign_sha256}  ${tools_dir}/cosign" | sha256sum -c -
+        chmod +x "${tools_dir}/cosign" "${tools_dir}/syft"
+        echo "${tools_dir}" >> "${GITHUB_PATH}"
+
+    - name: Attach whole-image SBOMs to pushed image digests
+      if: >-
+        ${{ inputs.trusted && (inputs.target-branch == 'main' || !inputs.dev) }}
+      shell: bash
+      env:
+        MANIFEST_CONFIG: ${{ steps.dev-config.outputs.value || steps.release-config.outputs.value }}
+        DOCKERHUB_USERNAME: ${{ inputs.trusted && inputs.dockerhub-username || '' }}
+        DOCKERHUB_PASSWORD: ${{ inputs.trusted && secrets.dockerhub-write-token || '' }}
+        GHCR_USERNAME: ${{ inputs.trusted && github.actor || '' }}
+        GHCR_TOKEN: ${{ inputs.trusted && github.token || '' }}
+      run: |
+        set -euo pipefail
+        if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+            echo "cosign keyless signing requires GitHub OIDC" >&2
+            exit 1
+        fi
+        # The existing release-binary SBOM is deliberately not reused here: Syft
+        # scans the complete OCI image, including its base OS packages.
+        python3 tools/dependency/image_sbom.py \
+            --config "${MANIFEST_CONFIG}" \
+            --oci-dir /tmp/oci \
+            --work-dir "${RUNNER_TEMP}/image-sbom"
 
   dry-run-manifests:
     name: Create manifests (dry run, untrusted)
