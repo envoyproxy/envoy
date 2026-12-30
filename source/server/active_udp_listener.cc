@@ -40,8 +40,13 @@ ActiveUdpListenerBase::ActiveUdpListenerBase(uint32_t worker_index, uint32_t con
   udp_listener_worker_router_.registerWorkerForListener(*this);
 }
 
-ActiveUdpListenerBase::~ActiveUdpListenerBase() {
-  udp_listener_worker_router_.unregisterWorkerForListener(*this);
+ActiveUdpListenerBase::~ActiveUdpListenerBase() { unregisterFromWorkerRouter(); }
+
+void ActiveUdpListenerBase::unregisterFromWorkerRouter() {
+  if (registered_with_worker_router_) {
+    registered_with_worker_router_ = false;
+    udp_listener_worker_router_.unregisterWorkerForListener(*this);
+  }
 }
 
 void ActiveUdpListenerBase::post(Network::UdpRecvData&& data) {

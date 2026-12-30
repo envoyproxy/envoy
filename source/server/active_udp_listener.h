@@ -50,6 +50,10 @@ protected:
     return worker_index_;
   }
 
+  // Stops other workers from delivering packets to this listener. Must be called before
+  // udp_listener_ is destroyed if they may still do so. Does nothing if already called.
+  void unregisterFromWorkerRouter();
+
   const uint32_t worker_index_;
   const uint32_t concurrency_;
   Network::UdpConnectionHandler& parent_;
@@ -57,6 +61,9 @@ protected:
   Network::UdpListenerPtr udp_listener_;
   UdpListenerStats udp_stats_;
   Network::UdpListenerWorkerRouter& udp_listener_worker_router_;
+
+private:
+  bool registered_with_worker_router_{true};
 };
 
 /**
