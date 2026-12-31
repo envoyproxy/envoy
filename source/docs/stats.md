@@ -50,8 +50,6 @@ This implementation is complicated so here is a rough overview of the threading 
  * Since it's possible to have overlapping scopes, stats are de-duped by name in the central
    allocator and histogram set when iterated with `forEach*()` or captured in a `StoreSnapshot` or
    `StatSnapshot`.
- * Overlapping scopes will not share the same backing store. This is to keep things simple,
-   it could be done in the future if needed.
 
 ### Histogram threading model
 
@@ -256,8 +254,9 @@ point:
    later, with the rest of its thread-local data.
  * Destroying a scope or a histogram no longer posts to the main thread, and `evictUnused()` does
    nothing. A worker that drops the last reference to a stat frees it.
- * Parent histograms can outlive the store. They stop using the store's lock to drop references, and
-   the thread that drops the last one frees the histogram.
+ * Parent histograms can outlive this shutdown, but not the store, as freeing one uses the store and
+   its symbol table. They stop using the store's lock to drop references, and the thread that drops
+   the last one frees the histogram. Snapshots must therefore be destroyed before the store.
 
 ### Isolated stores
 

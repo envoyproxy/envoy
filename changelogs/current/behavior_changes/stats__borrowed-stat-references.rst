@@ -9,3 +9,6 @@ Out-of-tree C++ code must be updated as follows:
   stat by reference, for example ``Stats::Counter&`` rather than ``const Stats::CounterSharedPtr&``.
 * ``Stats::RefcountPtr`` can no longer be constructed from a raw pointer outside the stats system. Use
   ``Stats::RefcountPtr<T>::make()`` to create a new object.
+* Code that kept an existing stat alive by holding, for example, a ``Stats::CounterSharedPtr`` must
+  hold the stat's scope instead. If the scope is evictable, that does not keep its stats alive, so
+  hold them with a ``Stats::ScopeSnapshot``.

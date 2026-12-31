@@ -81,8 +81,7 @@ public:
  * Lists the counters, gauges, text readouts, or histograms of a store, for tests
  * to inspect; production code iterates with `Store::forEach*()` instead. The
  * store's scopes still own the stats: the vector holds extra references that
- * keep the listed stats alive after their scopes release them, so drop it on
- * the main or test thread, where stats are released.
+ * keep the listed stats alive after their scopes release them.
  *
  * @param store the store whose stats to list.
  * @return a reference to each stat of the type in the store.
