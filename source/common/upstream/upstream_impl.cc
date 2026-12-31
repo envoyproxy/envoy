@@ -2776,9 +2776,8 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
   absl::flat_hash_set<std::string> new_hosts_for_current_priority(new_hosts.size());
   // Keep track of replaced hosts that should be removed immediately.
   absl::flat_hash_set<std::string> hosts_to_remove_immediately;
-  const bool health_check_happy_eyeballs_enabled =
-      health_checker_ != nullptr && health_checker_->supportsHappyEyeballs() &&
-      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.health_check_happy_eyeballs");
+  const bool health_check_supports_happy_eyeballs =
+      health_checker_ != nullptr && health_checker_->supportsHappyEyeballs();
   HostVector final_hosts;
   final_hosts.reserve(new_hosts.size() + current_priority_hosts.size());
   for (const HostSharedPtr& host : new_hosts) {
@@ -2803,7 +2802,7 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
     // The health check address list is immutable on HostImpl, so replace the host when it changes,
     // e.g. when an additional address or an explicit health check address is added.
     const bool health_check_address_list_changed =
-        (health_check_happy_eyeballs_enabled && existing_host_found &&
+        (health_check_supports_happy_eyeballs && existing_host_found &&
          !addressListsEqual(existing_host->sortedHealthCheckAddressListOrNull(),
                             host->sortedHealthCheckAddressListOrNull()));
     bool locality_changed = false;

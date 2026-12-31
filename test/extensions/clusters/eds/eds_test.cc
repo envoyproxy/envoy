@@ -5015,18 +5015,39 @@ TEST_F(EdsWithHealthCheckUpdateTest, HealthCheckPortChangeOnMultiAddressHostKeep
   EXPECT_TRUE(hosts[2]->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL));
 }
 
-TEST_F(EdsWithHealthCheckUpdateTest, AdditionalAddressIgnoredWhenHappyEyeballsDisabled) {
+TEST_F(EdsWithHealthCheckUpdateTest, ExplicitHealthCheckAddressSyncedWhileHappyEyeballsDisabled) {
   TestScopedRuntime scoped_runtime;
-  scoped_runtime.mergeValues({{"envoy.reloadable_features.health_check_happy_eyeballs", "false"}});
-  initializeCluster({80, 81}, false);
-  const HostSharedPtr initial_host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
-
+  addEndpoint(80);
   addAdditionalAddress(0, "::1", 80);
+  initializeCluster({81}, false);
+  ASSERT_THAT(cluster_->prioritySet()
+                  .hostSetsPerPriority()[0]
+                  ->hosts()[0]
+                  ->sortedHealthCheckAddressListOrNull(),
+              testing::Pointee(testing::ElementsAre(AddressStringIs("1.2.3.4:80"),
+                                                    AddressStringIs("[::1]:80"))));
+
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.health_check_happy_eyeballs", "false"}});
+  auto* endpoint =
+      cluster_load_assignment_.mutable_endpoints(0)->mutable_lb_endpoints(0)->mutable_endpoint();
+  *endpoint->mutable_health_check_config()->mutable_address() = endpoint->address();
   doOnConfigUpdateVerifyNoThrow(cluster_load_assignment_);
 
   auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
   ASSERT_EQ(hosts.size(), 2);
-  EXPECT_EQ(hosts[0], initial_host);
+  EXPECT_EQ(hosts[0]->sortedHealthCheckAddressListOrNull(), nullptr);
+  EXPECT_FALSE(hosts[0]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.health_check_happy_eyeballs", "true"}});
+  testing::StrictMock<Event::MockDispatcher> dispatcher;
+  auto* connection = new testing::StrictMock<Network::MockClientConnection>();
+  EXPECT_CALL(dispatcher, createClientConnection_(AddressStringIs("1.2.3.4:80"), _, _, _))
+      .WillOnce(Return(connection));
+  EXPECT_CALL(*connection, setBufferLimits(cluster_->info()->perConnectionBufferLimitBytes()));
+  EXPECT_CALL(*connection, connectionInfoSetter());
+  EXPECT_CALL(*connection, streamInfo());
+  auto data = hosts[0]->createHealthCheckConnection(dispatcher, nullptr, nullptr);
+  EXPECT_EQ(data.connection_.get(), connection);
 }
 
 TEST_F(EdsWithHealthCheckUpdateTest, AdditionalAddressIgnoredWhenHealthCheckerSkipsHappyEyeballs) {
