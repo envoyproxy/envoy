@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "envoy/buffer/buffer.h"
@@ -91,9 +92,7 @@ public:
   Slice(BufferFragment& fragment)
       : capacity_(fragment.size()), storage_(nullptr),
         base_(static_cast<uint8_t*>(const_cast<void*>(fragment.data()))),
-        reservable_(fragment.size()) {
-    releasor_ = [&fragment]() { fragment.done(); };
-  }
+        reservable_(fragment.size()), fragment_(&fragment) {}
 
   Slice(Slice&& rhs) noexcept {
     capacity_ = rhs.capacity_;
@@ -103,7 +102,7 @@ public:
     reservable_ = rhs.reservable_;
     drain_trackers_ = std::move(rhs.drain_trackers_);
     account_ = std::move(rhs.account_);
-    releasor_.swap(rhs.releasor_);
+    fragment_ = std::move(rhs.fragment_);
 
     rhs.capacity_ = 0;
     rhs.base_ = nullptr;
@@ -122,11 +121,7 @@ public:
       reservable_ = rhs.reservable_;
       drain_trackers_ = std::move(rhs.drain_trackers_);
       account_ = std::move(rhs.account_);
-      if (releasor_) {
-        releasor_();
-      }
-      releasor_ = rhs.releasor_;
-      rhs.releasor_ = nullptr;
+      fragment_ = std::move(rhs.fragment_);
 
       rhs.capacity_ = 0;
       rhs.base_ = nullptr;
@@ -137,12 +132,7 @@ public:
     return *this;
   }
 
-  ~Slice() {
-    callAndClearDrainTrackersAndCharges();
-    if (releasor_) {
-      releasor_();
-    }
-  }
+  ~Slice() { callAndClearDrainTrackersAndCharges(); }
 
   /**
    * @return true if the data in the slice is mutable
@@ -300,9 +290,8 @@ public:
   void transferDrainTrackersTo(Slice& destination) {
     destination.drain_trackers_.splice(destination.drain_trackers_.end(), drain_trackers_);
     ASSERT(drain_trackers_.empty());
-    // The releasor needn't to be transferred, and actually if there is releasor, this
-    // slice can't coalesce. Then there won't be a chance to calling this method.
-    ASSERT(releasor_ == nullptr);
+    // Slices backed by external fragments cannot be coalesced.
+    ASSERT(fragment_ == nullptr);
   }
 
   /**
@@ -394,8 +383,11 @@ protected:
    * coalescing with another slice, we do not transfer over their account. */
   BufferMemoryAccountSharedPtr account_;
 
-  /** The releasor for the BufferFragment */
-  std::function<void()> releasor_;
+  // Each external fragment must receive exactly one call to done() after the drain trackers run.
+  struct FragmentReleaser {
+    void operator()(BufferFragment* fragment) const { fragment->done(); }
+  };
+  std::unique_ptr<BufferFragment, FragmentReleaser> fragment_;
 };
 
 class OwnedImpl;
@@ -454,39 +446,39 @@ public:
   void emplace_back(Slice&& slice) { // NOLINT(readability-identifier-naming)
     growRing();
     size_t index = internalIndex(size_);
-    ring_[index] = std::move(slice);
+    ring_[index].emplace(std::move(slice));
     size_++;
   }
 
   void emplace_front(Slice&& slice) { // NOLINT(readability-identifier-naming)
     growRing();
     start_ = (start_ == 0) ? capacity_ - 1 : start_ - 1;
-    ring_[start_] = std::move(slice);
+    ring_[start_].emplace(std::move(slice));
     size_++;
   }
 
   bool empty() const { return size() == 0; }
   size_t size() const { return size_; }
 
-  Slice& front() { return ring_[start_]; }
-  const Slice& front() const { return ring_[start_]; }
-  Slice& back() { return ring_[internalIndex(size_ - 1)]; }
-  const Slice& back() const { return ring_[internalIndex(size_ - 1)]; }
+  Slice& front() { return *ring_[start_]; }
+  const Slice& front() const { return *ring_[start_]; }
+  Slice& back() { return *ring_[internalIndex(size_ - 1)]; }
+  const Slice& back() const { return *ring_[internalIndex(size_ - 1)]; }
 
   Slice& operator[](size_t i) {
     ASSERT(!empty());
-    return ring_[internalIndex(i)];
+    return *ring_[internalIndex(i)];
   }
   const Slice& operator[](size_t i) const {
     ASSERT(!empty());
-    return ring_[internalIndex(i)];
+    return *ring_[internalIndex(i)];
   }
 
   void pop_front() { // NOLINT(readability-identifier-naming)
     if (size() == 0) {
       return;
     }
-    front() = Slice();
+    ring_[start_].reset();
     size_--;
     start_++;
     if (start_ == capacity_) {
@@ -498,7 +490,7 @@ public:
     if (size() == 0) {
       return;
     }
-    back() = Slice();
+    ring_[internalIndex(size_ - 1)].reset();
     size_--;
   }
 
@@ -549,7 +541,7 @@ private:
       return;
     }
     const size_t new_capacity = capacity_ * 2;
-    auto new_ring = std::make_unique<Slice[]>(new_capacity);
+    auto new_ring = std::make_unique<Slot[]>(new_capacity);
     size_t src = start_;
     size_t dst = 0;
     for (size_t i = 0; i < size_; i++) {
@@ -564,9 +556,11 @@ private:
     capacity_ = new_capacity;
   }
 
-  Slice inline_ring_[InlineRingCapacity];
-  std::unique_ptr<Slice[]> external_ring_;
-  Slice* ring_; // points to start of either inline or external ring.
+  // Construct slices on insertion so empty buffers avoid initializing a list per slot.
+  using Slot = std::optional<Slice>;
+  Slot inline_ring_[InlineRingCapacity];
+  std::unique_ptr<Slot[]> external_ring_;
+  Slot* ring_; // points to start of either inline or external ring.
   size_t start_{0};
   size_t size_{0};
   size_t capacity_;
