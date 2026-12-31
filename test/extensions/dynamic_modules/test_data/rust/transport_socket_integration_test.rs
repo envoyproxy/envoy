@@ -6,6 +6,7 @@
 //! descriptor.
 
 use envoy_proxy_dynamic_modules_rust_sdk::*;
+use std::cell::{Cell, RefCell};
 
 declare_transport_socket_init_functions!(init, new_transport_socket_factory_config_fn);
 
@@ -44,19 +45,22 @@ impl<ETS: EnvoyTransportSocket> TransportSocketFactoryConfig<ETS> for XorTranspo
   fn new_transport_socket(&self, _envoy: &mut ETS) -> Box<dyn TransportSocket<ETS>> {
     Box::new(XorTransportSocket {
       key: self.key,
-      write_shutdown: false,
-      write_scratch: Vec::new(),
-      failure_reason: String::new(),
+      write_shutdown: Cell::new(false),
+      write_scratch: RefCell::new(Vec::new()),
+      failure_reason: RefCell::new(String::new()),
     })
   }
 }
 
+// Envoy re-enters a hook of this socket from inside another one: `on_connected` flushes the write
+// buffer, which runs `on_do_write` on the same socket. So every hook takes `&self`, the state that
+// the hooks change sits in cells, and no borrow is held across a call into Envoy that can re-enter.
 struct XorTransportSocket {
   key: u8,
-  write_shutdown: bool,
-  write_scratch: Vec<u8>,
+  write_shutdown: Cell<bool>,
+  write_scratch: RefCell<Vec<u8>>,
   // Last I/O failure, surfaced through get_failure_reason like a real secure transport.
-  failure_reason: String,
+  failure_reason: RefCell<String>,
 }
 
 fn apply_xor(bytes: &mut [u8], key: u8) {
@@ -69,14 +73,14 @@ fn apply_xor(bytes: &mut [u8], key: u8) {
 }
 
 impl<ETS: EnvoyTransportSocket> TransportSocket<ETS> for XorTransportSocket {
-  fn on_set_callbacks(&mut self, _envoy: &mut ETS) {}
+  fn on_set_callbacks(&self, _envoy: &mut ETS) {}
 
-  fn on_connected(&mut self, envoy: &mut ETS) {
+  fn on_connected(&self, envoy: &mut ETS) {
     // A real secure transport finishes its handshake here. Mirror that by validating the native
     // socket descriptor (which a transport such as kTLS needs for setsockopt), inspecting the
     // connection endpoints, and flushing any buffered output before signaling readiness.
     if envoy.get_fd().is_none() {
-      self.failure_reason = "missing socket fd".to_string();
+      *self.failure_reason.borrow_mut() = "missing socket fd".to_string();
     }
     let (remote, _) = envoy.get_remote_address();
     let (local, _) = envoy.get_local_address();
@@ -86,7 +90,7 @@ impl<ETS: EnvoyTransportSocket> TransportSocket<ETS> for XorTransportSocket {
     envoy.raise_event(ConnectionEvent::Connected);
   }
 
-  fn on_do_read(&mut self, envoy: &mut ETS) -> IoResult {
+  fn on_do_read(&self, envoy: &mut ETS) -> IoResult {
     let mut total = 0;
     let mut buffer = [0u8; READ_CHUNK_SIZE];
     loop {
@@ -106,31 +110,33 @@ impl<ETS: EnvoyTransportSocket> TransportSocket<ETS> for XorTransportSocket {
         },
         IoStatus::Again => return IoResult::keep_open(total, false),
         IoStatus::Error => {
-          self.failure_reason = "read error".to_string();
+          *self.failure_reason.borrow_mut() = "read error".to_string();
           return IoResult::close(total, false);
         },
       }
     }
   }
 
-  fn on_do_write(&mut self, envoy: &mut ETS, end_stream: bool) -> IoResult {
+  fn on_do_write(&self, envoy: &mut ETS, end_stream: bool) -> IoResult {
     // Snapshot and transform the whole write buffer once. The transform is byte-for-byte, so the
-    // number of bytes to send equals the length Envoy reports for its write buffer.
+    // number of bytes to send equals the length Envoy reports for its write buffer. The scratch is
+    // borrowed for the whole step, which makes no call that re-enters this socket.
     let pending = envoy.write_buffer_length();
-    self.write_scratch.clear();
-    envoy.copy_write_buffer(&mut self.write_scratch);
-    apply_xor(&mut self.write_scratch, self.key);
+    let mut scratch = self.write_scratch.borrow_mut();
+    scratch.clear();
+    envoy.copy_write_buffer(&mut scratch);
+    apply_xor(&mut scratch, self.key);
 
     let mut written = 0;
     let action = loop {
       if written == pending {
-        if end_stream && !self.write_shutdown {
+        if end_stream && !self.write_shutdown.get() {
           envoy.io_shutdown_write();
-          self.write_shutdown = true;
+          self.write_shutdown.set(true);
         }
         break PostIoAction::KeepOpen;
       }
-      let (status, n) = envoy.io_write(&self.write_scratch[written ..]);
+      let (status, n) = envoy.io_write(&scratch[written ..]);
       match status {
         IoStatus::Success => {
           if n == 0 {
@@ -140,7 +146,7 @@ impl<ETS: EnvoyTransportSocket> TransportSocket<ETS> for XorTransportSocket {
         },
         IoStatus::Again => break PostIoAction::KeepOpen,
         IoStatus::Error => {
-          self.failure_reason = "write error".to_string();
+          *self.failure_reason.borrow_mut() = "write error".to_string();
           break PostIoAction::Close;
         },
       }
@@ -153,7 +159,7 @@ impl<ETS: EnvoyTransportSocket> TransportSocket<ETS> for XorTransportSocket {
     }
   }
 
-  fn on_close(&mut self, _envoy: &mut ETS, _event: ConnectionEvent, _abort_reset: bool) {}
+  fn on_close(&self, _envoy: &mut ETS, _event: ConnectionEvent, _abort_reset: bool) {}
 
   fn get_protocol(&self, _envoy: &mut ETS) -> String {
     // A configured (non-zero key) socket reports a negotiated protocol name, mirroring how a secure
@@ -166,14 +172,14 @@ impl<ETS: EnvoyTransportSocket> TransportSocket<ETS> for XorTransportSocket {
   }
 
   fn get_failure_reason(&self, _envoy: &mut ETS) -> String {
-    self.failure_reason.clone()
+    self.failure_reason.borrow().clone()
   }
 
   fn can_flush_close(&self, _envoy: &mut ETS) -> bool {
     true
   }
 
-  fn start_secure_transport(&mut self, _envoy: &mut ETS) -> bool {
+  fn start_secure_transport(&self, _envoy: &mut ETS) -> bool {
     // The XOR transform stands in for the secure layer, so a configured (non-zero) key reports
     // that secure transport is active. The passthrough socket reports false.
     self.key != 0

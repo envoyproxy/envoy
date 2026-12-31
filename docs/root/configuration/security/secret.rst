@@ -72,52 +72,12 @@ Example one: static_resource
 
 This example show how to configure secrets in the static_resource:
 
-.. code-block:: yaml
-
-  static_resources:
-    secrets:
-      - name: server_cert
-        tls_certificate:
-          certificate_chain:
-            filename: certs/servercert.pem
-          private_key:
-            filename: certs/serverkey.pem
-      - name: client_cert
-        tls_certificate:
-          certificate_chain:
-            filename: certs/clientcert.pem
-          private_key:
-            filename: certs/clientkey.pem
-      - name: validation_context
-        validation_context:
-          trusted_ca:
-            filename: certs/cacert.pem
-          verify_certificate_hash:
-            E0:F3:C8:CE:5E:2E:A3:05:F0:70:1F:F5:12:E3:6E:2E:97:92:82:84:A2:28:BC:F7:73:32:D3:39:30:A1:B6:FD
-    clusters:
-      - connect_timeout: 0.25s
-        load_assignment:
-          cluster_name: local_service_tls
-          ...
-          transport_socket:
-            name: envoy.transport_sockets.tls
-            typed_config:
-              "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
-              common_tls_context:
-                tls_certificate_sds_secret_configs:
-                - name: client_cert
-    listeners:
-      ....
-      filter_chains:
-        transport_socket:
-          name: envoy.transport_sockets.tls
-          typed_config:
-            "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext
-            common_tls_context:
-              tls_certificate_sds_secret_configs:
-              - name: server_cert
-              validation_context_sds_secret_config:
-                name: validation_context
+.. yamlinclude:: _include/secret-static.yaml
+    :emphasize:
+       static_resources.secrets
+       static_resources.listeners[name=listener_0]
+          filter_chains[0].transport_socket
+       static_resources.clusters[name=local_service_tls].transport_socket
 
 
 In this example, certificates are specified in the bootstrap static_resource, they are not fetched remotely. In the config, *secrets* static resource has 3 secrets: **client_cert**, **server_cert** and **validation_context**. In the cluster config, one of hosts uses **client_cert** in its *tls_certificate_sds_secret_configs*. In the listeners section, one of them uses **server_cert** in its *tls_certificate_sds_secret_configs* and **validation_context** for its *validation_context_sds_secret_config*.
@@ -129,12 +89,7 @@ Example two: SDS server
 
 This example shows how to configure secrets fetched from remote SDS servers:
 
-.. literalinclude:: _include/sds-source-example.yaml
-   :language: yaml
-   :lines: 1-97
-   :linenos:
-   :lineno-start: 1
-   :caption: :download:`sds-source-example.yaml <_include/sds-source-example.yaml>`
+.. yamlinclude:: _include/sds-source-example.yaml
 
 For illustration, above example uses three methods to access the SDS server. A gRPC SDS server can be reached by Unix Domain Socket path **/tmp/uds_path** and **127.0.0.1:8234** by mTLS. It provides three secrets, **client_cert**, **server_cert** and **validation_context**. In the config, cluster **example_cluster** certificate **client_cert** is configured to use Google gRPC with UDS to talk to the SDS server. The Listener needs to fetch **server_cert** and **validation_context** from the SDS server. The **server_cert** is using Envoy gRPC with cluster **sds_server_mtls** configured with client certificate to use mTLS to talk to SDS server. The **validate_context** is using Envoy gRPC with cluster **sds_server_uds** configured with UDS path to talk to the SDS server.
 
@@ -149,41 +104,9 @@ This example shows how to set up xDS connection by sourcing SDS configuration fr
 The certificate and key files are watched with inotify and reloaded automatically without restart.
 In contrast, :ref:`sds_server_example` requires a restart to reload xDS certificates and key after update.
 
-.. code-block:: yaml
-
-    clusters:
-    - name: control_plane
-      type: LOGICAL_DNS
-      connect_timeout: 1s
-      load_assignment:
-        cluster_name: control_plane
-        endpoints:
-        - lb_endpoints:
-          - endpoint:
-              address:
-                socket_address:
-                  address: controlplane
-                  port_value: 8443
-      typed_extension_protocol_options:
-        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
-          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
-          explicit_http_config:
-            http2_protocol_options: {}
-      transport_socket:
-        name: "envoy.transport_sockets.tls"
-        typed_config:
-          "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext"
-          common_tls_context:
-            tls_certificate_sds_secret_configs:
-              name: tls_sds
-              sds_config:
-                path_config_source:
-                  path: /etc/envoy/tls_certificate_sds_secret.yaml
-            validation_context_sds_secret_config:
-              name: validation_context_sds
-              sds_config:
-                path_config_source:
-                  path: /etc/envoy/validation_context_sds_secret.yaml
+.. yamlinclude:: _include/secret-xds-certificate-rotation.yaml
+    :path: static_resources.clusters[name=control_plane]
+    :emphasize: transport_socket
 
 When filesystem notifications are unreliable or a custom deployment model does not generate
 the move or modification events handled by watching the path or directory, configure :ref:`poll_interval
@@ -191,12 +114,11 @@ the move or modification events handled by watching the path or directory, confi
 ``path_config_source``. Envoy will poll both the SDS configuration file and the same secret files
 that are watched in event-based mode:
 
-.. code-block:: yaml
-
-    sds_config:
-      path_config_source:
-        path: /etc/envoy/tls_certificate_sds_secret.yaml
-        poll_interval: 5s
+.. yamlinclude:: _include/secret-xds-certificate-rotation-poll.yaml
+    :path:
+       static_resources.clusters[name=control_plane]
+       transport_socket.typed_config.common_tls_context
+       tls_certificate_sds_secret_configs[name=tls_sds].sds_config
 
 Paths to client certificate, including client's certificate chain and private key are given in SDS config file ``/etc/envoy/tls_certificate_sds_secret.yaml``:
 
@@ -289,6 +211,8 @@ namespace. In addition, the following statistics are tracked in this namespace:
 
      key_rotation_failed, Total number of filesystem key rotations that failed outside of an SDS update.
 
+.. _config_secret_on_demand:
+
 On-demand certificates
 ----------------------
 
@@ -312,6 +236,31 @@ plane. A resource removal sent via the xDS response will cancel the data plane s
 specific secret name. When using the regular GRPC xDS protocol, the subscription for each mapped
 secret remains active until the removal of the parent resource (listener or cluster).
 
+When this extension is used with untrusted downstream clients and an unbounded number of secrets
+(e.g. SNI-based), it is recommended to apply cache limits on the number of pending and active
+secret subscriptions. When the limit is reached, new subscriptions may be denied or the old
+subscriptions may be evicted. The eviction algorithm is tenancy-aware and selects the tenant with
+the highest number of active secrets. Separately, an idle timeout should be used to regain the cache
+capacity from stale secret subscriptions.
+
+The active cache limit uses a work-conserving per-tenant variant of the SIEVE eviction algorithm
+(Zhang et al., NSDI '24) with lazy cross-tenant ownership transfer. Each tenant has a queue of the
+active secrets it owns, with the newest at the head, and a SIEVE hand that moves from the tail
+toward the head. Handshakes that select a cached secret mark it as visited. When a secret has to be
+evicted:
+
+* The tenant with the largest number of active secrets is selected (max-min fair sharing). Ties are
+  broken in favor of the tenant whose secret is being loaded, and otherwise rotate across the tied
+  tenants so that no tenant is always selected first.
+* The hand of the selected tenant inspects its current secret. If another tenant most recently
+  selected that secret and owns at least two fewer active secrets, the secret moves to that tenant's
+  queue instead of being evicted, which increments ``cert_ownership_transferred``.
+* Otherwise, a visited secret has its mark cleared and the hand moves on (lazy promotion), and the
+  first unvisited secret is evicted (quick demotion).
+
+Connections without a tenant ID share a single default tenant, which reduces the algorithm to
+global SIEVE.
+
 In addition to the standard SDS `subscription statistics <subscription_statistics>`, the following
 statistics are produced by the on-demand certificate extension. For downstream listeners, they are
 in the *listener.<stat_prefix>.on_demand_secret.* namespace. For upstream clusters, the stat prefix
@@ -323,7 +272,15 @@ is *cluster.<stat_prefix>.on_demand_secret.*.
 
      cert_requested, Counter, Total number of new SDS subscriptions created
      cert_updated, Counter, Total number of certificate updates
-     cert_active, Gauge, Number of active certificate subscriptions and certificates
+     cert_active, Gauge, Number of active and pending certificate subscriptions
+     cert_pending, Gauge, Number of pending certificate subscriptions
+     cert_pending_rejected, Counter, Number of denied certificate subscriptions due to ``max_pending_secrets``
+     cert_evicted, Counter, Number of evicted certificate subscriptions due to ``max_active_secrets``
+     cert_ownership_transferred, Counter, Number of lazy cache ownership re-assignments without eviction
+     cert_idle_expired, Counter, Number of expired and evicted certificate subscriptions due to ``idle_timeout``
+
+The certificate statistics of on-demand certificates, such as
+``ssl.certificate.<cert_name>.selected``, are also in this namespace.
 
 .. note::
 

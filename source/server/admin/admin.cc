@@ -29,6 +29,7 @@
 #include "source/common/http/conn_manager_utility.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/http/headers.h"
+#include "source/common/http/utility.h"
 #include "source/common/listener_manager/listener_impl.h"
 #include "source/common/memory/utils.h"
 #include "source/common/network/listen_socket_impl.h"
@@ -107,7 +108,7 @@ Http::HeaderValidatorFactoryPtr createHeaderValidatorFactory(
 } // namespace
 
 AdminImpl::AdminImpl(const std::string& profile_path, Server::Instance& server,
-                     bool ignore_global_conn_limit)
+                     bool ignore_global_conn_limit, uint32_t per_connection_buffer_limit_bytes)
     : server_(server), listener_info_(std::make_shared<ListenerInfoImpl>(
                            envoy::config::listener::v3::Listener::MODIFY_ONLY)),
       factory_context_(server, listener_info_),
@@ -240,20 +241,25 @@ AdminImpl::AdminImpl(const std::string& profile_path, Server::Instance& server,
           makeHandler("/ready", "print server state, return 200 if LIVE, otherwise return 503",
                       MAKE_ADMIN_HANDLER(server_info_handler_.handlerReady), false, false),
           stats_handler_.statsHandler(false /* not active mode */),
-          makeHandler("/stats/prometheus", "print server stats in prometheus format",
-                      MAKE_ADMIN_HANDLER(stats_handler_.handlerPrometheusStats), false, false,
-                      {{ParamDescriptor::Type::Boolean, "usedonly",
-                        "Only include stats that have been written by system since restart"},
-                       {ParamDescriptor::Type::Boolean, "text_readouts",
-                        "Render text_readouts as new gaugues with value 0 (increases Prometheus "
-                        "data size)"},
-                       {ParamDescriptor::Type::String, "filter",
-                        "Regular expression (Google re2) for filtering stats"},
-                       {ParamDescriptor::Type::Boolean, "invert_filter", "Invert the filter regex"},
-                       {ParamDescriptor::Type::Enum,
-                        "histogram_buckets",
-                        "Histogram bucket display mode",
-                        {"cumulative", "summary"}}}),
+          {"/stats/prometheus",
+           "print server stats in prometheus format",
+           [this](AdminStream& admin_stream) -> Admin::RequestPtr {
+             return stats_handler_.makePrometheusRequest(admin_stream);
+           },
+           false,
+           false,
+           {{ParamDescriptor::Type::Boolean, "usedonly",
+             "Only include stats that have been written by system since restart"},
+            {ParamDescriptor::Type::Boolean, "text_readouts",
+             "Render text_readouts as new gaugues with value 0 (increases Prometheus "
+             "data size)"},
+            {ParamDescriptor::Type::String, "filter",
+             "Regular expression (Google re2) for filtering stats"},
+            {ParamDescriptor::Type::Boolean, "invert_filter", "Invert the filter regex"},
+            {ParamDescriptor::Type::Enum,
+             "histogram_buckets",
+             "Histogram bucket display mode",
+             {"cumulative", "summary"}}}},
           makeHandler("/stats/recentlookups", "Show recent stat-name lookups",
                       MAKE_ADMIN_HANDLER(stats_handler_.handlerStatsRecentLookups), false, false),
           makeHandler("/stats/recentlookups/clear", "clear list of stat-name lookups and counter",
@@ -277,7 +283,8 @@ AdminImpl::AdminImpl(const std::string& profile_path, Server::Instance& server,
                       "Adds or modifies runtime values as passed in query parameters. To delete a "
                       "previously added key, use an empty string as the value. Note that deletion "
                       "only applies to overrides added via this endpoint; values loaded from disk "
-                      "can be modified via override but not deleted. E.g. "
+                      "can be modified via override but not deleted. Requests that set or delete "
+                      "restart features are rejected with 400 Bad Request. E.g. "
                       "?key1=value1&key2=value2...",
                       MAKE_ADMIN_HANDLER(runtime_handler_.handlerRuntimeModify), false, true),
           makeHandler("/reopen_logs", "reopen access logs",
@@ -287,6 +294,7 @@ AdminImpl::AdminImpl(const std::string& profile_path, Server::Instance& server,
       admin_filter_chain_(std::make_shared<AdminFilterChain>()),
       local_reply_(LocalReply::Factory::createDefault()),
       ignore_global_conn_limit_(ignore_global_conn_limit),
+      per_connection_buffer_limit_bytes_(per_connection_buffer_limit_bytes),
       header_validator_factory_(createHeaderValidatorFactory(server.serverFactoryContext())) {
 #ifndef NDEBUG
   // Verify that no duplicate handlers exist.
@@ -301,12 +309,19 @@ Http::ServerConnectionPtr AdminImpl::createCodec(Network::Connection& connection
                                                  const Buffer::Instance& data,
                                                  Http::ServerConnectionCallbacks& callbacks,
                                                  Server::OverloadManager& overload_manager) {
+  envoy::config::core::v3::Http2ProtocolOptions http2_options;
+  if (per_connection_buffer_limit_bytes_ > 0) {
+    // The HTTP/2 stream window bounds the per-stream buffers, so keep it near the buffer limit
+    // rather than the 16 MiB default.
+    using ::Envoy::Http2::Utility::OptionsLimits;
+    http2_options.mutable_initial_stream_window_size()->set_value(std::clamp(
+        per_connection_buffer_limit_bytes_, OptionsLimits::MIN_INITIAL_STREAM_WINDOW_SIZE,
+        OptionsLimits::DEFAULT_INITIAL_STREAM_WINDOW_SIZE));
+  }
   return Http::ConnectionManagerUtility::autoCreateCodec(
       connection, data, callbacks, *server_.stats().rootScope(), server_.api().randomGenerator(),
       http1_codec_stats_, http2_codec_stats_, Http::Http1Settings(),
-      ::Envoy::Http2::Utility::initializeAndValidateOptions(
-          envoy::config::core::v3::Http2ProtocolOptions())
-          .value(),
+      ::Envoy::Http2::Utility::initializeAndValidateOptions(http2_options).value(),
       maxRequestHeadersKb(), maxRequestHeadersCount(), headersWithUnderscoresAction(),
       overload_manager, server_.runtime());
 }

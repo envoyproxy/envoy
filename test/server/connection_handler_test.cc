@@ -17,6 +17,7 @@
 #include "source/common/listener_manager/connection_handler_impl.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/connection_balancer_impl.h"
+#include "source/common/network/hot_restart_drain_tracker.h"
 #include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/network/raw_buffer_socket.h"
 #include "source/common/network/udp_listener_impl.h"
@@ -123,6 +124,11 @@ public:
           : config_(config) {}
 
       // Network::UdpListenerConfig
+      std::shared_ptr<Network::HotRestartDrainTracker> hotRestartDrainTracker() override {
+        return hot_restart_drain_tracker_;
+      }
+      const std::shared_ptr<Network::HotRestartDrainTracker> hot_restart_drain_tracker_ =
+          std::make_shared<Network::HotRestartDrainTrackerImpl>();
       Network::ActiveUdpListenerFactory& listenerFactory() override { return *listener_factory_; }
       Network::UdpPacketWriterFactory& packetWriterFactory() override { return *writer_factory_; }
       Network::UdpListenerWorkerRouter&
@@ -2013,9 +2019,8 @@ TEST_F(ConnectionHandlerTest, ListenerFilterTimeout) {
       });
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   Network::MockIoHandle io_handle;
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle)).RetiresOnSaturation();
+  ON_CALL(*accepted_socket, ioHandle()).WillByDefault(ReturnRef(io_handle));
   EXPECT_CALL(io_handle, isOpen()).WillOnce(Return(true));
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle)).RetiresOnSaturation();
   EXPECT_CALL(io_handle,
               createFileEvent_(_, _, Event::PlatformDefaultTriggerType,
                                Event::FileReadyType::Read | Event::FileReadyType::Closed));
@@ -2067,8 +2072,7 @@ TEST_F(ConnectionHandlerTest, ContinueOnListenerFilterTimeout) {
       });
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
   Network::IoSocketHandleImpl io_handle{42};
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle)).RetiresOnSaturation();
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle)).RetiresOnSaturation();
+  ON_CALL(*accepted_socket, ioHandle()).WillByDefault(ReturnRef(io_handle));
   Event::FileEvent* file_event = new NiceMock<Event::MockFileEvent>();
   EXPECT_CALL(dispatcher_, createFileEvent_(_, _, _, _)).WillOnce(Return(file_event));
 
@@ -2125,9 +2129,8 @@ TEST_F(ConnectionHandlerTest, ListenerFilterTimeoutResetOnSuccess) {
         return Network::FilterStatus::StopIteration;
       });
   Network::MockIoHandle io_handle;
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle));
+  ON_CALL(*accepted_socket, ioHandle()).WillByDefault(ReturnRef(io_handle));
   EXPECT_CALL(io_handle, isOpen()).WillOnce(Return(true));
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle));
 
   Event::FileReadyCb file_event_callback;
   EXPECT_CALL(io_handle,
@@ -2187,9 +2190,8 @@ TEST_F(ConnectionHandlerTest, ListenerFilterDisabledTimeout) {
       });
   Network::MockIoHandle io_handle;
   Network::MockConnectionSocket* accepted_socket = new NiceMock<Network::MockConnectionSocket>();
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle)).RetiresOnSaturation();
+  ON_CALL(*accepted_socket, ioHandle()).WillByDefault(ReturnRef(io_handle));
   EXPECT_CALL(io_handle, isOpen()).WillOnce(Return(true));
-  EXPECT_CALL(*accepted_socket, ioHandle()).WillOnce(ReturnRef(io_handle)).RetiresOnSaturation();
   EXPECT_CALL(io_handle,
               createFileEvent_(_, _, Event::PlatformDefaultTriggerType,
                                Event::FileReadyType::Read | Event::FileReadyType::Closed));
@@ -2266,6 +2268,8 @@ TEST_F(ConnectionHandlerTest, UdpListenerNoFilter) {
       });
 
   handler_->addListener(std::nullopt, *test_listener, runtime_, random_);
+  // A UDP listener does not count its connections by filter chain, so it reports one.
+  EXPECT_EQ(1UL, handler_->numConnectionsOnFilterChains(1, {}));
 
   // Make sure these calls don't crash.
   Network::UdpRecvData data;
@@ -2629,12 +2633,18 @@ TEST_F(ConnectionHandlerTest, TcpListenerRemoveFilterChainsOfStoppedAddresses) {
 
   EXPECT_CALL(*listener2, onDestroy());
   handler_->stopListenerAddresses(*test_listener, {address2});
+  // The connection of the stopped address counts for its filter chain.
+  EXPECT_EQ(1UL, handler_->numConnectionsOnFilterChains(1, {filter_chain_.get()}));
+  EXPECT_EQ(1UL, handler_->numConnectionsOnFilterChains(1, {filter_chain_.get(), nullptr}));
+  EXPECT_EQ(0UL, handler_->numConnectionsOnFilterChains(1, {}));
+  EXPECT_EQ(0UL, handler_->numConnectionsOnFilterChains(2, {filter_chain_.get()}));
 
   EXPECT_CALL(*access_log_, log(_, _));
   const std::list<const Network::FilterChain*> filter_chains{filter_chain_.get()};
   handler_->removeFilterChains(1, filter_chains, []() {});
   dispatcher_.clearDeferredDeleteList();
   EXPECT_EQ(0UL, handler_->numConnections());
+  EXPECT_EQ(0UL, handler_->numConnectionsOnFilterChains(1, {filter_chain_.get()}));
 
   // Removing a listener also removes the listeners of its stopped addresses.
   EXPECT_CALL(*listener1, onDestroy());
@@ -2969,6 +2979,7 @@ TEST_F(ConnectionHandlerTest, TcpListenerRemoveFilterChain) {
   EXPECT_EQ(1UL, TestUtility::findGauge(stats_store_, "downstream_cx_active")->value());
   EXPECT_EQ(1UL, TestUtility::findCounter(stats_store_, "test.downstream_cx_total")->value());
   EXPECT_EQ(1UL, TestUtility::findGauge(stats_store_, "test.downstream_cx_active")->value());
+  EXPECT_EQ(1UL, handler_->numConnectionsOnFilterChains(listener_tag, {filter_chain_.get()}));
 
   const std::list<const Network::FilterChain*> filter_chains{filter_chain_.get()};
 

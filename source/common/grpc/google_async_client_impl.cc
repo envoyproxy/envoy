@@ -502,6 +502,12 @@ GoogleAsyncRequestImpl::GoogleAsyncRequestImpl(
   current_span_->setTag(Tracing::Tags::get().UpstreamCluster, parent.stat_prefix_);
   current_span_->setTag(Tracing::Tags::get().UpstreamAddress, parent.target_uri_);
   current_span_->setTag(Tracing::Tags::get().Component, Tracing::Tags::get().Proxy);
+  // The base stream applies ``sampled_`` to its own span, which this span replaces. Only an
+  // explicit opt-out is applied, as ``sampled_`` defaults to true and must not override the
+  // sampling decision of the parent for existing callers.
+  if (options.sampled_.has_value() && !options.sampled_.value()) {
+    current_span_->setSampled(false);
+  }
 }
 
 void GoogleAsyncRequestImpl::initialize(bool buffer_body_for_retry) {

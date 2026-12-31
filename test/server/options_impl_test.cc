@@ -109,6 +109,7 @@ TEST_F(OptionsImplTest, AllOptions) {
       "--file-flush-interval-msec 9000 "
       "--skip-hot-restart-on-no-parent "
       "--skip-hot-restart-parent-stats "
+      "--terminate-drained-parent "
       "--drain-time-s 60 --log-format [%v] --parent-shutdown-time-s 90 "
       "--log-path "
       "/foo/bar "
@@ -129,6 +130,7 @@ TEST_F(OptionsImplTest, AllOptions) {
   EXPECT_TRUE(options->logFormatSet());
   EXPECT_TRUE(options->skipHotRestartParentStats());
   EXPECT_TRUE(options->skipHotRestartOnNoParent());
+  EXPECT_TRUE(options->terminateDrainedParent());
   EXPECT_EQ("/foo/bar", options->logPath());
   EXPECT_EQ(false, options->enableFineGrainLogging());
   EXPECT_EQ("cluster", options->serviceClusterName());
@@ -154,6 +156,42 @@ TEST_F(OptionsImplTest, AllOptions) {
   // Tested separately because it's mutually exclusive with --component-log-level.
   options = createOptionsImpl("envoy --enable-fine-grain-logging");
   EXPECT_EQ(true, options->enableFineGrainLogging());
+}
+
+TEST_F(OptionsImplTest, FileBufferMaxSize) {
+  std::unique_ptr<OptionsImpl> options = createOptionsImpl("envoy --file-buffer-max-size-kb 128");
+  EXPECT_EQ(128U, options->fileBufferMaxSizeKB());
+  EXPECT_EQ(128U, options->toCommandLineOptions()->file_buffer_max_size());
+
+  options = createOptionsImpl("envoy --file-flush-min-size-kb 16 --file-buffer-max-size-kb 32");
+  EXPECT_EQ(16U, options->fileFlushMinSizeKB());
+  EXPECT_EQ(32U, options->fileBufferMaxSizeKB());
+  EXPECT_EQ(32U, options->toCommandLineOptions()->file_buffer_max_size());
+
+  options = createOptionsImpl("envoy --file-flush-min-size-kb 128 --file-buffer-max-size-kb 0");
+  EXPECT_EQ(0U, options->fileBufferMaxSizeKB());
+}
+
+TEST_F(OptionsImplTest, FileBufferMaxSizeNotGreaterThanFlushMinSize) {
+  // Default --file-flush-min-size-kb is 64.
+  EXPECT_THROW_WITH_REGEX(createOptionsImpl("envoy --file-buffer-max-size-kb 64"),
+                          MalformedArgvException,
+                          "--file-buffer-max-size-kb \\(64\\) must be 0 \\(unlimited\\) or greater "
+                          "than --file-flush-min-size-kb \\(64\\)");
+  EXPECT_THROW_WITH_REGEX(createOptionsImpl("envoy --file-buffer-max-size-kb 63"),
+                          MalformedArgvException,
+                          "--file-buffer-max-size-kb \\(63\\) must be 0 \\(unlimited\\) or greater "
+                          "than --file-flush-min-size-kb \\(64\\)");
+  EXPECT_THROW_WITH_REGEX(
+      createOptionsImpl("envoy --file-flush-min-size-kb 128 --file-buffer-max-size-kb 128"),
+      MalformedArgvException,
+      "--file-buffer-max-size-kb \\(128\\) must be 0 \\(unlimited\\) or greater than "
+      "--file-flush-min-size-kb \\(128\\)");
+  EXPECT_THROW_WITH_REGEX(
+      createOptionsImpl("envoy --file-flush-min-size-kb 128 --file-buffer-max-size-kb 100"),
+      MalformedArgvException,
+      "--file-buffer-max-size-kb \\(100\\) must be 0 \\(unlimited\\) or greater than "
+      "--file-flush-min-size-kb \\(128\\)");
 }
 
 // Either variants of allow-unknown-[static-]-fields works.
@@ -202,6 +240,7 @@ TEST_F(OptionsImplTest, SetAll) {
   options->setRestartEpoch(44);
   options->setFileFlushIntervalMsec(std::chrono::milliseconds(45));
   options->setFileFlushMinSizeKB(128);
+  options->setFileBufferMaxSizeKB(256);
   options->setMode(Server::Mode::Validate);
   options->setServiceClusterName("cluster_foo");
   options->setServiceNodeName("node_foo");
@@ -236,6 +275,7 @@ TEST_F(OptionsImplTest, SetAll) {
   EXPECT_EQ(44, options->restartEpoch());
   EXPECT_EQ(std::chrono::milliseconds(45), options->fileFlushIntervalMsec());
   EXPECT_EQ(128U, options->fileFlushMinSizeKB());
+  EXPECT_EQ(256U, options->fileBufferMaxSizeKB());
   EXPECT_EQ(Server::Mode::Validate, options->mode());
   EXPECT_EQ("cluster_foo", options->serviceClusterName());
   EXPECT_EQ("node_foo", options->serviceNodeName());
@@ -269,6 +309,8 @@ TEST_F(OptionsImplTest, SetAll) {
   EXPECT_EQ(options->restartEpoch(), command_line_options->restart_epoch());
   EXPECT_EQ(options->fileFlushIntervalMsec().count() / 1000,
             command_line_options->file_flush_interval().seconds());
+  EXPECT_EQ(options->fileFlushMinSizeKB(), command_line_options->file_flush_min_size());
+  EXPECT_EQ(options->fileBufferMaxSizeKB(), command_line_options->file_buffer_max_size());
   EXPECT_EQ(envoy::admin::v3::CommandLineOptions::Validate, command_line_options->mode());
   EXPECT_EQ(options->serviceClusterName(), command_line_options->service_cluster());
   EXPECT_EQ(options->serviceNodeName(), command_line_options->service_node());
@@ -297,9 +339,12 @@ TEST_F(OptionsImplTest, DefaultParams) {
   EXPECT_EQ(0U, options->statsTags().size());
   EXPECT_FALSE(options->hotRestartDisabled());
   EXPECT_FALSE(options->cpusetThreadsEnabled());
+  EXPECT_EQ(0U, options->fileBufferMaxSizeKB());
 
   // Validate that CommandLineOptions is constructed correctly with default params.
   Server::CommandLineOptionsPtr command_line_options = options->toCommandLineOptions();
+  EXPECT_EQ(64U, command_line_options->file_flush_min_size());
+  EXPECT_EQ(0U, command_line_options->file_buffer_max_size());
 
   EXPECT_EQ(600, command_line_options->drain_time().seconds());
   EXPECT_EQ(900, command_line_options->parent_shutdown_time().seconds());
@@ -559,6 +604,7 @@ TEST_F(OptionsImplTest, SkipHotRestartDefaults) {
   std::unique_ptr<OptionsImpl> options = createOptionsImpl({"envoy", "-c", "hello"});
   EXPECT_FALSE(options->skipHotRestartOnNoParent());
   EXPECT_FALSE(options->skipHotRestartParentStats());
+  EXPECT_FALSE(options->terminateDrainedParent());
 }
 
 TEST_F(OptionsImplTest, LogStacktraceSingleEntryDefault) {

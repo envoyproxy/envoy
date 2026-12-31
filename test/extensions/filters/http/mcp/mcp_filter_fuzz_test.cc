@@ -127,7 +127,7 @@ void verifyAcceptedNewSpecRequest(const McpFilterConfig& config,
   const std::string& method_value = method->get_ref<const std::string&>();
   FUZZ_ASSERT(firstHeaderValue(headers, McpConstants::MCP_METHOD_HEADER) == method_value);
 
-  const std::string name_path = config.parserConfig().getNameAttributePath(method_value);
+  const absl::string_view name_path = config.parserConfig().getNameAttributePath(method_value);
   if (!name_path.empty()) {
     const nlohmann::json* name = findJsonPath(json, absl::StrSplit(name_path, '.'));
     const std::optional<absl::string_view> name_header =

@@ -18,7 +18,9 @@
 #include "envoy/thread_local/thread_local.h"
 
 #include "source/common/access_log/access_log_impl.h"
+#include "source/extensions/bootstrap/reverse_tunnel/common/handshake_initiator.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
+#include "source/extensions/bootstrap/reverse_tunnel/http1/http1_handshake_initiator.h"
 #include "source/server/generic_factory_context.h"
 
 #include "absl/container/flat_hash_map.h"
@@ -44,13 +46,6 @@ struct AttachedTunnelsRequest {
 };
 using AttachedTunnelsRequestSharedPtr = std::shared_ptr<AttachedTunnelsRequest>;
 
-struct HandshakeHeader {
-  Http::LowerCaseString key;
-  envoy::config::core::v3::HeaderValueOption::HeaderAppendAction append_action;
-  Formatter::FormatterPtr value_formatter;
-};
-using HandshakeHeadersConstSharedPtr = std::shared_ptr<const std::vector<HandshakeHeader>>;
-
 /**
  * Bootstrap extension for ReverseTunnelInitiator.
  */
@@ -58,6 +53,7 @@ class ReverseTunnelInitiatorExtension : public Server::BootstrapExtension,
                                         public Logger::Loggable<Logger::Id::connection> {
   // Friend class for testing
   friend class ReverseTunnelInitiatorExtensionTest;
+  friend class ReverseTunnelInitiatorExtensionPeer;
 
 public:
   ReverseTunnelInitiatorExtension(
@@ -128,6 +124,9 @@ public:
    */
   Random::RandomGenerator& randomGenerator() const { return context_.api().randomGenerator(); }
 
+  // Used to access upstream clusters.
+  Upstream::ClusterManager& clusterManager() const { return context_.clusterManager(); }
+
   /**
    * @return the configured upper bound on the per-host reconnect backoff, in milliseconds.
    */
@@ -144,28 +143,11 @@ public:
   uint64_t handshakeTimeoutMs() const { return handshake_timeout_ms_; }
 
   /**
-   * @return reference to the configured HTTP handshake request path.
+   * @return the factory creating per-connection initiator handshakes. Never null.
    */
-  const std::string& handshakeRequestPath() const { return handshake_request_path_; }
-
-  /**
-   * @return reference to the additional headers to include in the handshake request.
-   */
-  const std::vector<envoy::config::core::v3::HeaderValueOption>&
-  handshakeAdditionalHeaders() const {
-    return additional_headers_;
+  const std::shared_ptr<const InitiatorHandshakeConfigurator>& handshakeConfigurator() const {
+    return handshake_configurator_;
   }
-
-  /**
-   * @return whether the handshake is negotiated as an HTTP/1.1 Upgrade exchange.
-   */
-  bool handshakeUsesHttpUpgrade() const { return use_http_upgrade_; }
-
-  /**
-   * @return handshake headers (key + append action + value formatter), or nullptr if no
-   * handshake config is set.
-   */
-  const HandshakeHeadersConstSharedPtr& handshakeHeaders() const { return handshake_headers_; }
 
   /**
    * @return reference to the configured access loggers for reverse tunnel lifecycle events.
@@ -191,7 +173,7 @@ public:
   void emitAccessLog(TimeSource& time_source, const std::string& event, const std::string& node_id,
                      const std::string& cluster_id, const std::string& tenant_id,
                      const std::string& upstream_cluster, const std::string& host_address,
-                     const std::string& connection_key, const std::string& worker_id,
+                     absl::string_view connection_key, const std::string& worker_id,
                      const std::string& connection_id, const std::string& error_message);
 
   /**
@@ -227,6 +209,13 @@ public:
   }
 
 private:
+  // Resolves the ``custom_handshake`` extension into a configurator. Throws on an unknown
+  // extension; returns an error when ``http_handshake`` is also set or the extension rejects its
+  // config.
+  absl::StatusOr<InitiatorHandshakeConfiguratorConstSharedPtr> createCustomHandshakeConfigurator(
+      const envoy::extensions::bootstrap::reverse_tunnel::downstream_socket_interface::v3::
+          DownstreamReverseConnectionSocketInterface& config);
+
   Server::Configuration::ServerFactoryContext& context_;
   // Captured in onServerInitialized() to reach hotRestart(); not owned. Null until then.
   Server::Instance* server_{nullptr};
@@ -238,10 +227,12 @@ private:
   uint64_t max_reconnect_backoff_ms_{};
   uint64_t maintain_interval_ms_{};
   uint64_t handshake_timeout_ms_{};
-  std::string handshake_request_path_;
   std::vector<envoy::config::core::v3::HeaderValueOption> additional_headers_;
-  bool use_http_upgrade_{false};
-  HandshakeHeadersConstSharedPtr handshake_headers_;
+  // Formatted handshake headers, shared with the HTTP/1 handshake factory and published in
+  // onServerInitialized().
+  const Http1HandshakeHeadersSharedPtr handshake_headers_{
+      std::make_shared<Http1HandshakeHeaders>()};
+  std::shared_ptr<const InitiatorHandshakeConfigurator> handshake_configurator_;
   AccessLog::InstanceSharedPtrVector access_logs_;
 
   // Makes a histogram with the given name and stats store.
@@ -268,7 +259,9 @@ public:
  * Thread local storage for ReverseTunnelInitiator.
  * Stores the thread-local dispatcher and stats scope for each worker thread.
  */
-class DownstreamSocketThreadLocal : public ThreadLocal::ThreadLocalObject {
+class DownstreamSocketThreadLocal
+    : public ThreadLocal::ThreadLocalObject,
+      public std::enable_shared_from_this<DownstreamSocketThreadLocal> {
 public:
   DownstreamSocketThreadLocal(Event::Dispatcher& dispatcher, Stats::Scope& scope)
       : dispatcher_(dispatcher), scope_(scope) {}

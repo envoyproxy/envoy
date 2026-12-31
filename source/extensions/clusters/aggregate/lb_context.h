@@ -65,6 +65,9 @@ public:
   Network::TransportSocketOptionsConstSharedPtr upstreamTransportSocketOptions() const override {
     return context_->upstreamTransportSocketOptions();
   }
+  void onAsyncHostSelection(Upstream::HostConstSharedPtr&& host, std::string&& details) override {
+    context_->onAsyncHostSelection(std::move(host), std::move(details));
+  }
   void setHeadersModifier(std::function<void(Http::ResponseHeaderMap&)> modifier) override {
     context_->setHeadersModifier(std::move(modifier));
   }

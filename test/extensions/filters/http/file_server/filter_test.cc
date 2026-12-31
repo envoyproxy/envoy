@@ -152,6 +152,44 @@ TEST_F(FileServerFilterTest, StillMatchesPathIfPercentEncodingUsed) {
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, true));
 }
 
+TEST_F(FileServerFilterTest, BadRequestIfPercentDecodingAddsPathDelimiter) {
+  for (const char* path : {
+           "/path1%2Ffoo",
+           "/path1%2ffoo",
+           "/path1/foo%2Fbar",
+           "/path1/foo%5Cbar",
+           "/path1/foo%5cbar",
+           "/path1/foo%3F.txt",
+           "/path1/foo%00.txt",
+       }) {
+    SCOPED_TRACE(path);
+    auto filter = testFilter();
+    Http::TestRequestHeaderMapImpl request_headers{
+        {":path", path},
+        {":method", "GET"},
+        {":host", "test.host"},
+        {":scheme", "https"},
+    };
+    EXPECT_CALL(*mock_async_file_manager_, stat).Times(0);
+    EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::BadRequest, _, _, _,
+                                                   "file_server_rejected_encoded_path_delimiter"));
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter->decodeHeaders(request_headers, true));
+  }
+}
+
+TEST_F(FileServerFilterTest, PercentEncodedDelimitersInQueryAreIgnored) {
+  auto filter = testFilter();
+  Http::TestRequestHeaderMapImpl request_headers{
+      {":path", "/path1/foo?a=%2F%5C%3F%00"},
+      {":method", "GET"},
+      {":host", "test.host"},
+      {":scheme", "https"},
+  };
+  EXPECT_CALL(*mock_async_file_manager_, stat(_, "fs1/foo", _));
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, true));
+}
+
 TEST_F(FileServerFilterTest, MethodNotAllowedIfMatchedPathAndUnsupportedMethod) {
   auto filter = testFilter();
   Http::TestRequestHeaderMapImpl request_headers{

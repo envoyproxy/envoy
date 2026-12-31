@@ -1,5 +1,6 @@
 #include "source/common/stats/tag_producer_impl.h"
 
+#include <algorithm>
 #include <string>
 
 #include "envoy/common/exception.h"
@@ -27,9 +28,18 @@ TagProducerImpl::TagProducerImpl(const envoy::config::metrics::v3::StatsConfig& 
   reserveResources(config);
   creation_status = addDefaultExtractors(config);
 
+  // Fixed tags are not extracted into every stat. They are kept as fixed tags of the store and
+  // added by the exporters (sinks and admin endpoints) to every metric they emit. The first fixed
+  // tag of a given name wins, so a repeated CLI tag is dropped and a CLI tag takes precedence over
+  // a bootstrap fixed tag with the same name.
+  const auto add_fixed_tag = [this](const std::string& name, const std::string& value) {
+    if (std::none_of(fixed_tags_.begin(), fixed_tags_.end(),
+                     [&name](const Tag& tag) { return tag.name_ == name; })) {
+      fixed_tags_.push_back(Tag{name, value});
+    }
+  };
   for (const auto& cli_tag : cli_tags) {
-    addExtractor(std::make_unique<TagExtractorFixedImpl>(cli_tag.name_, cli_tag.value_));
-    fixed_tags_.push_back(cli_tag);
+    add_fixed_tag(cli_tag.name_, cli_tag.value_);
   }
 
   for (const auto& tag_specifier : config.stats_tags()) {
@@ -57,8 +67,7 @@ TagProducerImpl::TagProducerImpl(const envoy::config::metrics::v3::StatsConfig& 
       }
     } else if (tag_specifier.tag_value_case() ==
                envoy::config::metrics::v3::TagSpecifier::TagValueCase::kFixedValue) {
-      addExtractor(std::make_unique<TagExtractorFixedImpl>(name, tag_specifier.fixed_value()));
-      fixed_tags_.push_back(Tag{name, tag_specifier.fixed_value()});
+      add_fixed_tag(name, tag_specifier.fixed_value());
     }
   }
 }

@@ -953,6 +953,8 @@ bool UdpProxyFilter::ActiveSession::setClusterInfo() {
     return false;
   }
 
+  udp_session_info_.setUpstreamClusterInfo(cluster_->cluster_info_);
+
   if (!cluster_->cluster_info_->resourceManager(Upstream::ResourcePriority::Default)
            .connections()
            .canCreate()) {
@@ -1087,7 +1089,7 @@ void TunnelingConnectionPoolImpl::newStream(HttpStreamCallbacks& callbacks) {
   Tcp::ConnectionPool::Cancellable* handle =
       conn_pool_data_.value().newStream(upstream_->responseDecoder(), *this,
                                         {/*can_send_early_data_=*/false,
-                                         /*can_use_http3_=*/false});
+                                         /*can_use_http3_=*/true});
 
   if (handle != nullptr) {
     upstream_handle_ = handle;
@@ -1216,6 +1218,8 @@ void UdpProxyFilter::TunnelingActiveSession::onStreamFailure(
   switch (reason) {
   case ConnectionPool::PoolFailureReason::Overflow:
   case ConnectionPool::PoolFailureReason::LocalConnectionFailure:
+  // A pending timeout does not show that the host failed, so it does not charge the host.
+  case ConnectionPool::PoolFailureReason::PendingTimeout:
     onUpstreamEvent(Network::ConnectionEvent::LocalClose);
     break;
   case ConnectionPool::PoolFailureReason::Timeout:

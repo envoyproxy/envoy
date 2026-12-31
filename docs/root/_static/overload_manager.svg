@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 520" font-family="Arial, Helvetica, sans-serif" font-size="16" text-anchor="middle">
+  <title>Overload manager: from resource monitors on the main thread to actions on the workers</title>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto">
+      <path d="M0 0L10 5L0 10z" fill="#434343"/>
+    </marker>
+  </defs>
+
+  <!-- So that the labels can be read in the dark theme too -->
+  <rect width="880" height="520" rx="16" fill="#fff"/>
+
+  <!-- Threads -->
+  <g stroke="#757575">
+    <rect x="10" y="10" width="860" height="280" rx="16" fill="#f3f3f3"/>
+    <rect x="26" y="366" width="844" height="144" rx="16" fill="#fff2cc"/>
+    <rect x="18" y="358" width="844" height="144" rx="16" fill="#fff2cc"/>
+    <rect x="10" y="350" width="844" height="144" rx="16" fill="#fff2cc"/>
+  </g>
+  <g font-size="18" font-weight="bold" text-anchor="start">
+    <text x="30" y="40">Main thread</text>
+    <text x="30" y="380">Worker threads</text>
+  </g>
+
+  <!-- Boxes -->
+  <g stroke="#434343">
+    <rect x="30" y="60" width="190" height="70" rx="6" fill="#cfe2f3"/>
+    <rect x="310" y="60" width="230" height="70" rx="6" fill="#cfe2f3"/>
+    <rect x="310" y="200" width="230" height="70" rx="6" fill="#d9ead3"/>
+    <rect x="600" y="200" width="230" height="70" rx="6" fill="#d9ead3"/>
+    <rect x="310" y="390" width="230" height="80" rx="6" fill="#d9ead3"/>
+    <rect x="600" y="390" width="230" height="80" rx="6" fill="#d9ead3"/>
+  </g>
+  <g font-weight="bold">
+    <text x="125" y="90">Resource monitors</text>
+    <text x="425" y="90">Triggers</text>
+    <text x="425" y="230">Overload actions</text>
+    <text x="715" y="230">Load shed points</text>
+    <text x="425" y="420">Act on the state</text>
+    <text x="715" y="420">Shed load, or not</text>
+  </g>
+  <g font-size="14">
+    <text x="125" y="111">such as heap or CPU</text>
+    <text x="425" y="111">compare it with thresholds</text>
+    <text x="425" y="251">highest state of their triggers</text>
+    <text x="715" y="251">highest state of their triggers</text>
+    <text x="425" y="441">such as refuse new requests</text>
+    <text x="425" y="457">or shorten timeouts</text>
+    <text x="715" y="441">such as for each new connection,</text>
+    <text x="715" y="457">with the state as the probability</text>
+  </g>
+
+  <!-- Flow -->
+  <g fill="none" stroke="#434343" stroke-width="1.5" marker-end="url(#arrow)">
+    <path d="M220 95H308"/>
+    <path d="M425 130V198"/>
+    <path d="M540 95H715V198"/>
+    <path d="M425 270V388"/>
+    <path d="M715 270V388"/>
+  </g>
+  <g font-size="14">
+    <text x="264" y="72">pressure</text>
+    <text x="264" y="87">0 to 1</text>
+    <text x="435" y="168" text-anchor="start">state, 0 to 1</text>
+    <text x="725" y="168" text-anchor="start">state, 0 to 1</text>
+    <text x="435" y="324" text-anchor="start">sent when it changes</text>
+    <text x="725" y="324" text-anchor="start">read at each decision</text>
+  </g>
+</svg>

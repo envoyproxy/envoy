@@ -1,3 +1,4 @@
+#include "source/common/stats/isolated_store_impl.h"
 #include "source/extensions/filters/listener/original_dst/original_dst.h"
 
 #include "test/extensions/filters/listener/common/fuzz/listener_filter_fuzzer.h"
@@ -17,8 +18,10 @@ DEFINE_PROTO_FUZZER(const test::extensions::filters::listener::FilterFuzzTestCas
     return;
   }
 
+  Stats::IsolatedStoreImpl store;
   auto filter =
-      std::make_unique<OriginalDstFilter>(envoy::config::core::v3::TrafficDirection::UNSPECIFIED);
+      std::make_unique<OriginalDstFilter>(std::make_shared<FilterConfig>(*store.rootScope()),
+                                          envoy::config::core::v3::TrafficDirection::UNSPECIFIED);
   ListenerFilterFuzzer fuzzer;
   fuzzer.fuzz(std::move(filter), input);
 }

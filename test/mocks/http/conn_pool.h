@@ -37,6 +37,7 @@ public:
               (ResponseDecoder & response_decoder, Callbacks& callbacks,
                const Instance::StreamOptions&));
   MOCK_METHOD(bool, maybePreconnect, (float));
+  MOCK_METHOD(OpenIdleConnectionResult, openIdleConnection, (), (override));
   MOCK_METHOD(Upstream::HostDescriptionConstSharedPtr, host, (), (const));
   MOCK_METHOD(absl::string_view, protocolDescription, (), (const));
   MOCK_METHOD(const Network::ConnectionSocket::OptionsSharedPtr&, socketOptions, (), (override));

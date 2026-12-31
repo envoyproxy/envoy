@@ -100,12 +100,12 @@ or runtime key are set).
 
 Example configuration:
 
-.. literalinclude:: _include/redis-fault-injection.yaml
-   :language: yaml
-   :lines: 19-34
-   :linenos:
-   :lineno-start: 19
-   :caption: :download:`redis-fault-injection.yaml <_include/redis-fault-injection.yaml>`
+.. yamlinclude:: _include/redis-fault-injection.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.redis_proxy]
+      typed_config.faults
 
 This creates two faults- an error, applying only to GET commands at 10%, and a delay, applying to all
 commands at 10%. This means that 20% of GET commands will have a fault applied, as discussed earlier.
@@ -192,12 +192,12 @@ DNS lookups on redirections
 
 As noted in the :ref:`architecture overview <arch_overview_redis>`, when Envoy sees a MOVED or ASK response containing a hostname it will not perform a DNS lookup and instead bubble up the error to the client. The following configuration example enables DNS lookups on such responses to avoid the client error and have Envoy itself perform the redirection:
 
-.. literalinclude:: _include/redis-dns-lookups.yaml
-   :language: yaml
-   :lines: 11-23
-   :linenos:
-   :lineno-start: 11
-   :caption: :download:`redis-dns-lookups.yaml <_include/redis-dns-lookups.yaml>`
+.. yamlinclude:: _include/redis-dns-lookups.yaml
+   :path:
+      static_resources.listeners[name=listener_0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.redis_proxy]
+      typed_config
 
 .. _config_network_filters_redis_proxy_upstream_auth:
 
@@ -214,12 +214,8 @@ To use separate credentials for each upstream cluster, then the top-level `crede
 is used to link this credential to individual upstream endpoint in `load_assignment.endpoints.lb_endpoints.endpoint`. The values for the `address` in both
 locations should be the same. Only socket addresses are supported in this mode.
 
-.. literalinclude:: _include/redis-upstream-auth.yaml
-    :language: yaml
-    :lines: 19-73
-    :linenos:
-    :lineno-start: 19
-    :caption: :download:`redis-upstream-auth.yaml <_include/redis-upstream-auth.yaml>`
+.. yamlinclude:: _include/redis-upstream-auth.yaml
+    :path: static_resources.clusters
 
 .. _config_network_filters_redis_proxy_aws_iam:
 
@@ -238,9 +234,7 @@ The `service_name` should be `elasticache` for an Amazon ElastiCache cache in va
 matches the service which is added to the IAM Policy for the associated IAM principal being used to make the connection. For example, `service_name: memorydb` matches
 an AWS IAM Policy containing the Action `memorydb:Connect`, and that policy must be attached to the IAM principal being used by Envoy.
 
-.. literalinclude:: _include/redis-aws-iam-auth.yaml
-   :language: yaml
-   :lines: 8-41
-   :linenos:
-   :lineno-start: 8
-   :caption: :download:`redis-aws-iam-auth.yaml <_include/redis-aws-iam-auth.yaml>`
+.. yamlinclude:: _include/redis-aws-iam-auth.yaml
+   :path: static_resources.clusters[name=redis_cluster]
+   :emphasize:
+      typed_extension_protocol_options."envoy.filters.network.redis_proxy"

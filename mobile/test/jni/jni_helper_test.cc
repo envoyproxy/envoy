@@ -1,6 +1,7 @@
 #include <jni.h>
 
 #include <iostream>
+#include <thread>
 
 #include "library/jni/jni_helper.h"
 
@@ -395,4 +396,29 @@ Java_io_envoyproxy_envoymobile_jni_JniHelperTest_newDirectByteBuffer(JNIEnv* env
   bytes[1] = 2;
   bytes[2] = 3;
   return jni_helper.newDirectByteBuffer(reinterpret_cast<void*>(bytes), sizeof(char) * 3).release();
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_io_envoyproxy_envoymobile_jni_JniHelperTest_detachCurrentThread(JNIEnv*, jclass) {
+  bool detached = false;
+  std::thread thread([&detached]() {
+    JavaVM* java_vm = Envoy::JNI::JniHelper::getJavaVm();
+    JNIEnv* env = nullptr;
+    // A new native thread is not attached to the JVM.
+    if (java_vm->GetEnv(reinterpret_cast<void**>(&env), Envoy::JNI::JniHelper::getVersion()) !=
+        JNI_EDETACHED) {
+      return;
+    }
+    // `getThreadLocalEnv` attaches the current thread.
+    if (Envoy::JNI::JniHelper::getThreadLocalEnv() == nullptr ||
+        java_vm->GetEnv(reinterpret_cast<void**>(&env), Envoy::JNI::JniHelper::getVersion()) !=
+            JNI_OK) {
+      return;
+    }
+    Envoy::JNI::JniHelper::detachCurrentThread();
+    detached = java_vm->GetEnv(reinterpret_cast<void**>(&env),
+                               Envoy::JNI::JniHelper::getVersion()) == JNI_EDETACHED;
+  });
+  thread.join();
+  return detached ? JNI_TRUE : JNI_FALSE;
 }

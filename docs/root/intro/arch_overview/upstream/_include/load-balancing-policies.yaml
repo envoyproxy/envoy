@@ -1,0 +1,20 @@
+static_resources:
+  clusters:
+  - name: example_cluster
+    type: STRICT_DNS
+    connect_timeout: 0.25s
+    load_assignment:
+      cluster_name: example_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: example.com
+                port_value: 80
+    load_balancing_policy:
+      policies:
+      - typed_extension_config:
+          name: envoy.load_balancing_policies.random
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.load_balancing_policies.random.v3.Random

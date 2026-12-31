@@ -57,11 +57,14 @@ public:
    * @param thread_local_slot_allocator slot allocator for installing a
    * thread-local instance of the tracer
    * @param time_source clocks used for calculating HTTP request timeouts
+   * @param service_name_override_tag name of the tag that overrides the service
+   * name of spans created by this tracer, or empty to disable the override
    */
   explicit Tracer(const std::string& collector_cluster, const std::string& collector_reference_host,
                   const datadog::tracing::TracerConfig& config,
                   Upstream::ClusterManager& cluster_manager, Stats::Scope& scope,
-                  ThreadLocal::SlotAllocator& thread_local_slot_allocator, TimeSource& time_source);
+                  ThreadLocal::SlotAllocator& thread_local_slot_allocator, TimeSource& time_source,
+                  const std::string& service_name_override_tag = "");
 
   struct ThreadLocalTracer : public ThreadLocal::ThreadLocalObject {
     /**
@@ -118,6 +121,7 @@ private:
                                              const datadog::tracing::DictReader& reader);
 
   TracerStats tracer_stats_;
+  const std::string service_name_override_tag_;
   ThreadLocal::TypedSlotPtr<ThreadLocalTracer> thread_local_slot_;
 };
 

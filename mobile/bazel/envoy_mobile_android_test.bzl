@@ -63,7 +63,7 @@ def envoy_mobile_android_test(name, srcs, test_class, native_lib_name = "", deps
             test_class = test_class,
             jvm_flags = jvm_flags(native_lib_name),
             exec_properties = exec_properties,
-            **kwargs
+            **kwargs,
         )
     elif _contains_all(srcs, ".kt"):
         kt_android_local_test(
@@ -76,7 +76,7 @@ def envoy_mobile_android_test(name, srcs, test_class, native_lib_name = "", deps
             test_class = test_class,
             jvm_flags = jvm_flags(native_lib_name),
             exec_properties = exec_properties,
-            **kwargs
+            **kwargs,
         )
     else:
         fail("Mixing Java and Kotlin in 'srcs' is not supported.")

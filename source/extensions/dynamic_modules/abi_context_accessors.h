@@ -113,6 +113,17 @@ public:
                                   envoy_dynamic_module_type_module_buffer key,
                                   envoy_dynamic_module_type_envoy_buffer* result);
 
+  // Get a field of the filter state object stored under key, without serializing the object. The
+  // source selects the stream's own filter state or the filter state of the connection used by its
+  // selected upstream attempt. Returns monostate when the source is unknown or has no filter state,
+  // when no object is stored under key, when the object has no field support, or when it has no
+  // value for field.
+  static StreamInfo::FilterState::Object::FieldType
+  getFilterStateField(const StreamInfo::StreamInfo& stream_info,
+                      envoy_dynamic_module_type_filter_state_source source,
+                      envoy_dynamic_module_type_module_buffer key,
+                      envoy_dynamic_module_type_module_buffer field);
+
   // Get the local reply body from the formatting context. Returns false when there is no body.
   static bool getLocalReplyBody(const Formatter::Context& context,
                                 envoy_dynamic_module_type_envoy_buffer* result);

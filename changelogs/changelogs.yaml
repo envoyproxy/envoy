@@ -42,6 +42,8 @@ sections:
     title: Deprecated
 
 areas:
+  a2a:
+    title: a2a
   access_log:
     title: access_log
   admin:
@@ -113,6 +115,8 @@ areas:
 
   fault:
     title: fault
+  file_server:
+    title: file_server
   filter_chain:
     title: filter_chain
   formatter:
@@ -220,6 +224,8 @@ areas:
     title: rds
   redis_proxy:
     title: redis_proxy
+  release:
+    title: release
   resource_monitors:
     title: resource_monitors
   reverse_tunnel:
@@ -280,7 +286,12 @@ areas:
   websocket:
     title: websocket
 
+  xds:
+    title: xds
+
   zipkin:
     title: zipkin
+  zookeeper_proxy:
+    title: zookeeper_proxy
   zstd:
     title: zstd

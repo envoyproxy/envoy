@@ -100,7 +100,8 @@ protected:
         runtime, worker_index, concurrency, dispatcher, parent, std::move(listen_socket),
         listener_config, quic_config, kernel_worker_routing, enabled, quic_stat_names,
         packets_to_read_to_connection_count_ratio, crypto_server_stream_factory,
-        proof_source_factory, std::move(cid_generator), testWorkerSelector, std::nullopt);
+        proof_source_factory, std::move(cid_generator), testWorkerSelector, std::nullopt,
+        cert_compression_);
   }
 };
 
@@ -227,6 +228,7 @@ protected:
     absl::Status creation_status = absl::OkStatus();
     auto factory = std::make_unique<TestActiveQuicListenerFactory>(
         options, /*concurrency=*/1, quic_stat_names_, validation_visitor_, context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms({}, true),
         creation_status);
     EXPECT_OK(creation_status);
     return factory;
@@ -478,6 +480,45 @@ TEST_P(ActiveQuicListenerTest, ReceiveCHLO) {
       static_cast<const EnvoyQuicServerConnection*>(session->connection())->actuallyDeferSend());
 #endif
   readFromClientSockets();
+}
+
+// A hot restart parent's drain check waits for sessions and time-wait state, and keeps the listener
+// from accepting new connections.
+TEST_P(ActiveQuicListenerTest, HotRestartDrainCheckWaitsForSessionsAndTimeWait) {
+  initialize();
+  maybeConfigureMocks(/* connection_count = */ 1);
+  quic::QuicConnectionId connection_id = quic::test::TestConnectionId(1);
+  sendCHLO(connection_id);
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+  const quic::QuicSession* session =
+      quic::test::QuicDispatcherPeer::FindSession(quic_dispatcher_, connection_id);
+  ASSERT_NE(session, nullptr);
+  readFromClientSockets();
+  Network::MockNonDispatchedUdpPacketHandler packet_handler;
+  Network::ExtraShutdownListenerOptions options;
+  options.non_dispatched_udp_packet_handler_ = packet_handler;
+  options.check_hot_restart_drain_ = true;
+  quic_listener_->shutdownListener(options);
+  EXPECT_TRUE(udp_listener_config_.hot_restart_drain_tracker_->hasPendingWork());
+  quic_listener_->resumeListening();
+  EXPECT_FALSE(quic_dispatcher_->accept_new_connections());
+  const_cast<quic::QuicSession*>(session)->connection()->CloseConnection(
+      quic::QUIC_NO_ERROR, "closed by test",
+      quic::ConnectionCloseBehavior::SEND_CONNECTION_CLOSE_PACKET);
+  EXPECT_EQ(0, quic_dispatcher_->NumSessions());
+  EXPECT_FALSE(quic_dispatcher_->isDrained());
+  quic_listener_->shutdownListener(options);
+  EXPECT_TRUE(udp_listener_config_.hot_restart_drain_tracker_->hasPendingWork());
+  simulated_time_system_.advanceTimeAndRun(std::chrono::seconds(300), *dispatcher_,
+                                           Event::Dispatcher::RunType::NonBlock);
+  quic_listener_->shutdownListener(options);
+  EXPECT_TRUE(quic_dispatcher_->isDrained());
+  EXPECT_FALSE(udp_listener_config_.hot_restart_drain_tracker_->hasPendingWork());
+
+  Network::ExtraShutdownListenerOptions stop;
+  stop.stop_udp_reading_ = true;
+  quic_listener_->shutdownListener(stop);
+  EXPECT_FALSE(listen_socket_->isOpen());
 }
 
 TEST_P(ActiveQuicListenerTest, ReceiveCHLODuringHotRestartShouldForwardPacket) {
@@ -762,6 +803,7 @@ protected:
     absl::Status creation_status = absl::OkStatus();
     auto factory = std::make_unique<ActiveQuicListenerFactory>(
         options, /*concurrency=*/1, quic_stat_names_, validation_visitor_, listener_context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms({}, true),
         creation_status);
     EXPECT_OK(creation_status);
     return factory;
@@ -811,9 +853,10 @@ protected:
         options.mutable_connection_id_generator_config()->mutable_typed_config()->PackFrom(
             test::common::config::DummyConfig());
 
-    return std::make_unique<ActiveQuicListenerFactory>(options, concurrency, quic_stat_names_,
-                                                       validation_visitor_, listener_context_,
-                                                       creation_status);
+    return std::make_unique<ActiveQuicListenerFactory>(
+        options, concurrency, quic_stat_names_, validation_visitor_, listener_context_,
+        Extensions::TransportSockets::Tls::CertCompression::enabledAlgorithms({}, true),
+        creation_status);
   }
 
   void makeCidGeneratorFactory(absl::StatusOr<Network::Socket::OptionConstSharedPtr> option) {

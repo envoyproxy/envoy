@@ -9,6 +9,7 @@
 
 #include "source/common/common/assert.h"
 #include "source/common/formatter/substitution_formatter.h"
+#include "source/common/protobuf/utility.h"
 
 #include "absl/strings/str_join.h"
 #include "opentelemetry/proto/common/v1/common.pb.h"
@@ -22,8 +23,9 @@ namespace OpenTelemetry {
 
 OpenTelemetryFormatter::OpenTelemetryFormatter(
     const ::opentelemetry::proto::common::v1::KeyValueList& format_mapping,
-    const std::vector<Formatter::CommandParserPtr>& commands)
-    : kv_list_output_format_(FormatBuilder(commands).toFormatMapValue(format_mapping)) {}
+    const std::vector<Formatter::CommandParserPtr>& commands, uint32_t max_formatted_value_length)
+    : kv_list_output_format_(FormatBuilder(commands).toFormatMapValue(format_mapping)),
+      max_formatted_value_length_(max_formatted_value_length) {}
 
 OpenTelemetryFormatter::OpenTelemetryFormatMapWrapper
 OpenTelemetryFormatter::FormatBuilder::toFormatMapValue(
@@ -94,7 +96,13 @@ OpenTelemetryFormatter::FormatBuilder::toFormatStringValue(const std::string& st
                    return provider->format(context, info).value_or(DefaultUnspecifiedValueString);
                  });
 
-  output.set_string_value(absl::StrJoin(bits, ""));
+  std::string formatted = absl::StrJoin(bits, "");
+  if (max_formatted_value_length_ > 0) {
+    MessageUtil::sanitizeAndTruncateUtf8String(formatted, max_formatted_value_length_);
+  } else {
+    MessageUtil::sanitizeUtf8StringInPlace(formatted);
+  }
+  output.set_string_value(std::move(formatted));
   return output;
 }
 

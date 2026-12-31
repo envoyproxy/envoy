@@ -6,6 +6,7 @@
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/filters/network/dynamic_modules/filter.h"
 
+#include "test/extensions/dynamic_modules/pending_task.h"
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/access_log/mocks.h"
 #include "test/mocks/common.h"
@@ -865,6 +866,49 @@ TEST_P(DynamicModuleNetworkFilterLanguageTest, DynamicMetadata) {
   const auto& typed_metadata = metadata.typed_filter_metadata().at("dynamic_modules.typed");
   EXPECT_EQ("t/x", typed_metadata.type_url());
   EXPECT_EQ(std::string("\x01\x02", 2), typed_metadata.value());
+}
+
+// Each SDK exports the optional drained hook from the modules it builds, so the loader finds it in
+// this test module. A wrong symbol name in the loader or an SDK would leave the pointer null.
+TEST_P(DynamicModuleNetworkFilterLanguageTest, LoaderFindsTheSdkWriteBufferDrainedHook) {
+  auto dynamic_module =
+      newDynamicModule(testSharedObjectPath("network_integration_test", GetParam()), false);
+  ASSERT_TRUE(dynamic_module.ok());
+  // flow_control needs no filter config.
+  auto config = newDynamicModuleNetworkFilterConfig(
+      "flow_control", "", DefaultMetricsNamespace, std::move(dynamic_module.value()),
+      cluster_manager_, *stats_.rootScope(), main_thread_dispatcher_);
+  ASSERT_TRUE(config.ok());
+  EXPECT_NE(nullptr, config.value()->on_network_filter_write_buffer_drained_);
+}
+
+TEST_P(DynamicModuleNetworkFilterLanguageTest, TasksThatNeverRunAreReleased) {
+  if (GetParam() == "rust") {
+    GTEST_SKIP() << "the Rust SDK schedules event ids, which hold nothing";
+  }
+  ON_CALL(worker_thread_dispatcher_, post(testing::_)).WillByDefault([](Event::PostCb) {});
+  ON_CALL(main_thread_dispatcher_, post(testing::_)).WillByDefault([](Event::PostCb) {});
+
+  PendingTaskModule(testSharedObjectPath("network_integration_test", GetParam()))
+      .expectFiltersReleased(
+          GetParam(),
+          [&](DynamicModulePtr module, const std::string& mode) {
+            return newDynamicModuleNetworkFilterConfig(
+                "pending_task", mode, DefaultMetricsNamespace, std::move(module), cluster_manager_,
+                *stats_.rootScope(), main_thread_dispatcher_);
+          },
+          [&](const DynamicModuleNetworkFilterConfigSharedPtr& config, const std::string&) {
+            // A filter stays registered on its connection, so no two filters can share one here.
+            NiceMock<Network::MockConnection> connection;
+            ON_CALL(connection, dispatcher())
+                .WillByDefault(testing::ReturnRef(worker_thread_dispatcher_));
+            NiceMock<Network::MockReadFilterCallbacks> read_callbacks;
+            ON_CALL(read_callbacks, connection()).WillByDefault(testing::ReturnRef(connection));
+            auto filter = std::make_shared<DynamicModuleNetworkFilter>(config);
+            filter->initializeReadFilterCallbacks(read_callbacks);
+            EXPECT_EQ(Network::FilterStatus::StopIteration, filter->onNewConnection());
+            return std::weak_ptr<void>(filter->ensureSchedulerTarget());
+          });
 }
 
 } // namespace NetworkFilters

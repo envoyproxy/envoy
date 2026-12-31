@@ -199,6 +199,11 @@ TEST_F(PluginKeyTest, ConfigDifferencesProduceDistinctKeys) {
   }
   {
     auto other = config;
+    other.mutable_emit_client_span()->set_value(false);
+    EXPECT_NE(base_key, key(other));
+  }
+  {
+    auto other = config;
     other.mutable_reload_config()->mutable_backoff()->mutable_base_interval()->set_seconds(30);
     EXPECT_NE(base_key, key(other));
   }

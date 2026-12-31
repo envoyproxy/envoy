@@ -29,37 +29,12 @@ Example
 
 A sample filter configuration could be:
 
-.. code-block:: yaml
-
-  filters:
-    - name: envoy.filters.network.ext_authz
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.ext_authz.v3.ExtAuthz
-        stat_prefix: ext_authz
-        grpc_service:
-          envoy_grpc:
-            cluster_name: ext-authz
-        include_peer_certificate: true
-        # Optional: Send TLS alert on denial for better client diagnostics.
-        send_tls_alert_on_denial: true
-
-  clusters:
-    - name: ext-authz
-      type: static
-      typed_extension_protocol_options:
-        envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
-          "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
-          explicit_http_config:
-            http2_protocol_options: {}
-      load_assignment:
-        cluster_name: ext-authz
-        endpoints:
-        - lb_endpoints:
-          - endpoint:
-              address:
-                socket_address:
-                  address: 127.0.0.1
-                  port_value: 10003
+.. yamlinclude:: _include/ext-authz-network.yaml
+    :path: static_resources
+    :emphasize:
+       listeners[name=listener_0].filter_chains[0]
+          filters[name=envoy.filters.network.ext_authz]
+       clusters[name=ext-authz]
 
 A sample request body to the specified auth service looks like
 
@@ -172,25 +147,8 @@ TCP proxy filter to delay upstream connection establishment using
 
 Example configuration:
 
-.. code-block:: yaml
-
-  filter_chains:
-  - filters:
-    - name: envoy.filters.network.ext_authz
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.ext_authz.v3.ExtAuthz
-        stat_prefix: ext_authz
-        grpc_service:
-          envoy_grpc:
-            cluster_name: ext-authz
-        include_peer_certificate: true
-    - name: envoy.filters.network.tcp_proxy
-      typed_config:
-        "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
-        stat_prefix: tcp
-        cluster: backend
-        upstream_connect_mode: ON_DOWNSTREAM_DATA
-        max_early_data_bytes: 8192
+.. yamlinclude:: _include/ext-authz-network-tcp-proxy.yaml
+    :path: static_resources.listeners[name=listener_0].filter_chains
 
 In this configuration:
 
@@ -270,20 +228,11 @@ or listener filters to the authorization service for decision making.
 For example, if the proxy protocol listener filter extracts TLV metadata from PROXY protocol headers,
 you can pass that metadata to the authorization service:
 
-.. code-block:: yaml
-
-  filters:
-  - name: envoy.filters.network.ext_authz
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.filters.network.ext_authz.v3.ExtAuthz
-      stat_prefix: ext_authz
-      grpc_service:
-        envoy_grpc:
-          cluster_name: ext-authz
-      metadata_context_namespaces:
-      - envoy.filters.listener.proxy_protocol
-      typed_metadata_context_namespaces:
-      - envoy.filters.listener.proxy_protocol
+.. yamlinclude:: _include/ext-authz-network-metadata-context.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.ext_authz]
 
 The ``metadata_context_namespaces`` field passes untyped metadata as ``protobuf::Struct``, while
 ``typed_metadata_context_namespaces`` passes typed metadata as ``protobuf::Any`` for type-safe

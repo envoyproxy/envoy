@@ -31,6 +31,7 @@
 #include "quiche/quic/core/deterministic_connection_id_generator.h"
 #include "quiche/quic/core/quic_bandwidth.h"
 #include "quiche/quic/test_tools/crypto_test_utils.h"
+#include "quiche/quic/test_tools/quic_connection_peer.h"
 #include "quiche/quic/test_tools/quic_session_peer.h"
 #include "quiche/quic/test_tools/quic_test_utils.h"
 
@@ -217,6 +218,20 @@ public:
     return stream;
   }
 
+#ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
+  // Drives real WebTransport negotiation by delivering the peer SETTINGS a WebTransport-capable
+  // server sends. SupportsWebTransport() also needs H3 datagram support (the client session always
+  // offers it) and, on a client, extended CONNECT, which the peer's SETTINGS turn on. The
+  // WebTransport runtime feature must already be enabled, or the WebTransport setting is ignored.
+  void negotiateWebTransport() {
+    quic::SettingsFrame settings;
+    settings.values[quic::SETTINGS_H3_DATAGRAM] = 1;
+    settings.values[quic::SETTINGS_WEBTRANS_DRAFT00] = 1;
+    settings.values[quic::SETTINGS_ENABLE_CONNECT_PROTOCOL] = 1;
+    EXPECT_TRUE(envoy_quic_session_->OnSettingsFrame(settings, /*wire_order=*/{}));
+  }
+#endif
+
 protected:
   Event::SimulatedTimeSystemHelper time_system_;
   Api::ApiPtr api_;
@@ -271,6 +286,89 @@ TEST_P(EnvoyQuicClientSessionTest, WebTransportNegotiationGatedByRuntimeFlag) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
   EXPECT_TRUE(envoy_quic_session_->WillNegotiateWebTransport());
+}
+
+TEST_P(EnvoyQuicClientSessionTest, ServerInitiatedBidirectionalStreamDroppedWithoutWebTransport) {
+  ASSERT_FALSE(envoy_quic_session_->WillNegotiateWebTransport());
+  // IETF stream 1 is server-initiated bidirectional; GetOrCreateStream() stands in for its first
+  // frame arriving.
+  constexpr quic::QuicStreamId stream_id = 1u;
+  EXPECT_EQ(nullptr, envoy_quic_session_->GetOrCreateStream(stream_id));
+  EXPECT_FALSE(quic::test::QuicSessionPeer::IsStreamCreated(envoy_quic_session_.get(), stream_id));
+  EXPECT_TRUE(quic_connection_->connected());
+}
+
+TEST_P(EnvoyQuicClientSessionTest, ServerInitiatedBidirectionalStreamAcceptedWithWebTransport) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
+
+  constexpr quic::QuicStreamId stream_id = 1u;
+  quic::QuicStream* stream = envoy_quic_session_->GetOrCreateStream(stream_id);
+  ASSERT_NE(nullptr, stream);
+  EXPECT_TRUE(quic::test::QuicSessionPeer::IsStreamCreated(envoy_quic_session_.get(), stream_id));
+  // A QUICHE WebTransport data stream, never an Envoy codec stream.
+  EXPECT_EQ(nullptr, dynamic_cast<EnvoyQuicClientStream*>(stream));
+
+  // The watermark callbacks must skip it.
+  http_connection_->onUnderlyingConnectionAboveWriteBufferHighWatermark();
+  http_connection_->onUnderlyingConnectionBelowWriteBufferLowWatermark();
+}
+
+TEST_P(EnvoyQuicClientSessionTest, ServerInitiatedBidirectionalStreamAcceptedAfterGoAway) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
+  negotiateWebTransport();
+  ASSERT_TRUE(envoy_quic_session_->SupportsWebTransport());
+
+  EXPECT_CALL(http_connection_callbacks_, onGoAway(Http::GoAwayErrorCode::NoError));
+  envoy_quic_session_->OnHttp3GoAway(4u);
+
+  // GOAWAY only limits new requests; the server may still open streams for a live session.
+  constexpr quic::QuicStreamId stream_id = 1u;
+  EXPECT_NE(nullptr, envoy_quic_session_->GetOrCreateStream(stream_id));
+  EXPECT_TRUE(quic::test::QuicSessionPeer::IsStreamCreated(envoy_quic_session_.get(), stream_id));
+}
+
+TEST_P(EnvoyQuicClientSessionTest, ServerInitiatedBidirectionalStreamRejectsHttpHeaders) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
+  negotiateWebTransport();
+  ASSERT_TRUE(envoy_quic_session_->SupportsWebTransport());
+
+  constexpr quic::QuicStreamId stream_id = 1u;
+  ASSERT_NE(nullptr, envoy_quic_session_->GetOrCreateStream(stream_id));
+
+  // Only a WEBTRANSPORT_STREAM frame may start this stream; HEADERS is a protocol violation.
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
+  EXPECT_CALL(*quic_connection_, SendConnectionClosePacket(
+                                     quic::IETF_QUIC_PROTOCOL_VIOLATION, _,
+                                     testing::HasSubstr("server-initiated bidirectional stream")));
+
+  quiche::HttpHeaderBlock response_headers;
+  response_headers[":status"] = "200";
+  envoy_quic_session_->OnStreamFrame(quic::QuicStreamFrame(
+      stream_id, /*fin=*/false, /*offset=*/0, spdyHeaderToHttp3StreamPayload(response_headers)));
+  EXPECT_FALSE(quic_connection_->connected());
+}
+
+TEST_P(EnvoyQuicClientSessionTest, ServerInitiatedBidirectionalStreamRejectsHttpBody) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
+  negotiateWebTransport();
+  ASSERT_TRUE(envoy_quic_session_->SupportsWebTransport());
+
+  constexpr quic::QuicStreamId stream_id = 1u;
+  ASSERT_NE(nullptr, envoy_quic_session_->GetOrCreateStream(stream_id));
+
+  // A DATA frame without headers is rejected before any body is surfaced.
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
+  EXPECT_CALL(*quic_connection_,
+              SendConnectionClosePacket(quic::QUIC_HTTP_INVALID_FRAME_SEQUENCE_ON_SPDY_STREAM, _,
+                                        "Unexpected DATA frame received."));
+
+  envoy_quic_session_->OnStreamFrame(quic::QuicStreamFrame(
+      stream_id, /*fin=*/false, /*offset=*/0, bodyToHttp3StreamPayload("not webtransport")));
+  EXPECT_FALSE(quic_connection_->connected());
 }
 #endif
 
@@ -757,6 +855,33 @@ TEST_P(EnvoyQuicClientSessionTest, DisableQpack) {
   EXPECT_EQ(envoy_quic_session_->qpack_maximum_dynamic_table_capacity(), 0);
 }
 
+TEST_P(EnvoyQuicClientSessionTest, KeepAliveDefaultMaxIntervalUsesMilliseconds) {
+  envoy::config::core::v3::Http3ProtocolOptions http3_options = http3_options_;
+  // Only initial_interval is configured; max_interval is left unset.
+  http3_options.mutable_quic_protocol_options()
+      ->mutable_connection_keepalive()
+      ->mutable_initial_interval()
+      ->set_nanos(200 * 1000 * 1000);
+  envoy_quic_session_->setHttp3Options(http3_options);
+
+  Http::MockResponseDecoder response_decoder;
+  Http::MockStreamCallbacks stream_callbacks;
+  EnvoyQuicClientStream& stream = sendGetRequest(response_decoder, stream_callbacks);
+
+  // With an open stream and packets in flight the ping alarm is armed with the keepalive
+  // timeout, which defaults to quic::kPingTimeoutSecs seconds.
+  quic::QuicAlarmProxy ping_alarm = quic::test::QuicConnectionPeer::GetPingAlarm(quic_connection_);
+  ASSERT_TRUE(ping_alarm.IsSet());
+  const quic::QuicTime::Delta delay =
+      ping_alarm.deadline() - connection_helper_.GetClock()->ApproximateNow();
+  EXPECT_GE(delay, quic::QuicTime::Delta::FromSeconds(quic::kPingTimeoutSecs - 1));
+  EXPECT_LE(delay, quic::QuicTime::Delta::FromSeconds(quic::kPingTimeoutSecs + 1));
+
+  EXPECT_CALL(stream_callbacks, onResetStream(Http::StreamResetReason::LocalReset, _));
+  EXPECT_CALL(*quic_connection_, SendControlFrame(_));
+  stream.resetStream(Http::StreamResetReason::LocalReset);
+}
+
 class MockOsSysCallsImpl : public Api::OsSysCallsImpl {
 public:
   MOCK_METHOD(Api::SysCallSizeResult, recvmsg, (os_fd_t socket, msghdr* msg, int flags),
@@ -1057,6 +1182,96 @@ TEST_P(EnvoyQuicClientSessionTest, ScopedIpv6PortMigrationCrash) {
   // (invalid ipv6 address 'fe80::1%1') and fail the test.
   // SPELLCHECKER(on)
   EXPECT_NO_THROW(quic_connection_->OnPathDegradingDetected());
+}
+
+class FailSocketOsSysCalls : public Api::OsSysCallsImpl {
+public:
+  Api::SysCallSocketResult socket(int, int, int) override { return {-1, SOCKET_ERROR_NOT_SUP}; }
+};
+
+class MockPathContextCreationResultDelegate
+    : public quic::QuicPathContextFactory::CreationResultDelegate {
+public:
+  MOCK_METHOD(void, OnCreationSucceeded,
+              (std::unique_ptr<quic::QuicClientPathValidationContext> context), (override));
+  MOCK_METHOD(void, OnCreationFailed, (quic::QuicNetworkHandle network, absl::string_view error),
+              (override));
+};
+
+TEST_P(EnvoyQuicClientSessionTest, PortMigrationSocketCreationFailure) {
+  quic::QuicNewConnectionIdFrame frame;
+  frame.connection_id = quic::test::TestConnectionId(1234);
+  ASSERT_NE(frame.connection_id, quic_connection_->connection_id());
+  frame.stateless_reset_token = quic::QuicUtils::GenerateStatelessResetToken(frame.connection_id);
+  frame.retire_prior_to = 0u;
+  frame.sequence_number = 1u;
+  quic_connection_->OnNewConnectionIdFrame(frame);
+  quic_connection_->SetSelfAddress(envoyIpAddressToQuicSocketAddress(self_addr_->ip()));
+
+  FailSocketOsSysCalls fail_os_sys_calls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> singleton_injector{&fail_os_sys_calls};
+
+  EXPECT_ENVOY_BUG(
+      {
+        quic_connection_->OnPathDegradingDetected();
+        EXPECT_FALSE(envoy_quic_session_->HasPendingPathValidation());
+        EXPECT_TRUE(quic_connection_->connected());
+      },
+      "socket(2) failed");
+}
+
+TEST_P(EnvoyQuicClientSessionTest, PathValidationSocketSetupFailure) {
+  quic::QuicNewConnectionIdFrame frame;
+  frame.connection_id = quic::test::TestConnectionId(1234);
+  ASSERT_NE(frame.connection_id, quic_connection_->connection_id());
+  frame.stateless_reset_token = quic::QuicUtils::GenerateStatelessResetToken(frame.connection_id);
+  frame.retire_prior_to = 0u;
+  frame.sequence_number = 1u;
+  quic_connection_->OnNewConnectionIdFrame(frame);
+  quic_connection_->SetSelfAddress(envoyIpAddressToQuicSocketAddress(self_addr_->ip()));
+
+  auto socket_option = std::make_shared<testing::NiceMock<Network::MockSocketOption>>();
+  quic_connection_->connectionSocket()->addOption(socket_option);
+  EXPECT_CALL(*socket_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+      .WillOnce(Return(false));
+
+  quic_connection_->OnPathDegradingDetected();
+  EXPECT_FALSE(envoy_quic_session_->HasPendingPathValidation());
+  EXPECT_TRUE(quic_connection_->connected());
+
+  if (quiche_handles_migration_) {
+    EnvoyQuicClientConnection::EnvoyQuicMigrationHelper& migration_helper =
+        quic_connection_->getOrCreateMigrationHelper(writer_factory_, quic::kInvalidNetworkHandle,
+                                                     {});
+    std::unique_ptr<quic::QuicPathContextFactory> path_context_factory =
+        migration_helper.CreateQuicPathContextFactory();
+
+    // When network != kInvalidNetworkHandle and STATE_PREBIND fails, new_local_address remains
+    // nullptr; CreatePathValidationContext must invoke OnCreationFailed instead of dereferencing
+    // nullptr.
+    auto delegate = std::make_unique<testing::StrictMock<MockPathContextCreationResultDelegate>>();
+    EXPECT_CALL(*socket_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+        .WillOnce(Return(false));
+    EXPECT_CALL(*delegate, OnCreationFailed(1, _));
+    path_context_factory->CreatePathValidationContext(
+        /*network=*/1, quic_connection_->peer_address(), std::move(delegate));
+
+    // Also verify STATE_LISTENING failure inside setUpConnectionSocket invokes OnCreationFailed.
+    auto listening_delegate =
+        std::make_unique<testing::StrictMock<MockPathContextCreationResultDelegate>>();
+    EXPECT_CALL(*socket_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_PREBIND))
+        .WillOnce(Return(true));
+    EXPECT_CALL(*socket_option, setOption(_, envoy::config::core::v3::SocketOption::STATE_BOUND))
+        .WillOnce(Return(true));
+    EXPECT_CALL(*socket_option,
+                setOption(_, envoy::config::core::v3::SocketOption::STATE_LISTENING))
+        .WillOnce(Return(false));
+    EXPECT_CALL(*listening_delegate, OnCreationFailed(quic::kInvalidNetworkHandle, _));
+    path_context_factory->CreatePathValidationContext(quic::kInvalidNetworkHandle,
+                                                      quic_connection_->peer_address(),
+                                                      std::move(listening_delegate));
+    EXPECT_TRUE(quic_connection_->connected());
+  }
 }
 } // namespace Quic
 } // namespace Envoy

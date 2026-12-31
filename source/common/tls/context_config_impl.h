@@ -43,6 +43,10 @@ public:
   compliancePolicy() const override {
     return compliance_policy_;
   }
+  const envoy::extensions::transport_sockets::tls::v3::CertificateCompression&
+  certificateCompression() const override {
+    return certificate_compression_;
+  }
   // TODO(htuch): This needs to be made const again and/or zero copy and/or callers fixed.
   std::vector<std::reference_wrapper<const Envoy::Ssl::TlsCertificateConfig>>
   tlsCertificates() const override {
@@ -97,6 +101,11 @@ protected:
                     const std::string& default_cipher_suites, const std::string& default_curves,
                     Server::Configuration::TransportSocketFactoryContext& factory_context,
                     absl::Status& creation_status);
+
+  // The DEFAULT_CURVES* constants of the client and server contexts end with P-384. This removes it
+  // when envoy.reloadable_features.p384_default_ecdh_curves is disabled.
+  static std::string maybeRemoveP384(const std::string& default_curves);
+
   Api::Api& api_;
   const Server::Options& options_;
   Singleton::Manager& singleton_manager_;
@@ -142,6 +151,8 @@ private:
   const std::optional<
       envoy::extensions::transport_sockets::tls::v3::TlsParameters::CompliancePolicy>
       compliance_policy_;
+  const envoy::extensions::transport_sockets::tls::v3::CertificateCompression
+      certificate_compression_;
 };
 
 class ClientContextConfigImpl : public ContextConfigImpl, public Envoy::Ssl::ClientContextConfig {

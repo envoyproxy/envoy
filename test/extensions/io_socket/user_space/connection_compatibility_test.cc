@@ -198,6 +198,163 @@ TEST_F(InternalClientConnectionImplTest, AbortResetEmitsEofToPeerGuardDisabled) 
   EXPECT_EQ(nullptr, read_res.err_);
 }
 
+class InternalAbortResetConnectionImplTest : public InternalClientConnectionImplTest,
+                                             public testing::WithParamInterface<bool> {
+public:
+  void TearDown() override {
+    if (client_ && client_->state() != Network::Connection::State::Closed) {
+      client_->removeConnectionCallbacks(connection_callbacks);
+      client_->close(Network::ConnectionCloseType::NoFlush);
+    }
+  }
+};
+
+TEST_P(InternalAbortResetConnectionImplTest, AbortResetDeliversPendingDataBeforeRemoteReset) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+
+  client_ = std::make_unique<Network::ClientConnectionImpl>(
+      *dispatcher_,
+      std::make_unique<Network::ConnectionSocketImpl>(std::move(io_handle_), local_addr_,
+                                                      remote_addr_),
+      nullptr, std::make_unique<Network::RawBufferSocket>(), nullptr, nullptr);
+  client_->enableHalfClose(GetParam());
+  auto read_filter = std::make_shared<NiceMock<Network::MockReadFilter>>();
+  client_->addReadFilter(read_filter);
+  client_->addConnectionCallbacks(connection_callbacks);
+  client_->connect();
+  client_->noDelay(true);
+
+  EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+      .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+  const std::string early_response =
+      "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  Buffer::OwnedImpl buf_to_write(early_response);
+  ASSERT_TRUE(io_handle_peer_->write(buf_to_write).ok());
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
+  std::string received;
+  {
+    testing::InSequence s;
+    EXPECT_CALL(*read_filter, onData(_, false))
+        .WillOnce([&](Buffer::Instance& data, bool) -> Network::FilterStatus {
+          received.append(data.toString());
+          data.drain(data.length());
+          return Network::FilterStatus::Continue;
+        });
+    EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
+        .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+  }
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+  EXPECT_EQ(early_response, received);
+  EXPECT_EQ(StreamInfo::DetectedCloseType::RemoteReset, client_->detectedCloseType());
+}
+
+TEST_P(InternalAbortResetConnectionImplTest,
+       AbortResetDeliversMultiChunkPendingDataBeforeRemoteReset) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+
+  constexpr uint32_t buffer_limit = 64 * 1024;
+  constexpr size_t payload_size = 2 * buffer_limit;
+  std::string payload(payload_size, '\0');
+  for (size_t i = 0; i < payload_size; ++i) {
+    payload[i] = static_cast<char>('a' + (i % 26));
+  }
+
+  client_ = std::make_unique<Network::ClientConnectionImpl>(
+      *dispatcher_,
+      std::make_unique<Network::ConnectionSocketImpl>(std::move(io_handle_), local_addr_,
+                                                      remote_addr_),
+      nullptr, std::make_unique<Network::RawBufferSocket>(), nullptr, nullptr);
+  client_->enableHalfClose(GetParam());
+  // Bound the read buffer to half the payload so reading spans multiple dispatcher iterations,
+  // including yielding once the receive buffer hits 0 bytes right before observing ECONNRESET.
+  client_->setBufferLimits(buffer_limit);
+  auto read_filter = std::make_shared<NiceMock<Network::MockReadFilter>>();
+  client_->addReadFilter(read_filter);
+  client_->addConnectionCallbacks(connection_callbacks);
+  client_->connect();
+  client_->noDelay(true);
+
+  EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+      .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+  Buffer::OwnedImpl buf_to_write(payload);
+  while (buf_to_write.length() > 0) {
+    auto write_res = io_handle_peer_->write(buf_to_write);
+    ASSERT_TRUE(write_res.ok());
+    ASSERT_GT(write_res.return_value_, 0);
+  }
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
+  std::string received;
+  received.reserve(payload_size);
+  {
+    testing::InSequence s;
+    EXPECT_CALL(*read_filter, onData(_, false))
+        .Times(testing::AtLeast(2))
+        .WillRepeatedly([&](Buffer::Instance& data, bool) -> Network::FilterStatus {
+          received.append(data.toString());
+          data.drain(data.length());
+          return Network::FilterStatus::Continue;
+        });
+    EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
+        .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+  }
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+  EXPECT_EQ(payload, received);
+  EXPECT_EQ(StreamInfo::DetectedCloseType::RemoteReset, client_->detectedCloseType());
+}
+
+TEST_P(InternalAbortResetConnectionImplTest, AbortResetDropsPendingDataWhenDrainGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"},
+       {"envoy.reloadable_features.user_space_socket_read_pending_data_before_rst", "false"}});
+
+  client_ = std::make_unique<Network::ClientConnectionImpl>(
+      *dispatcher_,
+      std::make_unique<Network::ConnectionSocketImpl>(std::move(io_handle_), local_addr_,
+                                                      remote_addr_),
+      nullptr, std::make_unique<Network::RawBufferSocket>(), nullptr, nullptr);
+  client_->enableHalfClose(GetParam());
+  auto read_filter = std::make_shared<NiceMock<Network::MockReadFilter>>();
+  client_->addReadFilter(read_filter);
+  client_->addConnectionCallbacks(connection_callbacks);
+  client_->connect();
+  client_->noDelay(true);
+
+  EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::Connected))
+      .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+  const std::string early_response =
+      "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+  Buffer::OwnedImpl buf_to_write(early_response);
+  ASSERT_TRUE(io_handle_peer_->write(buf_to_write).ok());
+  io_handle_peer_->setAbortiveClose();
+  io_handle_peer_->close();
+
+  EXPECT_CALL(*read_filter, onData(_, _)).Times(0);
+  EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose))
+      .WillOnce([&](Network::ConnectionEvent) -> void { dispatcher_->exit(); });
+  dispatcher_->run(Event::Dispatcher::RunType::Block);
+
+  EXPECT_EQ(StreamInfo::DetectedCloseType::RemoteReset, client_->detectedCloseType());
+}
+
+INSTANTIATE_TEST_SUITE_P(HalfClose, InternalAbortResetConnectionImplTest, testing::Bool());
+
 // With half-close enabled and the feature on, a peer full close delivers all pending data with
 // end_stream=true first and then fires a normal RemoteClose. Without end_stream=true, consumers
 // like Http::Tcp::TcpUpstream reset the stream with INTERNAL_ERROR; without RemoteClose,

@@ -429,8 +429,30 @@ public:
   /**
    * Instructs the connection to start using secure transport.
    * Note: Not all underlying transport sockets support such operation.
-   * @return boolean telling if underlying transport socket was able to
-             start secure transport.
+   *
+   * Bytes written before this call belong to the clear-text phase. Before the first switch the
+   * connection writes any of them that are still buffered, so this call can write to the socket,
+   * run connection callbacks such as bytes-sent and write buffer watermark callbacks, and close
+   * the connection before it returns. Bytes that a write filter still holds after returning
+   * StopIteration are not in the connection's buffer, so they are not written before the switch
+   * and are encrypted when the filter injects them later.
+   *
+   * The call can return false when:
+   * - the connection is not open, including when it was closed during the call, or it is about
+   *   to close after an immediate bind or connect error. This is final.
+   * - the clear-text bytes could not all be written: the socket is not ready to take them, the
+   *   connection is still connecting, or the call came from one of this connection's own write
+   *   callbacks. The bytes stay queued, and the caller may try again once they are written.
+   * - this connection's write filter chain still holds bytes. The caller may try again after the
+   *   write returns.
+   * - the switch is requested again from a callback that runs during the call.
+   * - the underlying transport socket refuses the switch, for example because it does not support
+   *   it or, for starttls, because its clear-text socket is still reading or writing. The caller
+   *   may try again in the second case.
+   *
+   * @return true means that secure transport is active when this call returns, whether this call
+   * or an earlier one started it. False means that no switch happened, so bytes written after it
+   * are not protected unless secure transport was already active.
    */
   virtual bool startSecureTransport() PURE;
 
@@ -463,6 +485,18 @@ public:
    * return value is cwnd(in packets) times the connection's MSS.
    */
   virtual std::optional<uint64_t> congestionWindowInBytes() const PURE;
+
+  /**
+   * @return the number of bytes in this connection's own write buffer that it has not yet handed to
+   * the transport socket. Bytes a write filter is still holding, and the kernel's send buffer, are
+   * not counted. Before a happy eyeballs connection picks its connection, this is the writes it
+   * holds to replay on the winner, which haven't been through the write filters yet. Unset if the
+   * connection does not buffer writes itself, such as a QUIC connection, or once it has closed,
+   * since closing discards whatever was left unwritten. A connection that reports a length must
+   * also support addBytesSentCallback(), since callers treat a reported length as proof of that.
+   * QUIC and the API listener's connections support neither and use the default.
+   */
+  virtual std::optional<uint64_t> writeBufferLength() const { return {}; }
 };
 
 using ConnectionPtr = std::unique_ptr<Connection>;

@@ -66,6 +66,85 @@ TEST(CommonAbiImplTest, IsValidationModeBeforeServerContextFailsClosed) {
 }
 
 // =============================================================================
+// Local Info Tests
+// =============================================================================
+
+TEST(CommonAbiImplTest, GetLocalInfoNodeName) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  context.local_info_.node_.set_id("node-1");
+  ScopedThreadLocalServerContextSetter setter(context);
+  envoy_dynamic_module_type_envoy_buffer buf;
+  ASSERT_TRUE(envoy_dynamic_module_callback_get_local_info_node_name(&buf));
+  EXPECT_EQ("node-1", std::string(buf.ptr, buf.length));
+}
+
+TEST(CommonAbiImplTest, GetLocalInfoNodeNameOffMainThreadFailsClosed) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ScopedThreadLocalServerContextSetter setter(context);
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread t([] {
+          envoy_dynamic_module_type_envoy_buffer buf = {"stale", 5};
+          EXPECT_FALSE(envoy_dynamic_module_callback_get_local_info_node_name(&buf));
+          EXPECT_EQ(nullptr, buf.ptr);
+          EXPECT_EQ(0, buf.length);
+        });
+        t.join();
+      },
+      "envoy_dynamic_module_callback_get_local_info_node_name must be called on the main thread");
+}
+
+TEST(CommonAbiImplTest, GetLocalInfoNodeNameBeforeServerContextFailsClosed) {
+  envoy_dynamic_module_type_envoy_buffer buf = {"stale", 5};
+  EXPECT_ENVOY_BUG(
+      {
+        EXPECT_FALSE(envoy_dynamic_module_callback_get_local_info_node_name(&buf));
+        EXPECT_EQ(nullptr, buf.ptr);
+        EXPECT_EQ(0, buf.length);
+      },
+      "envoy_dynamic_module_callback_get_local_info_node_name called before the server "
+      "context was initialized");
+}
+
+TEST(CommonAbiImplTest, GetLocalInfoNodeClusterName) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  context.local_info_.node_.set_cluster("cluster-1");
+  ScopedThreadLocalServerContextSetter setter(context);
+  envoy_dynamic_module_type_envoy_buffer buf;
+  ASSERT_TRUE(envoy_dynamic_module_callback_get_local_info_node_cluster_name(&buf));
+  EXPECT_EQ("cluster-1", std::string(buf.ptr, buf.length));
+}
+
+TEST(CommonAbiImplTest, GetLocalInfoNodeClusterNameOffMainThreadFailsClosed) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ScopedThreadLocalServerContextSetter setter(context);
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread t([] {
+          envoy_dynamic_module_type_envoy_buffer buf = {"stale", 5};
+          EXPECT_FALSE(envoy_dynamic_module_callback_get_local_info_node_cluster_name(&buf));
+          EXPECT_EQ(nullptr, buf.ptr);
+          EXPECT_EQ(0, buf.length);
+        });
+        t.join();
+      },
+      "envoy_dynamic_module_callback_get_local_info_node_cluster_name must be called on the main "
+      "thread");
+}
+
+TEST(CommonAbiImplTest, GetLocalInfoNodeClusterNameBeforeServerContextFailsClosed) {
+  envoy_dynamic_module_type_envoy_buffer buf = {"stale", 5};
+  EXPECT_ENVOY_BUG(
+      {
+        EXPECT_FALSE(envoy_dynamic_module_callback_get_local_info_node_cluster_name(&buf));
+        EXPECT_EQ(nullptr, buf.ptr);
+        EXPECT_EQ(0, buf.length);
+      },
+      "envoy_dynamic_module_callback_get_local_info_node_cluster_name called before the server "
+      "context was initialized");
+}
+
+// =============================================================================
 // Concurrency Tests
 // =============================================================================
 
@@ -574,6 +653,44 @@ TEST(CommonAbiImplTest, GetRuntimeMissingKeyReturnsDefault) {
   EXPECT_DOUBLE_EQ(2.5, envoy_dynamic_module_callback_get_runtime_number(key, 2.5));
 }
 
+TEST(CommonAbiImplTest, GetRuntimeStringReturnsTheTextOfTheValue) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  const std::string text = "80:15100,8080:15101";
+  EXPECT_CALL(context.runtime_loader_.snapshot_, get(absl::string_view("some.mapping")))
+      .WillOnce(Return(Envoy::Runtime::Snapshot::ConstStringOptRef(text)));
+
+  ScopedThreadLocalServerContextSetter setter(context);
+  envoy_dynamic_module_type_module_buffer key = {"some.mapping", 12};
+  envoy_dynamic_module_type_envoy_buffer result = {nullptr, 0};
+  ASSERT_TRUE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
+  EXPECT_EQ(text, absl::string_view(result.ptr, result.length));
+}
+
+TEST(CommonAbiImplTest, GetRuntimeStringOfMissingKeyLeavesTheResult) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ON_CALL(context.runtime_loader_.snapshot_, get(testing::_))
+      .WillByDefault(Return(Envoy::Runtime::Snapshot::ConstStringOptRef()));
+
+  ScopedThreadLocalServerContextSetter setter(context);
+  envoy_dynamic_module_type_module_buffer key = {"missing.key", 11};
+  envoy_dynamic_module_type_envoy_buffer result = {"untouched", 9};
+  EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
+  EXPECT_EQ("untouched", absl::string_view(result.ptr, result.length));
+}
+
+TEST(CommonAbiImplTest, GetRuntimeStringHonorsBufferLength) {
+  testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  const std::string text = "text";
+  EXPECT_CALL(context.runtime_loader_.snapshot_, get(absl::string_view("some.key")))
+      .WillOnce(Return(Envoy::Runtime::Snapshot::ConstStringOptRef(text)));
+
+  ScopedThreadLocalServerContextSetter setter(context);
+  // The key buffer is longer than the key: only its length counts.
+  envoy_dynamic_module_type_module_buffer key = {"some.key.and more", 8};
+  envoy_dynamic_module_type_envoy_buffer result = {nullptr, 0};
+  EXPECT_TRUE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
+}
+
 // Verifies that the callbacks fall back to the caller supplied default, rather than failing
 // closed on a fixed value, when the server context has not been installed.
 TEST(CommonAbiImplTest, GetRuntimeBeforeServerContextReturnsDefault) {
@@ -582,16 +699,19 @@ TEST(CommonAbiImplTest, GetRuntimeBeforeServerContextReturnsDefault) {
   EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_bool(key, false));
   EXPECT_EQ(99u, envoy_dynamic_module_callback_get_runtime_int(key, 99));
   EXPECT_DOUBLE_EQ(9.5, envoy_dynamic_module_callback_get_runtime_number(key, 9.5));
+  envoy_dynamic_module_type_envoy_buffer result = {nullptr, 0};
+  EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
 }
 
-// Verifies that calling off the main thread is legal and simply yields the default. The server
-// context is a thread local singleton installed only on the main thread, so a worker thread finds
-// no context; unlike the main-thread-only callbacks this must not trip an ENVOY_BUG.
+// Verifies that calling from a thread Envoy does not manage is legal and simply yields the default.
+// Such a thread has neither the main thread's server context nor a worker's registered runtime;
+// unlike the main-thread-only callbacks this must not trip an ENVOY_BUG.
 TEST(CommonAbiImplTest, GetRuntimeOffMainThreadReturnsDefaultWithoutEnvoyBug) {
   testing::NiceMock<Server::Configuration::MockServerFactoryContext> context;
   EXPECT_CALL(context.runtime_loader_.snapshot_, getBoolean(testing::_, testing::_)).Times(0);
   EXPECT_CALL(context.runtime_loader_.snapshot_, getInteger(testing::_, testing::_)).Times(0);
   EXPECT_CALL(context.runtime_loader_.snapshot_, getDouble(testing::_, testing::_)).Times(0);
+  EXPECT_CALL(context.runtime_loader_.snapshot_, get(testing::_)).Times(0);
 
   ScopedThreadLocalServerContextSetter setter(context);
   std::thread t([] {
@@ -600,6 +720,8 @@ TEST(CommonAbiImplTest, GetRuntimeOffMainThreadReturnsDefaultWithoutEnvoyBug) {
     EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_bool(key, false));
     EXPECT_EQ(7u, envoy_dynamic_module_callback_get_runtime_int(key, 7));
     EXPECT_DOUBLE_EQ(3.5, envoy_dynamic_module_callback_get_runtime_number(key, 3.5));
+    envoy_dynamic_module_type_envoy_buffer result = {nullptr, 0};
+    EXPECT_FALSE(envoy_dynamic_module_callback_get_runtime_string(key, &result));
   });
   t.join();
 }
@@ -682,6 +804,8 @@ WEAK_STUB(BootstrapExtensionConfigSnapshotDelete,
           envoy_dynamic_module_callback_bootstrap_extension_config_snapshot_delete(nullptr))
 WEAK_STUB(BootstrapExtensionEnableListenerLifecycle,
           envoy_dynamic_module_callback_bootstrap_extension_enable_listener_lifecycle(nullptr))
+WEAK_STUB(BootstrapExtensionEnableSecretLifecycle,
+          envoy_dynamic_module_callback_bootstrap_extension_enable_secret_lifecycle(nullptr))
 WEAK_STUB(BootstrapExtensionSetXdsNotifications,
           envoy_dynamic_module_callback_bootstrap_extension_set_xds_notifications(nullptr, true))
 WEAK_STUB(BootstrapExtensionEnableRuntimeUpdate,
@@ -1102,6 +1226,8 @@ WEAK_STUB(LbGetMemberUpdateHostAddress,
                                                                           nullptr))
 WEAK_STUB(LbGetHostStat, envoy_dynamic_module_callback_lb_get_host_stat(
                              nullptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal))
+WEAK_STUB(LbGetHealthyHostStat, envoy_dynamic_module_callback_lb_get_healthy_host_stat(
+                                    nullptr, 0, 0, envoy_dynamic_module_type_host_stat_RqTotal))
 
 WEAK_STUB(LbConfigDefineCounter,
           envoy_dynamic_module_callback_lb_config_define_counter(nullptr, {"counter", 7}, nullptr,
@@ -1123,6 +1249,16 @@ WEAK_STUB(LbConfigDefineHistogram,
 WEAK_STUB(LbConfigRecordHistogramValue,
           envoy_dynamic_module_callback_lb_config_record_histogram_value(nullptr, 0, nullptr, 0,
                                                                          100))
+WEAK_STUB(LbConfigHttpCallout,
+          envoy_dynamic_module_callback_lb_config_http_callout(nullptr, nullptr, {nullptr, 0},
+                                                               nullptr, 0, {nullptr, 0}, 0))
+WEAK_STUB(LbConfigTimerEnable, envoy_dynamic_module_callback_lb_config_timer_enable(nullptr, 0))
+WEAK_STUB(LbConfigTimerDisable, envoy_dynamic_module_callback_lb_config_timer_disable(nullptr))
+WEAK_STUB(LbConfigScheduleOnServerInitialized,
+          envoy_dynamic_module_callback_lb_config_schedule_on_server_initialized(
+              nullptr, envoy_dynamic_module_type_lb_config_init_mode_AsyncPending))
+WEAK_STUB(LbConfigSignalInitComplete,
+          envoy_dynamic_module_callback_lb_config_signal_init_complete(nullptr))
 
 WEAK_STUB(MatcherGetHeadersSize,
           envoy_dynamic_module_callback_matcher_get_headers_size(
@@ -1135,6 +1271,10 @@ WEAK_STUB(MatcherGetHeaderValue,
               nullptr, envoy_dynamic_module_type_http_header_type_RequestHeader, {nullptr, 0},
               nullptr, 0, nullptr))
 WEAK_STUB(MatcherSetError, envoy_dynamic_module_callback_matcher_set_error(nullptr))
+
+WEAK_STUB(LocalAddressSelectorSetAddress,
+          envoy_dynamic_module_callback_local_address_selector_set_address(nullptr, {nullptr, 0},
+                                                                           0))
 WEAK_STUB(MatcherDataInputGetHeaderValue,
           envoy_dynamic_module_callback_matcher_data_input_get_header_value(
               nullptr, envoy_dynamic_module_type_http_header_type_RequestHeader, {nullptr, 0},
@@ -1172,6 +1312,25 @@ WEAK_STUB(NetworkFilterEnableHalfClose,
           envoy_dynamic_module_callback_network_filter_enable_half_close(nullptr, false))
 WEAK_STUB(NetworkFilterSetBufferLimits,
           envoy_dynamic_module_callback_network_filter_set_buffer_limits(nullptr, 0))
+WEAK_STUB(NetworkFilterConfigTimerNew,
+          envoy_dynamic_module_callback_network_filter_config_timer_new(nullptr))
+WEAK_STUB(NetworkFilterConfigTimerEnable,
+          envoy_dynamic_module_callback_network_filter_config_timer_enable(nullptr, 0))
+WEAK_STUB(NetworkFilterConfigTimerDisable,
+          envoy_dynamic_module_callback_network_filter_config_timer_disable(nullptr))
+WEAK_STUB(NetworkFilterConfigTimerEnabled,
+          envoy_dynamic_module_callback_network_filter_config_timer_enabled(nullptr))
+WEAK_STUB(NetworkFilterConfigTimerDelete,
+          envoy_dynamic_module_callback_network_filter_config_timer_delete(nullptr))
+WEAK_STUB(NetworkFilterTimerNew, envoy_dynamic_module_callback_network_filter_timer_new(nullptr))
+WEAK_STUB(NetworkFilterTimerEnable,
+          envoy_dynamic_module_callback_network_filter_timer_enable(nullptr, 0))
+WEAK_STUB(NetworkFilterTimerDisable,
+          envoy_dynamic_module_callback_network_filter_timer_disable(nullptr))
+WEAK_STUB(NetworkFilterTimerEnabled,
+          envoy_dynamic_module_callback_network_filter_timer_enabled(nullptr))
+WEAK_STUB(NetworkFilterTimerDelete,
+          envoy_dynamic_module_callback_network_filter_timer_delete(nullptr))
 WEAK_STUB(NetworkFilterSchedulerCommit,
           envoy_dynamic_module_callback_network_filter_scheduler_commit(nullptr, 0))
 WEAK_STUB(NetworkFilterSchedulerDelete,
@@ -1229,6 +1388,16 @@ WEAK_STUB(NetworkFilterDrainReadBuffer,
           envoy_dynamic_module_callback_network_filter_drain_read_buffer(nullptr, 0))
 WEAK_STUB(NetworkFilterDrainWriteBuffer,
           envoy_dynamic_module_callback_network_filter_drain_write_buffer(nullptr, 0))
+WEAK_STUB(NetworkFilterTakeReadBufferFrontSlice,
+          envoy_dynamic_module_callback_network_filter_take_read_buffer_front_slice(nullptr,
+                                                                                    nullptr,
+                                                                                    nullptr))
+WEAK_STUB(NetworkFilterTakeWriteBufferFrontSlice,
+          envoy_dynamic_module_callback_network_filter_take_write_buffer_front_slice(nullptr,
+                                                                                     nullptr,
+                                                                                     nullptr))
+WEAK_STUB(NetworkFilterBufferSliceDelete,
+          envoy_dynamic_module_callback_network_filter_buffer_slice_delete(nullptr))
 WEAK_STUB(NetworkFilterPrependReadBuffer,
           envoy_dynamic_module_callback_network_filter_prepend_read_buffer(nullptr, {nullptr, 0}))
 WEAK_STUB(NetworkFilterAppendReadBuffer,
@@ -1333,6 +1502,11 @@ WEAK_STUB(NetworkFilterIsHalfCloseEnabled,
           envoy_dynamic_module_callback_network_filter_is_half_close_enabled(nullptr))
 WEAK_STUB(NetworkFilterAboveHighWatermark,
           envoy_dynamic_module_callback_network_filter_above_high_watermark(nullptr))
+WEAK_STUB(NetworkFilterGetConnectionWriteBufferLength,
+          envoy_dynamic_module_callback_network_filter_get_connection_write_buffer_length(nullptr,
+                                                                                          nullptr))
+WEAK_STUB(NetworkFilterEnableWriteBufferDrainedEvents,
+          envoy_dynamic_module_callback_network_filter_enable_write_buffer_drained_events(nullptr))
 WEAK_STUB(NetworkGetSocketOptionInt,
           envoy_dynamic_module_callback_network_get_socket_option_int(
               nullptr, 0, 0, envoy_dynamic_module_type_socket_option_state_Prebind, nullptr))
@@ -1424,6 +1598,14 @@ WEAK_STUB(AccessLoggerGetDynamicMetadataBool,
 WEAK_STUB(AccessLoggerGetFilterState,
           envoy_dynamic_module_callback_access_logger_get_filter_state(nullptr, {nullptr, 0},
                                                                        nullptr))
+WEAK_STUB(AccessLoggerGetFilterStateFieldString,
+          envoy_dynamic_module_callback_access_logger_get_filter_state_field_string(
+              nullptr, envoy_dynamic_module_type_filter_state_source_Upstream, {nullptr, 0},
+              {nullptr, 0}, nullptr))
+WEAK_STUB(AccessLoggerGetFilterStateFieldInt,
+          envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
+              nullptr, envoy_dynamic_module_type_filter_state_source_Upstream, {nullptr, 0},
+              {nullptr, 0}, nullptr))
 WEAK_STUB(AccessLoggerGetHeaderValue,
           envoy_dynamic_module_callback_access_logger_get_header_value(
               nullptr, envoy_dynamic_module_type_http_header_type_RequestHeader, {nullptr, 0},
@@ -1832,6 +2014,9 @@ WEAK_STUB(UpstreamBridgeSendResponseData,
 WEAK_STUB(UpstreamBridgeSendResponseTrailers,
           envoy_dynamic_module_callback_upstream_http_tcp_bridge_send_response_trailers(nullptr,
                                                                                         nullptr, 0))
+WEAK_STUB(UpstreamBridgeEnableUpstreamConnectionReuse,
+          envoy_dynamic_module_callback_upstream_http_tcp_bridge_enable_upstream_connection_reuse(
+              nullptr))
 
 WEAK_STUB(NetworkSetDynamicMetadataBool,
           envoy_dynamic_module_callback_network_set_dynamic_metadata_bool(nullptr, {nullptr, 0},
@@ -2018,9 +2203,6 @@ WEAK_STUB(TransportSocketGetUpstreamConnectionId,
 WEAK_STUB(TransportSocketAddWireBytes,
           envoy_dynamic_module_callback_transport_socket_add_wire_bytes(nullptr, 0, 0))
 
-WEAK_STUB(StatSinkSnapshotRetain, envoy_dynamic_module_callback_stat_sink_snapshot_retain(nullptr))
-WEAK_STUB(StatSinkSnapshotRelease,
-          envoy_dynamic_module_callback_stat_sink_snapshot_release(nullptr))
 WEAK_STUB(StatSinkSnapshotGetCounterCount,
           envoy_dynamic_module_callback_stat_sink_snapshot_get_counter_count(nullptr))
 WEAK_STUB(StatSinkSnapshotGetCounter,
@@ -2136,6 +2318,11 @@ WEAK_STUB(HttpFilterConfigRecordHistogramValue,
 WEAK_STUB(HttpFilterConfigGetLoadShedPoint,
           envoy_dynamic_module_callback_http_filter_config_get_load_shed_point(nullptr,
                                                                                {nullptr, 0}))
+WEAK_STUB(HttpFilterConfigDisableHooks,
+          envoy_dynamic_module_callback_http_filter_config_disable_hooks(nullptr, 0))
+WEAK_STUB(HttpFilterConfigSetRejectionMessage,
+          envoy_dynamic_module_callback_http_filter_config_set_rejection_message(nullptr,
+                                                                                 {nullptr, 0}))
 WEAK_STUB(HttpGetHeader, envoy_dynamic_module_callback_http_get_header(
                              nullptr, envoy_dynamic_module_type_http_header_type_RequestHeader,
                              {nullptr, 0}, nullptr, 0, nullptr))
@@ -2241,6 +2428,12 @@ WEAK_STUB(HttpSetFilterStateTyped,
                                                                     {nullptr, 0}))
 WEAK_STUB(HttpGetFilterStateTyped,
           envoy_dynamic_module_callback_http_get_filter_state_typed(nullptr, {nullptr, 0}, nullptr))
+WEAK_STUB(HttpGetFilterStateFieldString,
+          envoy_dynamic_module_callback_http_get_filter_state_field_string(nullptr, {nullptr, 0},
+                                                                           {nullptr, 0}, nullptr))
+WEAK_STUB(HttpGetFilterStateFieldInt,
+          envoy_dynamic_module_callback_http_get_filter_state_field_int(nullptr, {nullptr, 0},
+                                                                        {nullptr, 0}, nullptr))
 WEAK_STUB(HttpSetFilterStateObject,
           envoy_dynamic_module_callback_http_set_filter_state_object(
               nullptr, {nullptr, 0}, nullptr, nullptr,
@@ -2361,6 +2554,7 @@ WEAK_STUB(HttpSpanSetBaggage,
 WEAK_STUB(HttpSpanGetTraceId,
           envoy_dynamic_module_callback_http_span_get_trace_id(nullptr, nullptr))
 WEAK_STUB(HttpSpanGetSpanId, envoy_dynamic_module_callback_http_span_get_span_id(nullptr, nullptr))
+WEAK_STUB(HttpSpanIsSampled, envoy_dynamic_module_callback_http_span_is_sampled(nullptr))
 WEAK_STUB(HttpSpanSpawnChild,
           envoy_dynamic_module_callback_http_span_spawn_child(nullptr, nullptr, {nullptr, 0}))
 WEAK_STUB(HttpChildSpanFinish, envoy_dynamic_module_callback_http_child_span_finish(nullptr))
@@ -2639,6 +2833,10 @@ WEAK_STUB(ResourceMonitorConfigSchedulerReportFailure,
           envoy_dynamic_module_callback_resource_monitor_config_scheduler_report_failure(nullptr))
 WEAK_STUB(ResourceMonitorConfigSchedulerDelete,
           envoy_dynamic_module_callback_resource_monitor_config_scheduler_delete(nullptr))
+WEAK_STUB(SocketInterfaceIoReady,
+          envoy_dynamic_module_callback_socket_interface_io_ready(nullptr, 0))
+WEAK_STUB(SocketInterfaceIoReadyDelete,
+          envoy_dynamic_module_callback_socket_interface_io_ready_delete(nullptr))
 
 } // namespace
 } // namespace DynamicModules

@@ -28,6 +28,16 @@ struct Tag {
 };
 
 using TagVector = std::vector<Tag>;
+using TagSpan = absl::Span<const Tag>;
+
+inline bool hasTag(TagSpan tags, absl::string_view name) {
+  for (const auto& tag : tags) {
+    if (tag.name_ == name) {
+      return true;
+    }
+  }
+  return false;
+}
 
 using StatNameTag = std::pair<StatName, StatName>;
 using StatNameTagVector = std::vector<StatNameTag>;

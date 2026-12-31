@@ -1,0 +1,26 @@
+static_resources:
+  clusters:
+  - name: my_cluster
+    health_checks:
+    - timeout: 1s
+      interval: 5s
+      unhealthy_threshold: 3
+      healthy_threshold: 2
+      name: my_http
+      http_health_check:
+        path: /healthcheck
+    - timeout: 1s
+      interval: 5s
+      unhealthy_threshold: 3
+      healthy_threshold: 2
+      name: my_tcp
+      tcp_health_check: {}
+    load_assignment:
+      cluster_name: my_cluster
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 8080

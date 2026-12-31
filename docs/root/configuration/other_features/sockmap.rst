@@ -27,12 +27,12 @@ interrupted.
 Building Envoy with sockmap support
 -----------------------------------
 
-The eBPF datapath is only compiled when Envoy is built with ``--define=sockmap=enabled``, which
-links ``libbpf``:
+The eBPF datapath is only compiled when Envoy is built with ``--//bazel:enable_sockmap=True``,
+which links ``libbpf``:
 
 .. code-block:: bash
 
-  bazel build --define=sockmap=enabled //source/exe:envoy-static
+  bazel build --//bazel:enable_sockmap=True //source/exe:envoy-static
 
 Default builds compile a no-op stub instead. The extension is still registered, so configuring
 ``bpf_program_path`` in a default build logs a warning and leaves every socket on the standard
@@ -55,7 +55,13 @@ Compiling the object requires ``clang`` and the ``libbpf`` development headers o
 :ref:`bpf_program_path
 <envoy_v3_api_field_extensions.network.socket_interface.sockmap.v3.Sockmap.bpf_program_path>` at the
 resulting object, or at a custom build that exports the ``envoy_sockops`` and ``envoy_sk_msg``
-programs and the ``envoy_sockhash`` map under those names with a matching key layout.
+programs and the ``envoy_sockhash`` map under those names with a matching key layout. Before it
+loads the object, Envoy checks each map it writes and refuses an object that differs with a
+warning, so every socket uses the standard datapath. When Envoy registers sockets from user space,
+``envoy_sockhash`` must be a ``BPF_MAP_TYPE_SOCKHASH`` with a 20-byte key and a 4-byte value. When
+``accelerated_ports`` is set, ``envoy_accel_ports`` must be a ``BPF_MAP_TYPE_ARRAY`` with a 4-byte
+key, an 8-byte value and at least 1024 entries, and ``envoy_accel_filter`` a ``BPF_MAP_TYPE_ARRAY``
+with a 4-byte key, a 4-byte value and at least one entry.
 
 Example configuration
 ---------------------
@@ -63,14 +69,7 @@ Example configuration
 Register the socket interface as a bootstrap extension and select it as the default socket
 interface:
 
-.. code-block:: yaml
-
-  bootstrap_extensions:
-  - name: envoy.extensions.network.socket_interface.sockmap
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.network.socket_interface.sockmap.v3.Sockmap
-      bpf_program_path: /etc/envoy/sockmap_kern.o
-  default_socket_interface: "envoy.extensions.network.socket_interface.sockmap"
+.. yamlinclude:: _include/sockmap-socket-interface.yaml
 
 The example accelerates proxy-to-proxy hops, which is the default. Accelerating application-to-proxy
 hops additionally requires setting ``cgroup_path``.

@@ -80,6 +80,12 @@ public:
   virtual bool skipHotRestartParentStats() const PURE;
 
   /**
+   * @return bool terminate the hot restart parent once it reports that it has drained, instead of
+   *         waiting for the parent shutdown time.
+   */
+  virtual bool terminateDrainedParent() const PURE;
+
+  /**
    * @return const std::string& the dynamic base id output file.
    */
   virtual const std::string& baseIdPath() const PURE;
@@ -215,6 +221,12 @@ public:
    * @return uint64_t the minimum size in kilobytes before the log buffer is flushed.
    */
   virtual uint64_t fileFlushMinSizeKB() const PURE;
+
+  /**
+   * @return uint64_t the default maximum size in kilobytes of the buffer of each log file. Zero
+   *         means unlimited.
+   */
+  virtual uint64_t fileBufferMaxSizeKB() const PURE;
 
   /**
    * @return const std::string& the server's cluster.

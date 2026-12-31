@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 
 #include "envoy/access_log/access_log.h"
 #include "envoy/config/core/v3/base.pb.h"
@@ -9,6 +10,7 @@
 #include "envoy/filter/config_provider_manager.h"
 #include "envoy/network/drain_decision.h"
 #include "envoy/network/filter.h"
+#include "envoy/network/io_handle.h"
 #include "envoy/network/listener.h"
 #include "envoy/server/drain_manager.h"
 #include "envoy/server/filter_config.h"
@@ -23,6 +25,7 @@
 #include "source/common/listener_manager/fcds_api.h"
 #include "source/common/listener_manager/filter_chain_manager_impl.h"
 #include "source/common/listener_manager/listener_info_impl.h"
+#include "source/common/network/hot_restart_drain_tracker.h"
 #ifdef ENVOY_ENABLE_QUIC
 #include "source/common/quic/quic_packet_writer_interface.h"
 #endif
@@ -373,6 +376,17 @@ public:
   static bool getReusePortOrDefault(Server::Instance& server,
                                     const envoy::config::listener::v3::Listener& config,
                                     Network::Socket::Type socket_type);
+  // Whether a listener compares the IPV6_V6ONLY mode of a socket bound to the address with the
+  // ipv4_compat of the address, since the kernel accepts the option only before a socket binds and
+  // the mode decides whether a socket on `::` accepts IPv4 connections. A socket bound to another
+  // IPv6 address accepts only that address whatever its mode, and Linux sets the mode of such a
+  // socket at bind while other platforms may not. A socket binds to an IPv4-mapped address only
+  // without the option, and a socket that forceV6() or a socket interface other than the process
+  // default makes may not set it. The runtime guard
+  // envoy.reloadable_features.listener_socket_reuse_compares_v6only turns the comparison off.
+  static bool comparesV6only(const Network::Address::Instance& address);
+  // The value of a socket option that holds a flag, or nullopt when it cannot be read.
+  static std::optional<bool> socketFlag(Network::IoHandle& io_handle, int level, int optname);
 
   // Check whether a new listener can share sockets with this listener.
   bool hasCompatibleAddress(const ListenerImpl& other) const;
@@ -441,6 +455,7 @@ public:
 
   // FilterChainUpdateCallbacks
   void drainFilterChain(Network::DrainableFilterChainSharedPtr draining) override;
+  std::optional<uint64_t> fcdsDrainKey() const override { return listenerTag(); }
 
   void ensureSocketOptions(Network::Socket::OptionsSharedPtr& options) {
     if (options == nullptr) {
@@ -464,16 +479,28 @@ public:
   SystemTime last_updated_;
 
 private:
+  // Whether the socket_options of an address set IPV6_V6ONLY, which then decides the mode of its
+  // sockets rather than ipv4_compat.
+  bool socketOptionsSetV6only(uint32_t address_index) const;
+  // Whether the sockets of every address of the listener set SO_REUSEPORT, as the first worker's
+  // socket of each address reads, which holds for a listener that holds no socket yet.
+  bool socketsReusePort() const;
+
   ListenerImpl(const envoy::config::listener::v3::Listener& config, const std::string& version_info,
                ListenerManagerImpl& parent, const std::string& name, bool added_via_api,
                bool workers_started, uint64_t hash, uint64_t serialized_hash,
                Stats::ScopeSharedPtr scope, Stats::ScopeSharedPtr listener_scope,
                absl::Status& creation_status);
   struct UdpListenerConfigImpl : public Network::UdpListenerConfig {
-    UdpListenerConfigImpl(const envoy::config::listener::v3::UdpListenerConfig config)
-        : config_(config) {}
+    UdpListenerConfigImpl(const envoy::config::listener::v3::UdpListenerConfig config,
+                          Singleton::Manager& singleton_manager)
+        : config_(config),
+          hot_restart_drain_tracker_(Network::HotRestartDrainTracker::get(singleton_manager)) {}
 
     // Network::UdpListenerConfig
+    std::shared_ptr<Network::HotRestartDrainTracker> hotRestartDrainTracker() override {
+      return hot_restart_drain_tracker_;
+    }
     Network::ActiveUdpListenerFactory& listenerFactory() override { return *listener_factory_; }
     Network::UdpPacketWriterFactory& packetWriterFactory() override { return *writer_factory_; }
 #ifdef ENVOY_ENABLE_QUIC
@@ -492,6 +519,7 @@ private:
     const envoy::config::listener::v3::UdpListenerConfig& config() override { return config_; }
 
     const envoy::config::listener::v3::UdpListenerConfig config_;
+    const std::shared_ptr<Network::HotRestartDrainTracker> hot_restart_drain_tracker_;
     Network::ActiveUdpListenerFactoryPtr listener_factory_;
     Network::UdpPacketWriterFactoryPtr writer_factory_;
 #ifdef ENVOY_ENABLE_QUIC
@@ -614,6 +642,9 @@ private:
   const std::string version_info_;
   // Using std::vector instead of hash map for supporting multiple zero port addresses.
   std::vector<Network::Socket::OptionsSharedPtr> listen_socket_options_list_;
+  // Whether the socket options that buildAddresses() applied to each address set IPV6_V6ONLY. An in
+  // place filter chain update keeps the addresses of its origin, so it keeps these too.
+  std::vector<bool> v6only_set_by_socket_options_;
   const std::chrono::milliseconds listener_filters_timeout_;
   const bool continue_on_listener_filters_timeout_;
   std::shared_ptr<UdpListenerConfigImpl> udp_listener_config_;

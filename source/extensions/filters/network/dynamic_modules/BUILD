@@ -22,6 +22,7 @@ envoy_cc_library(
         "//source/common/config:utility_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
         "//source/extensions/dynamic_modules:metric_registry",
+        "//source/extensions/dynamic_modules:scheduler_lib",
     ],
 )
 
@@ -35,6 +36,9 @@ envoy_cc_library(
     deps = [
         ":filter_config_lib",
         "//envoy/access_log:access_log_interface",
+        "//envoy/event:dispatcher_interface",
+        "//envoy/event:dispatcher_thread_deletable",
+        "//envoy/event:schedulable_cb_interface",
         "//envoy/event:timer_interface",
         "//envoy/http:async_client_interface",
         "//envoy/http:message_interface",
@@ -60,6 +64,8 @@ envoy_cc_library(
         "//source/extensions/clusters/common:logical_host_lib",
         "//source/extensions/dynamic_modules:abi_context_accessors_lib",
         "//source/extensions/dynamic_modules:dynamic_modules_lib",
+        "//source/extensions/dynamic_modules:scheduler_lib",
+        "@abseil-cpp//absl/container:flat_hash_set",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
     ],
 )

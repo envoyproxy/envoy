@@ -160,6 +160,46 @@ TEST(BalsaParserMethodValidationTest, ParsesQueryMethodWithCustomMethodsWhenRunt
   EXPECT_EQ("QUERY", parser.methodName());
 }
 
+class FoldCountingCallbacks : public RecordingCallbacks {
+public:
+  void onObsoleteLineFolding() override { ++folded_messages_; }
+
+  int folded_messages_ = 0;
+};
+
+// BalsaFrame reports obsolete line folding as a warning, which leaves the message valid. The parser
+// reports the first one in each message to the callbacks, whose default does nothing, and fails
+// the message only when configured to reject folding.
+TEST(BalsaParserObsoleteLineFoldingTest, ReportsEachFoldedMessageOnce) {
+  const std::string folded = "GET / HTTP/1.1\r\nfoo: a\r\n b\r\n c\r\nbar: d\r\n\te\r\n\r\n";
+  const std::string unfolded = "GET / HTTP/1.1\r\nfoo: a\r\n\r\n";
+
+  RecordingCallbacks default_callbacks;
+  BalsaParser default_parser(MessageType::Request, &default_callbacks, 1024, false, false);
+  EXPECT_EQ(folded.size(), default_parser.execute(folded.data(), folded.size()));
+  EXPECT_EQ(ParserStatus::Ok, default_parser.getStatus()) << default_parser.errorMessage();
+
+  FoldCountingCallbacks callbacks;
+  BalsaParser parser(MessageType::Request, &callbacks, 1024, false, false);
+  EXPECT_EQ(folded.size(), parser.execute(folded.data(), folded.size()));
+  EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
+  EXPECT_EQ(1, callbacks.folded_messages_);
+  EXPECT_EQ(unfolded.size(), parser.execute(unfolded.data(), unfolded.size()));
+  EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
+  EXPECT_EQ(1, callbacks.folded_messages_);
+  EXPECT_EQ(folded.size(), parser.execute(folded.data(), folded.size()));
+  EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
+  EXPECT_EQ(2, callbacks.folded_messages_);
+
+  FoldCountingCallbacks rejecting_callbacks;
+  BalsaParser rejecting_parser(MessageType::Request, &rejecting_callbacks, 1024, false, false,
+                               /*reject_obsolete_line_folding=*/true);
+  rejecting_parser.execute(folded.data(), folded.size());
+  EXPECT_EQ(ParserStatus::Error, rejecting_parser.getStatus());
+  EXPECT_EQ("obsolete line folding", rejecting_parser.errorMessage());
+  EXPECT_EQ(1, rejecting_callbacks.folded_messages_);
+}
+
 } // namespace
 } // namespace Http1
 } // namespace Http

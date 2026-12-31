@@ -1,5 +1,6 @@
 #include "source/extensions/filters/network/redis_proxy/conn_pool_impl.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -316,6 +317,22 @@ uint16_t InstanceImpl::ThreadLocalPool::shardSize() {
     return 0;
   }
 
+  // Only the Redis cluster load balancer interprets the shard index in
+  // RedisSpecifyShardContextImpl and returns nullptr past the last shard. A generic load
+  // balancer ignores the index and keeps returning hosts, so walking the slot space would
+  // call chooseHost() MaxSlot times on every cluster-scope command just to rediscover the
+  // configured hosts.
+  if (!is_redis_cluster_) {
+    absl::flat_hash_set<Upstream::HostConstSharedPtr> unique_hosts;
+    for (const auto& host_set : cluster_->prioritySet().hostSetsPerPriority()) {
+      for (const auto& host : host_set->healthyHosts()) {
+        unique_hosts.insert(host);
+      }
+    }
+    return static_cast<uint16_t>(
+        std::min<size_t>(unique_hosts.size(), Envoy::Extensions::Clusters::Redis::MaxSlot));
+  }
+
   Common::Redis::RespValue request;
   absl::flat_hash_set<Upstream::HostConstSharedPtr> unique_hosts;
   unique_hosts.reserve(Envoy::Extensions::Clusters::Redis::MaxSlot);
@@ -512,8 +529,10 @@ void InstanceImpl::ThreadLocalPool::onRequestCompleted() {
   ASSERT(!pending_requests_.empty());
 
   // The response we got might not be in order, so flush out what we can. (A new response may
-  // unlock several out of order responses).
-  while (!pending_requests_.empty() && !pending_requests_.front().request_handler_) {
+  // unlock several out of order responses). A request that waits for the DNS lookup of its
+  // redirection target is still outstanding.
+  while (!pending_requests_.empty() && !pending_requests_.front().request_handler_ &&
+         !pending_requests_.front().cache_load_handle_) {
     pending_requests_.pop_front();
   }
 }
@@ -549,13 +568,17 @@ InstanceImpl::PendingRequest::PendingRequest(InstanceImpl::ThreadLocalPool& pare
       pool_callbacks_(pool_callbacks), host_(host) {}
 
 InstanceImpl::PendingRequest::~PendingRequest() {
+  // A request that waits for the DNS lookup of its redirection target is still outstanding.
+  const bool outstanding = request_handler_ != nullptr || cache_load_handle_ != nullptr;
   cache_load_handle_.reset();
 
   if (request_handler_) {
     request_handler_->cancel();
     request_handler_ = nullptr;
-    // If we have to cancel the request on the client, then we'll treat this as failure for pool
-    // callback
+  }
+  if (outstanding) {
+    // If we have to cancel the request on the client or its DNS lookup, then we'll treat this as
+    // failure for pool callback
     pool_callbacks_.onFailure();
   }
 }
@@ -603,6 +626,8 @@ void InstanceImpl::PendingRequest::onRedirection(Common::Redis::RespValuePtr&& v
   }
   case Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::Loading:
     ASSERT(cache_load_handle_ != nullptr);
+    // The client has already released the request that received the redirection.
+    request_handler_ = nullptr;
     return;
   case Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::Overflow:
     ASSERT(cache_load_handle_ == nullptr);
@@ -664,8 +689,12 @@ void InstanceImpl::PendingRequest::doRedirection(Common::Redis::RespValuePtr&& v
 }
 
 void InstanceImpl::PendingRequest::cancel() {
-  request_handler_->cancel();
-  request_handler_ = nullptr;
+  if (request_handler_) {
+    request_handler_->cancel();
+    request_handler_ = nullptr;
+  }
+  // Cancels the DNS lookup of the redirection target, if there is one.
+  cache_load_handle_.reset();
   parent_.onRequestCompleted();
 }
 

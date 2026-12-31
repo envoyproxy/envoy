@@ -164,6 +164,13 @@ public:
    * @returns the number of attempts (e.g. retries) performed for this stream.
    */
   virtual uint32_t attemptCount() const PURE;
+
+  /*
+   * @returns true if a local reply from an upstream HTTP filter goes through the upstream HTTP
+   * filter chain and then to this interface as an upstream response. If false, the local reply
+   * goes to callbacks()->sendLocalReply() instead and upstream HTTP filters do not see it.
+   */
+  virtual bool routeUpstreamLocalReplyThroughFilterChain() const { return true; }
 };
 
 } // namespace Router

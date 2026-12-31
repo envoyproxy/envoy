@@ -19,6 +19,7 @@
 #include "test/test_common/utility.h"
 
 #include "absl/strings/match.h"
+#include "absl/synchronization/notification.h"
 #include "gtest/gtest.h"
 
 using testing::Eq;
@@ -36,6 +37,11 @@ public:
   void bidirectionalStreaming(uint32_t bytes);
   void manySimultaneousRequests(uint32_t request_bytes, uint32_t max_response_bytes,
                                 uint32_t num_streams = 50);
+  void countConnectionTerminationOnce();
+  void configureEjectionOnTwoGatewayFailures();
+  void configureSplitModeEjectionOnLocalOriginFailures(uint32_t threshold);
+  void closeUpstreamConnectionWithStreams(uint32_t num_streams);
+  void expectEjectionsEnforced(uint64_t expected);
 
   bool use_alpn_{false};
 
@@ -292,6 +298,29 @@ void MultiplexedUpstreamIntegrationTest::manySimultaneousRequests(uint32_t reque
   autonomous_upstream_ = true;
   initialize();
 
+  // This flakes rarely in CI on HTTP/3 upstream params: a request that should complete comes back
+  // truncated, or a 504. If it fails, print the upstream cluster's stats, which show how the
+  // connection came up (including 0-RTT) and how the requests ended. See issue #49609.
+  Cleanup print_stats_on_failure([this]() {
+    if (!HasFailure() || test_server_ == nullptr) {
+      return;
+    }
+    const std::string prefix = "cluster.cluster_0.";
+    std::cerr
+        << "manySimultaneousRequests failed, with the stats (non-zero) of the upstream cluster:"
+        << std::endl;
+    for (const auto& counter : test_server_->counters()) {
+      if (counter->value() != 0 && absl::StartsWith(counter->name(), prefix)) {
+        std::cerr << "  counter " << counter->name() << ": " << counter->value() << std::endl;
+      }
+    }
+    for (const auto& gauge : test_server_->gauges()) {
+      if (gauge->value() != 0 && absl::StartsWith(gauge->name(), prefix)) {
+        std::cerr << "  gauge " << gauge->name() << ": " << gauge->value() << std::endl;
+      }
+    }
+  });
+
   codec_client_ = makeHttpConnection(lookupPort("http"));
   for (uint32_t i = 0; i < num_requests; ++i) {
     response_bytes.push_back(rand.random() % (max_response_bytes));
@@ -461,6 +490,151 @@ TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseWithManyStream
   EXPECT_NE(0, downstreamRxResetCounterValue());
 }
 
+// Turns on counting each upstream connection termination once, which is off by default.
+void MultiplexedUpstreamIntegrationTest::countConnectionTerminationOnce() {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.outlier_detection_count_connection_termination_once", "true");
+}
+
+// Ejects the upstream host on its second consecutive gateway failure, and on nothing else.
+void MultiplexedUpstreamIntegrationTest::configureEjectionOnTwoGatewayFailures() {
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* outlier_detection =
+        bootstrap.mutable_static_resources()->mutable_clusters(0)->mutable_outlier_detection();
+    outlier_detection->mutable_consecutive_gateway_failure()->set_value(2);
+    outlier_detection->mutable_enforcing_consecutive_gateway_failure()->set_value(100);
+    outlier_detection->mutable_enforcing_consecutive_5xx()->set_value(0);
+    outlier_detection->mutable_enforcing_success_rate()->set_value(0);
+    outlier_detection->mutable_max_ejection_percent()->set_value(100);
+    outlier_detection->mutable_base_ejection_time()->set_seconds(3600);
+  });
+}
+
+// In split mode, ejects the upstream host once threshold consecutive locally originated failures
+// accrue, and on nothing else.
+void MultiplexedUpstreamIntegrationTest::configureSplitModeEjectionOnLocalOriginFailures(
+    uint32_t threshold) {
+  config_helper_.addConfigModifier([threshold](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* outlier_detection =
+        bootstrap.mutable_static_resources()->mutable_clusters(0)->mutable_outlier_detection();
+    outlier_detection->set_split_external_local_origin_errors(true);
+    outlier_detection->mutable_consecutive_local_origin_failure()->set_value(threshold);
+    outlier_detection->mutable_enforcing_consecutive_local_origin_failure()->set_value(100);
+    outlier_detection->mutable_enforcing_local_origin_success_rate()->set_value(0);
+    outlier_detection->mutable_enforcing_consecutive_5xx()->set_value(0);
+    outlier_detection->mutable_enforcing_consecutive_gateway_failure()->set_value(0);
+    outlier_detection->mutable_enforcing_success_rate()->set_value(0);
+    outlier_detection->mutable_max_ejection_percent()->set_value(100);
+    outlier_detection->mutable_base_ejection_time()->set_seconds(3600);
+  });
+}
+
+// Sends header only requests until num_streams of them are in flight on one upstream connection,
+// then closes that connection, which fails every request before its response.
+void MultiplexedUpstreamIntegrationTest::closeUpstreamConnectionWithStreams(uint32_t num_streams) {
+  std::vector<IntegrationStreamDecoderPtr> responses;
+  std::vector<FakeStreamPtr> upstream_requests(num_streams);
+  for (uint32_t i = 0; i < num_streams; ++i) {
+    responses.push_back(codec_client_->makeHeaderOnlyRequest(default_request_headers_));
+    if (i == 0) {
+      ASSERT_TRUE(
+          fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+    }
+    ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_requests[i]));
+  }
+  ASSERT_TRUE(fake_upstream_connection_->close());
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+  fake_upstream_connection_.reset();
+  for (auto& response : responses) {
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("503", response->headers().getStatusValue());
+  }
+}
+
+// Checks the enforced ejections once the main thread has run every ejection that the workers
+// posted before the responses above reached the client.
+void MultiplexedUpstreamIntegrationTest::expectEjectionsEnforced(uint64_t expected) {
+  // Shared, so a post that runs after the wait timed out still has a notification to notify.
+  auto main_thread_caught_up = std::make_shared<absl::Notification>();
+  test_server_->server().dispatcher().post(
+      [main_thread_caught_up] { main_thread_caught_up->Notify(); });
+  ASSERT_TRUE(main_thread_caught_up->WaitForNotificationWithTimeout(
+      absl::FromChrono(TestUtility::DefaultTimeout)));
+  EXPECT_EQ(expected,
+            test_server_->counter("cluster.cluster_0.outlier_detection.ejections_enforced_total")
+                ->value());
+}
+
+// Outside split mode a connect success does not clear the gateway failure count. One upstream
+// connection close that fails three streams counts as one failure, so it does not eject the host,
+// and the close of the next connection is the second failure.
+TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseCountsOneOutlierFailure) {
+  countConnectionTerminationOnce();
+  configureEjectionOnTwoGatewayFailures();
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(3));
+  ASSERT_NO_FATAL_FAILURE(expectEjectionsEnforced(0));
+
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(1));
+  test_server_->waitForCounter("cluster.cluster_0.outlier_detection.ejections_enforced_total",
+                               Eq(1));
+}
+
+// By default each stream the close fails counts, so one close ejects the host.
+TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseCountsEveryStreamByDefault) {
+  configureEjectionOnTwoGatewayFailures();
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(3));
+  test_server_->waitForCounter("cluster.cluster_0.outlier_detection.ejections_enforced_total",
+                               Eq(1));
+}
+
+// In split mode each stream's connect success at pool ready clears the local origin failure count,
+// so with one failure per lost connection, two connections that close one after the other, each
+// after its streams got an upstream stream, do not reach a threshold of two.
+TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseInSplitModeCountsOneFailureEach) {
+  countConnectionTerminationOnce();
+  configureSplitModeEjectionOnLocalOriginFailures(2);
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(3));
+  ASSERT_NO_FATAL_FAILURE(expectEjectionsEnforced(0));
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(3));
+  ASSERT_NO_FATAL_FAILURE(expectEjectionsEnforced(0));
+}
+
+// In split mode with a threshold of one, the first close ejects the host, so the lost connection
+// counts at least once. With the threshold of two above, it counts no more than once.
+TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamConnectionCloseInSplitModeCountsAtLeastOnce) {
+  countConnectionTerminationOnce();
+  configureSplitModeEjectionOnLocalOriginFailures(1);
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(3));
+  test_server_->waitForCounter(
+      "cluster.cluster_0.outlier_detection.ejections_enforced_consecutive_local_origin_failure",
+      Eq(1));
+}
+
+// By default split mode counts each stream the close fails, so one close ejects the host.
+TEST_P(MultiplexedUpstreamIntegrationTest,
+       UpstreamConnectionCloseInSplitModeCountsEveryStreamByDefault) {
+  configureSplitModeEjectionOnLocalOriginFailures(2);
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  ASSERT_NO_FATAL_FAILURE(closeUpstreamConnectionWithStreams(3));
+  test_server_->waitForCounter(
+      "cluster.cluster_0.outlier_detection.ejections_enforced_consecutive_local_origin_failure",
+      Eq(1));
+}
+
 // Regression test for https://github.com/envoyproxy/envoy/issues/6744
 TEST_P(MultiplexedUpstreamIntegrationTest, HittingEncoderFilterLimitForGrpc) {
   config_helper_.addConfigModifier(
@@ -621,9 +795,8 @@ TEST_P(MultiplexedUpstreamIntegrationTest, NoInitialStreams) {
       });
   initialize();
 
-  // This test flakes, rarely and so far only in CI: the client gets a 504, or no response, after
-  // the upstream has answered. If it fails, print the upstream cluster's stats, which say how many
-  // connections (and 0-RTT connections) were opened, and how the tries ended.
+  // If this test fails, print the upstream cluster's stats, which say how many connections (and
+  // 0-RTT connections) were opened, and how the tries ended.
   Cleanup print_stats_on_failure([this]() {
     if (!HasFailure() || test_server_ == nullptr) {
       return;
@@ -643,17 +816,26 @@ TEST_P(MultiplexedUpstreamIntegrationTest, NoInitialStreams) {
     }
   });
 
-  // Create the client connection and send a request.
+  // Create the client connection and send a request. With HTTP/2 the first try can go out before
+  // the upstream's SETTINGS arrive and be refused, and a retry can go to a second connection that
+  // the test never accepts, so HTTP/2 requests get a per-try timeout. That timer starts when a try
+  // gets a stream, so it has to outlast the test answering the stream below, which can take over
+  // 100ms in sanitizer builds: if it fires first, the try is reset before the answer arrives and
+  // every retry goes to a stream nothing answers. HTTP/3 learns the stream limit in the handshake,
+  // so its request waits in the pool and needs no per-try timeout.
+  Http::TestRequestHeaderMapImpl request_headers{{":method", "GET"},
+                                                 {":path", "/test/long/url"},
+                                                 {":scheme", "http"},
+                                                 {":authority", "sni.lyft.com"},
+                                                 {"x-forwarded-for", "10.0.0.1"},
+                                                 {"x-envoy-retry-on", "5xx"},
+                                                 {"x-envoy-max-retries", "100"}};
+  if (upstreamProtocol() == Http::CodecType::HTTP2) {
+    request_headers.addCopy("x-envoy-upstream-rq-per-try-timeout-ms",
+                            absl::StrCat(2000 * TIMEOUT_FACTOR));
+  }
   codec_client_ = makeRawHttpConnection(makeClientConnection(lookupPort("http")), std::nullopt);
-  IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(
-      Http::TestRequestHeaderMapImpl{{":method", "GET"},
-                                     {":path", "/test/long/url"},
-                                     {":scheme", "http"},
-                                     {":authority", "sni.lyft.com"},
-                                     {"x-forwarded-for", "10.0.0.1"},
-                                     {"x-envoy-retry-on", "5xx"},
-                                     {"x-envoy-upstream-rq-per-try-timeout-ms", "100"},
-                                     {"x-envoy-max-retries", "100"}});
+  IntegrationStreamDecoderPtr response = codec_client_->makeHeaderOnlyRequest(request_headers);
 
   // There should now be an upstream connection, but no upstream stream.
   ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
@@ -736,6 +918,32 @@ TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamFilterSendLocalReply) {
   ASSERT_TRUE(response->waitForEndStream());
 
   EXPECT_EQ(0, test_server_->gauge("cluster.cluster_0.http2.streams_active")->value());
+}
+
+TEST_P(MultiplexedUpstreamIntegrationTest, UpstreamFilterContinuesOnConnectionEstablished) {
+  if (upstreamProtocol() != Http::CodecType::HTTP2) {
+    return;
+  }
+  autonomous_upstream_ = true;
+  config_helper_.prependFilter(R"EOF(
+    name: local-reply-during-decode
+    typed_config:
+      "@type": type.googleapis.com/test.integration.filters.LocalReplyDuringDecodeConfig
+  )EOF",
+                               false);
+
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  auto response = codec_client_->makeHeaderOnlyRequest(
+      Http::TestRequestHeaderMapImpl{{":method", "GET"},
+                                     {":path", "/test/long/url"},
+                                     {":scheme", "http"},
+                                     {":authority", "sni.lyft.com"},
+                                     {"wait-upstream-connection", "true"},
+                                     {"skip-local-reply", "true"}});
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
 }
 
 // Regression test for https://github.com/envoyproxy/envoy/issues/13933

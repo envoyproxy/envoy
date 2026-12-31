@@ -13,6 +13,7 @@
 #include "test/test_common/thread_factory_for_test.h"
 #include "test/test_common/utility.h"
 
+#include "absl/synchronization/notification.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -33,9 +34,11 @@ namespace {
 
 class AccessLogManagerImplTest : public testing::Test {
 protected:
-  AccessLogManagerImplTest()
-      : file_(new NiceMock<Filesystem::MockFile>), thread_factory_(Thread::threadFactoryForTest()),
-        access_log_manager_(timeout_40ms_, flush_size_kb_, api_, dispatcher_, lock_, store_) {
+  explicit AccessLogManagerImplTest(uint64_t flush_size_kb = 64, uint64_t max_buffer_size_kb = 0)
+      : file_(new NiceMock<Filesystem::MockFile>), flush_size_kb_(flush_size_kb),
+        thread_factory_(Thread::threadFactoryForTest()),
+        access_log_manager_(timeout_40ms_, flush_size_kb_, max_buffer_size_kb, api_, dispatcher_,
+                            lock_, store_) {
     EXPECT_CALL(file_system_,
                 createFile(testing::Matcher<const Envoy::Filesystem::FilePathAndType&>(
                     Filesystem::FilePathAndType{Filesystem::DestinationType::File, "foo"})))
@@ -63,7 +66,7 @@ protected:
   NiceMock<Filesystem::MockInstance> file_system_;
   NiceMock<Filesystem::MockFile>* file_;
   const std::chrono::milliseconds timeout_40ms_{40};
-  const uint64_t flush_size_kb_{64};
+  const uint64_t flush_size_kb_;
   Stats::TestUtil::TestStore store_;
   Thread::ThreadFactory& thread_factory_;
   NiceMock<Event::MockDispatcher> dispatcher_;
@@ -433,6 +436,152 @@ TEST_F(AccessLogManagerImplTest, BigDataChunkShouldBeFlushedWithoutTimer) {
   std::string big_string(1024 * 64 + 1, 'b');
   log_file->write(big_string);
   EXPECT_TRUE(file_->waitForEventCount(file_->num_writes_, 2));
+
+  EXPECT_CALL(*file_, close_()).WillOnce(Return(ByMove(Filesystem::resultSuccess<bool>(true))));
+}
+
+TEST_F(AccessLogManagerImplTest, ZeroMaxBufferSizeIsUnlimited) {
+  EXPECT_CALL(*file_, open_(_)).WillOnce(Return(ByMove(Filesystem::resultSuccess<bool>(true))));
+  AccessLogFileSharedPtr log_file =
+      access_log_manager_
+          .createAccessLog(Filesystem::FilePathAndType{Filesystem::DestinationType::File, "foo"})
+          .value();
+
+  EXPECT_CALL(*file_, write_(_))
+      .WillRepeatedly([](absl::string_view data) -> Api::IoCallSizeResult {
+        return Filesystem::resultSuccess<ssize_t>(static_cast<ssize_t>(data.length()));
+      });
+
+  std::string big_string(1024 * 64 + 1, 'b');
+  log_file->write(big_string);
+  log_file->write(big_string);
+
+  EXPECT_TRUE(waitForGauge("filesystem.write_total_buffered", Eq(0)));
+  EXPECT_EQ(2UL, store_.counter("filesystem.write_buffered").value());
+  EXPECT_EQ(0UL, store_.counter("filesystem.write_dropped").value());
+
+  EXPECT_CALL(*file_, close_()).WillOnce(Return(ByMove(Filesystem::resultSuccess<bool>(true))));
+}
+
+class AccessLogManagerImplMaxBufferSizeTest : public AccessLogManagerImplTest {
+protected:
+  // 1 KB flush size and 2 KB buffer limit.
+  AccessLogManagerImplMaxBufferSizeTest() : AccessLogManagerImplTest(1, 2) {}
+};
+
+TEST_F(AccessLogManagerImplMaxBufferSizeTest, EntryLargerThanMaxBufferSizeIsAccepted) {
+  EXPECT_CALL(*file_, open_(_)).WillOnce(Return(ByMove(Filesystem::resultSuccess<bool>(true))));
+  AccessLogFileSharedPtr log_file =
+      access_log_manager_
+          .createAccessLog(Filesystem::FilePathAndType{Filesystem::DestinationType::File, "foo"})
+          .value();
+
+  absl::Notification write_blocked;
+  absl::Notification unblock_write;
+  Sequence sq;
+  EXPECT_CALL(*file_, write_(_))
+      .InSequence(sq)
+      .WillOnce([&](absl::string_view data) -> Api::IoCallSizeResult {
+        EXPECT_EQ(std::string(3000, 'a'), data);
+        write_blocked.Notify();
+        unblock_write.WaitForNotification();
+        return Filesystem::resultSuccess<ssize_t>(static_cast<ssize_t>(data.length()));
+      });
+  EXPECT_CALL(*file_, write_(_))
+      .InSequence(sq)
+      .WillOnce([](absl::string_view data) -> Api::IoCallSizeResult {
+        EXPECT_EQ("c", data);
+        return Filesystem::resultSuccess<ssize_t>(static_cast<ssize_t>(data.length()));
+      });
+
+  // The buffer is empty, so an entry larger than the limit is accepted.
+  log_file->write(std::string(3000, 'a'));
+  write_blocked.WaitForNotification();
+  EXPECT_EQ(1UL, store_.counter("filesystem.write_buffered").value());
+  EXPECT_EQ(0UL, store_.counter("filesystem.write_dropped").value());
+
+  // The buffer is over the limit until the entry is written.
+  log_file->write("b");
+  EXPECT_EQ(1UL, store_.counter("filesystem.write_buffered").value());
+  EXPECT_EQ(1UL, store_.counter("filesystem.write_dropped").value());
+  EXPECT_EQ(3000UL,
+            store_.gauge("filesystem.write_total_buffered", Stats::Gauge::ImportMode::Accumulate)
+                .value());
+
+  unblock_write.Notify();
+  EXPECT_TRUE(waitForGauge("filesystem.write_total_buffered", Eq(0)));
+
+  log_file->write("c");
+  EXPECT_EQ(2UL, store_.counter("filesystem.write_buffered").value());
+  EXPECT_EQ(1UL, store_.counter("filesystem.write_dropped").value());
+
+  EXPECT_CALL(*file_, close_()).WillOnce(Return(ByMove(Filesystem::resultSuccess<bool>(true))));
+}
+
+TEST_F(AccessLogManagerImplMaxBufferSizeTest, MaxBufferSizeIncludesBlockedInFlightWrite) {
+  NiceMock<Event::MockTimer>* timer = new NiceMock<Event::MockTimer>(&dispatcher_);
+
+  EXPECT_CALL(*file_, open_(_)).WillOnce(Return(ByMove(Filesystem::resultSuccess<bool>(true))));
+  AccessLogFileSharedPtr log_file =
+      access_log_manager_
+          .createAccessLog(Filesystem::FilePathAndType{Filesystem::DestinationType::File, "foo"})
+          .value();
+
+  absl::Notification write_blocked;
+  absl::Notification unblock_write;
+  Sequence sq;
+  EXPECT_CALL(*file_, write_(_))
+      .InSequence(sq)
+      .WillOnce([&](absl::string_view data) -> Api::IoCallSizeResult {
+        EXPECT_EQ(std::string(1500, 'x'), data);
+        // Simulate a stalled reader, e.g. a paused FIFO reader.
+        write_blocked.Notify();
+        unblock_write.WaitForNotification();
+        return Filesystem::resultSuccess<ssize_t>(static_cast<ssize_t>(data.length()));
+      });
+  EXPECT_CALL(*file_, write_(_))
+      .InSequence(sq)
+      .WillOnce([](absl::string_view data) -> Api::IoCallSizeResult {
+        EXPECT_EQ(std::string(548, 'a'), data);
+        return Filesystem::resultSuccess<ssize_t>(static_cast<ssize_t>(data.length()));
+      });
+  EXPECT_CALL(*file_, write_(_))
+      .InSequence(sq)
+      .WillOnce([](absl::string_view data) -> Api::IoCallSizeResult {
+        EXPECT_EQ("c", data);
+        return Filesystem::resultSuccess<ssize_t>(static_cast<ssize_t>(data.length()));
+      });
+
+  // The first write starts the flush thread, which picks it up and blocks.
+  log_file->write(std::string(1500, 'x'));
+  write_blocked.WaitForNotification();
+
+  // 1500 bytes in flight is below the limit, so 548 more bytes are buffered, reaching it.
+  log_file->write(std::string(548, 'a'));
+  EXPECT_EQ(2UL, store_.counter("filesystem.write_buffered").value());
+  EXPECT_EQ(0UL, store_.counter("filesystem.write_dropped").value());
+
+  // 2048 bytes have reached the limit.
+  log_file->write("b");
+  log_file->write("b");
+  EXPECT_EQ(2UL, store_.counter("filesystem.write_buffered").value());
+  EXPECT_EQ(2UL, store_.counter("filesystem.write_dropped").value());
+  EXPECT_EQ(2048UL,
+            store_.gauge("filesystem.write_total_buffered", Stats::Gauge::ImportMode::Accumulate)
+                .value());
+
+  unblock_write.Notify();
+  EXPECT_TRUE(file_->waitForEventCount(file_->num_writes_, 2));
+  EXPECT_TRUE(waitForGauge("filesystem.write_total_buffered", Eq(0)));
+
+  // Writes are accepted again once the buffered data is written.
+  log_file->write("c");
+  EXPECT_EQ(3UL, store_.counter("filesystem.write_buffered").value());
+  EXPECT_EQ(2UL, store_.counter("filesystem.write_dropped").value());
+
+  timer->invokeCallback();
+  EXPECT_TRUE(file_->waitForEventCount(file_->num_writes_, 3));
+  EXPECT_TRUE(waitForGauge("filesystem.write_total_buffered", Eq(0)));
 
   EXPECT_CALL(*file_, close_()).WillOnce(Return(ByMove(Filesystem::resultSuccess<bool>(true))));
 }

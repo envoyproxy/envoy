@@ -10,7 +10,6 @@
 #include "envoy/access_log/access_log.h"
 #include "envoy/buffer/buffer.h"
 #include "envoy/common/platform.h"
-#include "envoy/config/core/v3/base.pb.h"
 #include "envoy/network/io_handle.h"
 #include "envoy/network/socket.h"
 #include "envoy/stats/scope.h"
@@ -23,6 +22,7 @@
 #include "source/common/network/socket_interface.h"
 #include "source/common/stats/timespan_impl.h"
 #include "source/common/upstream/load_balancer_context_base.h"
+#include "source/extensions/bootstrap/reverse_tunnel/common/handshake_initiator.h"
 #include "source/extensions/bootstrap/reverse_tunnel/common/reverse_connection_utility.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/downstream_reverse_connection_io_handle.h"
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/rc_connection_wrapper.h"
@@ -41,7 +41,6 @@ namespace ReverseConnection {
 // Forward declarations.
 class ReverseTunnelInitiatorExtension;
 class ReverseConnectionIOHandle;
-struct HandshakeHeader;
 
 namespace {
 // HTTP protocol constants.
@@ -89,12 +88,9 @@ struct ReverseConnectionSocketConfig {
   std::string src_cluster_id; // Cluster identifier of local envoy instance.
   std::string src_node_id;    // Node identifier of local envoy instance.
   std::string src_tenant_id;  // Tenant identifier of local envoy instance.
-  std::string request_path{
-      std::string(ReverseConnectionUtility::DEFAULT_REVERSE_TUNNEL_REQUEST_PATH)};
-  std::vector<envoy::config::core::v3::HeaderValueOption>
-      additional_headers;       // Additional headers for the handshake request.
-  bool use_http_upgrade{false}; // Negotiate handshake as HTTP/1.1 Upgrade -> 101.
-  std::shared_ptr<const std::vector<HandshakeHeader>> handshake_headers;
+  // Creates the per-connection initiator handshake. Always set by the extension; a dial without
+  // one fails.
+  std::shared_ptr<const InitiatorHandshakeConfigurator> handshake_configurator;
   // How often to re-check each host and dial missing tunnels.
   uint64_t maintain_interval_ms{ReverseConnectionUtility::kDefaultMaintainIntervalMs};
   // Deadline for receiving the handshake response after a dial opens the connection.
@@ -138,7 +134,7 @@ public:
    */
   ReverseConnectionIOHandle(os_fd_t fd, const ReverseConnectionSocketConfig& config,
                             Upstream::ClusterManager& cluster_manager,
-                            ReverseTunnelInitiatorExtension* extension, Stats::Scope& scope);
+                            ReverseTunnelInitiatorExtension& extension, Stats::Scope& scope);
 
   ~ReverseConnectionIOHandle() override;
 
@@ -269,13 +265,15 @@ public:
    * Called when a reverse connection handshake completes. This method wakes up accept() if the
    * reverse connection handshake was successful. If not, it performs necessary cleanup and triggers
    * backoff for the host.
-   * @param error error message if the handshake failed, empty string if successful.
+   * @param outcome the terminal handshake outcome; success flag drives accept, message drives the
+   * access log on failure.
    * @param wrapper pointer to the connection wrapper that wraps over the established connection.
    * @param closed whether the connection was closed during handshake.
    * @param retry_after optional server-provided cool-off hint (from a ``Retry-After`` header on a
    * 429 handshake response) to use as the per-host backoff; ignored when unset.
    */
-  void onConnectionDone(const std::string& error, RCConnectionWrapper* wrapper, bool closed,
+  void onConnectionDone(std::string connection_key, const HandshakeOutcome& outcome,
+                        RCConnectionWrapper* wrapper, bool closed,
                         std::optional<std::chrono::milliseconds> retry_after = std::nullopt);
 
   // Backoff logic for connection failures.
@@ -312,7 +310,7 @@ public:
    * @param new_state the new state to set for the connection.
    */
   void updateConnectionState(const std::string& host_address, const std::string& cluster_name,
-                             const std::string& connection_key, ReverseConnectionState new_state);
+                             absl::string_view connection_key, ReverseConnectionState new_state);
 
   /**
    * Update state-specific gauge using switch case logic (combined increment/decrement).
@@ -331,7 +329,7 @@ public:
    * @param connection_key the unique key identifying the connection.
    */
   void removeConnectionState(const std::string& host_address, const std::string& cluster_name,
-                             const std::string& connection_key);
+                             absl::string_view connection_key);
 
   /**
    * Handle downstream connection closure: drop the key from tracking (if still present) and always
@@ -340,7 +338,7 @@ public:
    * @param connection_key the unique key identifying the closed connection.
    * @param connection_id the initiator's per-connection identifier for the closed connection.
    */
-  void onDownstreamConnectionClosed(const std::string& connection_key, uint64_t connection_id);
+  void onDownstreamConnectionClosed(absl::string_view connection_key, uint64_t connection_id);
 
   /**
    * Drop a tunnel from tracking because it has begun draining (the downstream HCM sent a
@@ -351,10 +349,10 @@ public:
    * because the key was already dropped) so the close can be correlated via connection_key /
    * connection_id.
    *
-   * @param connection_key the local-address string of the outbound tunnel socket.
+   * @param connection_key the per-connection reverse tunnel identifier (UUID).
    * @param connection_id the initiator's per-connection identifier for access-log correlation.
    */
-  void markTunnelDrainingAndDialReplacement(const std::string& connection_key,
+  void markTunnelDrainingAndDialReplacement(absl::string_view connection_key,
                                             uint64_t connection_id);
 
   /**
@@ -375,7 +373,7 @@ public:
    * @return {host_address, cluster_name} of the owning host, or empty strings if the key was not
    *         tracked (already removed or the host was pruned).
    */
-  std::pair<std::string, std::string> dropTunnelFromTracking(const std::string& connection_key);
+  std::pair<std::string, std::string> dropTunnelFromTracking(absl::string_view connection_key);
 
   /**
    * Child DownstreamReverseConnectionIOHandles register/unregister here at construction/destruction
@@ -397,39 +395,23 @@ public:
 
   /**
    * Get pointer to the downstream extension for stats updates.
-   * @return pointer to the extension, nullptr if not available
+   * @return reference to the extension
    */
-  ReverseTunnelInitiatorExtension* getDownstreamExtension() const;
-
-  /**
-   * @return reference to the configured HTTP handshake request path.
-   */
-  const std::string& requestPath() const { return config_.request_path; }
-
-  /**
-   * @return reference to the additional headers for the handshake request.
-   */
-  const std::vector<envoy::config::core::v3::HeaderValueOption>& additionalHeaders() const {
-    return config_.additional_headers;
-  }
-
-  /**
-   * @return whether the handshake is negotiated as an HTTP/1.1 Upgrade exchange.
-   */
-  bool useHttpUpgrade() const { return config_.use_http_upgrade; }
-
-  /**
-   * @return handshake headers (key + append action + value formatter), or nullptr if none.
-   */
-  const std::shared_ptr<const std::vector<HandshakeHeader>>& handshakeHeaders() const {
-    return config_.handshake_headers;
-  }
+  ReverseTunnelInitiatorExtension& getDownstreamExtension() const { return extension_; }
 
   /**
    * @return the handshake response deadline applied to each dial attempt.
    */
   std::chrono::milliseconds handshakeTimeout() const {
     return std::chrono::milliseconds(config_.handshake_timeout_ms);
+  }
+
+  /**
+   * @return the factory creating per-connection initiator handshakes. Null only when the socket
+   * was built without the extension, in which case a dial fails.
+   */
+  const InitiatorHandshakeConfigurator* handshakeConfigurator() const {
+    return config_.handshake_configurator.get();
   }
 
   /**
@@ -484,9 +466,8 @@ private:
    * @param cluster_name the name of the cluster the host belongs to
    * @param host_address the address of the host to connect to
    * @param host the host object containing connection information
-   * @return true if connection initiation was successful, false otherwise
    */
-  bool initiateOneReverseConnection(const std::string& cluster_name,
+  void initiateOneReverseConnection(const std::string& cluster_name,
                                     const std::string& host_address,
                                     Upstream::HostConstSharedPtr host);
 
@@ -505,7 +486,7 @@ private:
    * @param error_message the error message (empty on success)
    */
   void emitAccessLog(const std::string& event, const std::string& host_address,
-                     const std::string& cluster_name, const std::string& connection_key,
+                     const std::string& cluster_name, absl::string_view connection_key,
                      std::optional<uint64_t> connection_id, const std::string& error_message);
 
   /**
@@ -573,7 +554,7 @@ private:
   // Core components
   const ReverseConnectionSocketConfig config_; // Configuration for reverse connections
   Upstream::ClusterManager& cluster_manager_;
-  ReverseTunnelInitiatorExtension* extension_;
+  ReverseTunnelInitiatorExtension& extension_;
   Stats::Scope& scope_; // Stats scope, forwarded to handles created by duplicate().
 
   // Connection wrapper management
@@ -585,6 +566,7 @@ private:
   // An established tunnel awaiting accept(), with any bytes the responder coalesced with the
   // handshake response so accept() can replay them before reading the socket.
   struct EstablishedConnection {
+    std::string reverse_connection_id;
     Envoy::Network::ClientConnectionPtr connection;
     Buffer::InstancePtr residual_bytes;
   };

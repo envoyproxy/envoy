@@ -49,6 +49,11 @@ static_resources:
                   - name: jwt-assertion
                   forward: true
                   forward_payload_header: x-jwt-payload
+              rules:
+              - match:
+                  prefix: /
+                requires:
+                  provider_name: provider_name2
           - name: envoy.filters.http.router
             typed_config:
               "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router

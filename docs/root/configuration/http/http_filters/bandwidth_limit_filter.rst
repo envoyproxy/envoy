@@ -23,11 +23,17 @@ Example configuration
 
 Example filter configuration for a globally disabled bandwidth limiter but enabled for a specific route:
 
-.. literalinclude:: _include/bandwidth-limit-filter.yaml
-    :language: yaml
-    :lines: 11-53
-    :emphasize-lines: 9-25
-    :caption: :download:`bandwidth-limit-filter.yaml <_include/bandwidth-limit-filter.yaml>`
+.. yamlinclude:: _include/bandwidth-limit-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config
+    :emphasize:
+       route_config.virtual_hosts[name=local_service]
+          routes[0]
+          typed_per_filter_config
+       http_filters[name=envoy.filters.http.bandwidth_limit]
 
 Note that if this filter is configured as globally disabled and there are no virtual host or route level
 token buckets, no bandwidth limiting will be applied.

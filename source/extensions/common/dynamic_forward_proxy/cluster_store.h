@@ -63,7 +63,8 @@ private:
     absl::Mutex mutex_;
   };
 
-  ClusterStoreType& getClusterStore() { MUTABLE_CONSTRUCT_ON_FIRST_USE(ClusterStoreType); }
+  ClusterStoreType& getClusterStore() { return cluster_store_; }
+  ClusterStoreType cluster_store_;
 };
 
 using DFPClusterStoreSharedPtr = std::shared_ptr<DFPClusterStore>;

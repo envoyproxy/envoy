@@ -29,7 +29,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // populate `opentelemetry.proto.collector.v1.logs.ExportLogsServiceRequest.resource_logs <https://github.com/open-telemetry/opentelemetry-proto/blob/main/opentelemetry/proto/collector/logs/v1/logs_service.proto>`_.
 // In addition, the request start time is set in the dedicated field.
 // [#extension: envoy.access_loggers.open_telemetry]
-// [#next-free-field: 16]
+// [#next-free-field: 17]
 message OpenTelemetryAccessLogConfig {
   // [#comment:TODO(itamarkam): add 'filter_state_objects_to_log' to logs.]
   // Deprecated. Use ``grpc_service`` or ``http_service`` instead.
@@ -112,4 +112,24 @@ message OpenTelemetryAccessLogConfig {
 
   // Custom tags to include as log attributes.
   repeated type.tracing.v3.CustomTag custom_tags = 14;
+
+  // Optional maximum length in bytes for each formatted ``string_value`` produced by the ``body``
+  // and ``attributes`` access log templates. The limit applies independently to every string leaf,
+  // including entries nested in ``kvlist_value`` and ``array_value``; values exceeding it are
+  // truncated at a valid UTF-8 codepoint boundary. This bounds the size of individual values but
+  // not of a whole ``LogRecord`` or export batch: multiple formatted values on one record still add
+  // up, and :ref:`buffer_size_bytes
+  // <envoy_v3_api_field_extensions.access_loggers.open_telemetry.v3.OpenTelemetryAccessLogConfig.buffer_size_bytes>`
+  // is only a soft flush threshold.
+  //
+  // Values from :ref:`filter_state_objects_to_log
+  // <envoy_v3_api_field_extensions.access_loggers.open_telemetry.v3.OpenTelemetryAccessLogConfig.filter_state_objects_to_log>`,
+  // :ref:`custom_tags
+  // <envoy_v3_api_field_extensions.access_loggers.open_telemetry.v3.OpenTelemetryAccessLogConfig.custom_tags>`
+  // and :ref:`resource_attributes
+  // <envoy_v3_api_field_extensions.access_loggers.open_telemetry.v3.OpenTelemetryAccessLogConfig.resource_attributes>`
+  // are not truncated or UTF-8 sanitized by this setting.
+  //
+  // Defaults to 0, which disables truncation.
+  uint32 max_formatted_value_length = 16;
 }

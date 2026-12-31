@@ -142,11 +142,14 @@ protected:
   };
 
   /**
-   * Base class for a static lookup table that converts a string key into an O(1) header.
+   * Base class for a static lookup table that converts a string key into an O(1) header. Each
+   * value points at the header's entry in the finalized CustomInlineHeaderRegistry, which holds
+   * both the key and the inline slot index. The registry is a std::map that is never destroyed and
+   * whose nodes never move, so the pointers stay valid, and a miss returns nullptr.
    */
   template <class Interface>
   struct StaticLookupTable
-      : public CompiledStringMap<std::function<StaticLookupResponse(HeaderMapImpl&)>> {
+      : public CompiledStringMap<const CustomInlineHeaderRegistry::RegistrationMap::value_type*> {
     StaticLookupTable();
 
     std::vector<KV> finalizedTable() {
@@ -156,9 +159,7 @@ protected:
       std::vector<KV> input;
       input.reserve(size_);
       for (const auto& header : headers) {
-        input.emplace_back(header.first.get(), [&header](HeaderMapImpl& h) -> StaticLookupResponse {
-          return {&h.inlineHeaders()[header.second], &header.first};
-        });
+        input.emplace_back(header.first.get(), &header);
       }
       return input;
     }
@@ -176,15 +177,15 @@ protected:
 
     static std::optional<StaticLookupResponse> lookup(HeaderMapImpl& header_map,
                                                       absl::string_view key) {
-      const auto& entry = ConstSingleton<StaticLookupTable>::get().find(key);
+      const auto* entry = ConstSingleton<StaticLookupTable>::get().find(key);
       if (entry != nullptr) {
-        return entry(header_map);
+        return StaticLookupResponse{&header_map.inlineHeaders()[entry->second], &entry->first};
       } else {
         return std::nullopt;
       }
     }
 
-    // This is the size of the number of callbacks; in the case of Requests,
+    // This is the number of registered inline headers; in the case of Requests,
     // this is one smaller than the number of entries in the lookup table,
     // because of legacy `host` mapping to the same thing as `:authority`.
     size_t size_;
@@ -242,13 +243,18 @@ protected:
       if (!lazy_map_.empty()) {
         // Lazy map is used, iterate over its elements and remove those that satisfy the predicate
         // from the map and from the list.
+        // Each map key is a view into the key of the first entry inserted for it. If that entry is
+        // removed while other entries with the same key remain, the map key would dangle.
+        bool removed_map_key_owner = false;
         for (auto map_it = lazy_map_.begin(); map_it != lazy_map_.end();) {
           auto& values_vec = map_it->second;
           ASSERT(!values_vec.empty());
           // The following call to absl::erase_if removes the elements that satisfy the
           // UnaryPredicate and resizes the vector.
+          bool removed_key_owner = false;
           absl::erase_if(values_vec, [&](HeaderNode it) {
             if (p(*(it->entry_))) {
+              removed_key_owner |= map_it->first.data() == it->key().getStringView().data();
               // Remove the element from the list.
               if (pseudo_headers_end_ == it->entry_) {
                 pseudo_headers_end_++;
@@ -263,8 +269,13 @@ protected:
           if (values_vec.empty()) {
             lazy_map_.erase(map_it++);
           } else {
+            removed_map_key_owner |= removed_key_owner;
             map_it++;
           }
+        }
+        // Drop the map so that the next lookup rebuilds it with keys that point into live entries.
+        if (removed_map_key_owner) {
+          lazy_map_.clear();
         }
       } else {
         // The lazy map isn't used, iterate over the list elements and remove elements that satisfy

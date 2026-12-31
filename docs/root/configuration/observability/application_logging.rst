@@ -31,17 +31,8 @@ It is possible to use the bootstrap config :ref:`json_format <envoy_v3_api_field
 to print the logs in custom JSON format. The JSON format struct can support all the format flags that are specified in :ref:`command line options <operations_cli>`,
 except for the ``%v`` and ``%_`` flags, as they may break the JSON structure log. Instead, use the ``%j`` flag. Example:
 
-.. code-block:: yaml
-
-  application_log_config:
-    log_format:
-      json_format:
-        Timestamp: "%Y-%m-%dT%T.%F"
-        ThreadId: "%t"
-        SourceLine: "%s:%#"
-        Level: "%l"
-        Message: "%j"
-        FixedValue: "SomeFixedValue"
+.. yamlinclude:: _include/application-logging-json-format.yaml
+    :path: application_log_config
 
 .. note::
   Setting both ``application_log_config.log_format`` and CLI option ``--log-format`` is not allowed, and will cause a bootstrap error.

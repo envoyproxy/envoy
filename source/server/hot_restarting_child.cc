@@ -135,7 +135,10 @@ void HotRestartingChild::onForwardedUdpPacket(uint32_t worker_index,
     // We send to the worker index from the parent instance.
     // In the case that the number of workers changes between instances,
     // or the quic connection id generator changes how it selects worker
-    // ids, the hot restart packet transfer will fail.
+    // ids, packets may reach a different worker than the one this instance
+    // would have picked. A parent index this instance does not have (the
+    // parent ran more workers) is mapped by the router onto index % concurrency
+    // rather than read past its workers.
     //
     // One option would be to dispatch an onData call to have the receiving
     // worker forward the packet if the calculated destination differs from
@@ -336,6 +339,52 @@ HotRestartingChild::sendParentAdminShutdownRequest() {
       static_cast<time_t>(
           wrapped_reply->reply().shutdown_admin().original_start_time_unix_seconds()),
       wrapped_reply->reply().shutdown_admin().enable_reuse_port_default()};
+}
+
+std::optional<bool> HotRestartingChild::parentReadyToTerminate() {
+  if (parent_terminated_ || parent_unresponsive_ || parent_lacks_drain_status_) {
+    return std::nullopt;
+  }
+
+  bool stop_udp_listeners;
+  {
+    absl::MutexLock lock(registry_mu_);
+    stop_udp_listeners = parent_drained_;
+  }
+  HotRestartMessage wrapped_request;
+  wrapped_request.mutable_request()->mutable_drain_status()->set_stop_udp_listeners(
+      stop_udp_listeners);
+  // A parent that already exited must not take the child down with it.
+  switch (main_rpc_stream_.trySendHotRestartMessage(parent_address_, wrapped_request)) {
+  case RpcStream::SendResult::Sent:
+    break;
+  case RpcStream::SendResult::ConnectionRefused:
+    onParentGone("its socket refused the drain status request");
+    return std::nullopt;
+  case RpcStream::SendResult::TimedOut:
+    onParentUnreachable("the drain status request timed out");
+    return std::nullopt;
+  }
+
+  std::unique_ptr<HotRestartMessage> wrapped_reply = waitForParentReply();
+  if (wrapped_reply == nullptr) {
+    return std::nullopt;
+  }
+  if (!main_rpc_stream_.replyIsExpectedType(wrapped_reply.get(),
+                                            HotRestartMessage::Reply::kDrainStatus)) {
+    ENVOY_LOG(warn,
+              "hot restart parent does not report drain status; waiting for its shutdown time");
+    parent_lacks_drain_status_ = true;
+    return std::nullopt;
+  }
+  const HotRestartMessage::Reply::DrainStatus& status = wrapped_reply->reply().drain_status();
+  if (status.udp_listeners_drained() && !stop_udp_listeners) {
+    allDrainsImplicitlyComplete();
+    // Now that we read the inherited UDP sockets, ask the parent to stop reading them.
+    return parentReadyToTerminate();
+  }
+  // Deliver the packets the parent forwarded before it replied.
+  return status.ready_to_terminate() && onSocketEventUdpForwarding().ok();
 }
 
 void HotRestartingChild::sendParentTerminateRequest() {

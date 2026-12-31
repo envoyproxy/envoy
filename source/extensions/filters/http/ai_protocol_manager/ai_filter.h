@@ -111,6 +111,12 @@ public:
   // applies is counted, since nothing else shows it is ignored.
   virtual BindingUse bindingUse() const { return {}; }
 
+  // Whether this filter inspects or transforms responses (`encodeSSE` / `encodeUnary`).
+  // Defaults to true so response-capable filters fail safe; request-only filters (such as
+  // `SyncAiFilter` subclasses) override this to false so the HTTP filter skips response
+  // buffering, parsing, and re-serialization when no filter in the chain handles responses.
+  virtual bool handlesResponse() const { return true; }
+
   // Invoked when an AI request arrives.
   // Returns absl::OkStatus() on normal completion, or an error status on failure.
   virtual Coroutine::Task<absl::Status> decode(AiRequestReceiver receive_request,
@@ -153,10 +159,12 @@ struct AiFilterContext {
   uint64_t request_payload_bytes{0};
   // Route-declared response/backend wire API; Unspecified when the route named none.
   LLMProtocol response_protocol = LLMProtocol::Unspecified;
-  // How the route's clients and its backend carry their APIs on HTTP; null when the route names
-  // none, and the request's when filter state names an API other than the route's. The
-  // envoy.ai.binding.request and envoy.ai.binding.response filter state objects replace them.
+  // Resolved client binding: `envoy.ai.binding.request` filter state, else the route's request
+  // binding (lapsing when filter state overrides the route's request API); null when neither
+  // names one. `AiRequest::bindingRead()` is the client's path read under it.
   LlmBindingConstSharedPtr request_binding{};
+  // Route-declared backend binding; null when the route names none. The
+  // `envoy.ai.binding.response` filter state object replaces it.
   LlmBindingConstSharedPtr response_binding{};
 };
 

@@ -78,6 +78,12 @@ public:
   void initCache() {
     cache_ =
         *http_cache_factory_->getCache(cacheConfig(testConfig()), context_.server_factory_context_);
+
+    // Creating the cache wakes the eviction thread to measure the cache directory, and that pass
+    // sets the size gauges from the cache's atomic size totals. Wait for it, so it can't land
+    // between a test's trackFileAdded() updating the totals and updating the gauges, which counts
+    // that file twice.
+    waitForEvictionThreadIdle();
   }
 
   void waitForEvictionThreadIdle() { cache()->cache_eviction_thread_.waitForIdle(); }

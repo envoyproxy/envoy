@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 
@@ -221,13 +222,14 @@ absl::Status Schema::validateNull(const nlohmann::json& json, absl::string_view 
   return absl::OkStatus();
 }
 
-absl::Status Schema::validateObject(const nlohmann::json& json, absl::string_view path) const {
+absl::Status Schema::validateObject(const nlohmann::json& json, absl::string_view path,
+                                    absl::Span<const absl::string_view> supplied) const {
   if (!json.is_object()) {
     return absl::InvalidArgumentError(absl::StrCat(
         "field '", path, "' has invalid type: expected object, got ", jsonTypeName(json)));
   }
   for (const Property& prop : properties_) {
-    bool found = false;
+    bool found = absl::c_linear_search(supplied, prop.name);
     auto validate_key = [&](const std::string& key) -> absl::Status {
       auto it = json.find(key);
       if (it == json.end()) {
@@ -255,7 +257,11 @@ absl::Status Schema::validateObject(const nlohmann::json& json, absl::string_vie
           absl::StrCat("missing required field: ", makeChildPath(path, prop.name)));
     }
   }
+  // A property is set by a non-null value in the body or, like a required field, by `supplied`.
   auto is_property_set = [&](absl::string_view prop_name) -> bool {
+    if (absl::c_linear_search(supplied, prop_name)) {
+      return true;
+    }
     auto is_non_null = [&](const std::string& key) -> bool {
       auto it = json.find(key);
       return it != json.end() && !it->is_null();
@@ -285,6 +291,15 @@ absl::Status Schema::validateObject(const nlohmann::json& json, absl::string_vie
     if (present.size() > 1) {
       return absl::InvalidArgumentError(absl::StrCat(
           "field '", path, "' sets mutually exclusive fields: ", absl::StrJoin(present, ", ")));
+    }
+  }
+  for (const auto& group : at_least_one_of_) {
+    if (absl::c_none_of(group, is_property_set)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "missing required field: ",
+          absl::StrJoin(group, " or ", [&](std::string* out, const std::string& prop_name) {
+            absl::StrAppend(out, makeChildPath(path, prop_name));
+          })));
     }
   }
   if (!allow_unknown_fields_) {
@@ -345,7 +360,8 @@ absl::Status Schema::validateOneOf(const nlohmann::json& json, absl::string_view
                                                  absl::StrJoin(failure_reasons, "; "), "]"));
 }
 
-absl::Status Schema::validate(const nlohmann::json& json, absl::string_view path) const {
+absl::Status Schema::validate(const nlohmann::json& json, absl::string_view path,
+                              absl::Span<const absl::string_view> supplied) const {
   if (is_nullable_ && json.is_null()) {
     return absl::OkStatus();
   }
@@ -370,7 +386,7 @@ absl::Status Schema::validate(const nlohmann::json& json, absl::string_view path
   case Type::Any:
     break;
   case Type::Object:
-    status = validateObject(json, path);
+    status = validateObject(json, path, supplied);
     break;
   case Type::Array:
     status = validateArray(json, path);

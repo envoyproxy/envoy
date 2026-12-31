@@ -14,6 +14,7 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/buffer/zero_copy_input_stream_impl.h"
 #include "source/common/common/base64.h"
+#include "source/common/common/enum_to_int.h"
 #include "source/common/grpc/common.h"
 #include "source/common/http/headers.h"
 #include "source/common/json/json_loader.h"
@@ -46,6 +47,7 @@
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/container/flat_hash_map.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -100,6 +102,20 @@ TEST(HealthCheckerFactoryTest, CreateGrpc) {
                     .value()
                     .get()));
 }
+
+// Keeps health flags apart from the host, like MultiHealthChecker does for each of its health
+// checkers, so tests can check that a health checker sets its flags through the callbacks.
+class SeparateHealthFlagCallbacks : public HealthFlagCallbacks {
+public:
+  bool get(const Host& host, Host::HealthFlag flag) override {
+    return (flags_[&host] & enumToInt(flag)) != 0;
+  }
+  void set(Host& host, Host::HealthFlag flag) override { flags_[&host] |= enumToInt(flag); }
+  void clear(Host& host, Host::HealthFlag flag) override { flags_[&host] &= ~enumToInt(flag); }
+
+private:
+  absl::flat_hash_map<const Host*, uint32_t> flags_;
+};
 
 class TestHttpHealthCheckerImpl : public HttpHealthCheckerImpl {
 public:
@@ -734,6 +750,23 @@ public:
     addCompletionCallback();
   }
 
+  void setupResponseHeadersToMetadataHC() {
+    const std::string yaml = R"EOF(
+    timeout: 1s
+    interval: 1s
+    no_traffic_interval: 5s
+    interval_jitter: 1s
+    unhealthy_threshold: 2
+    healthy_threshold: 2
+    http_health_check:
+      path: /healthcheck
+      response_headers_to_metadata: ["X-Probe-Status", "x-probe-zone", "x-probe-missing"]
+    )EOF";
+
+    allocHealthChecker(yaml);
+    addCompletionCallback();
+  }
+
   void expectSessionCreate(const HostWithHealthCheckMap& health_check_map) {
     // Expectations are in LIFO order.
     TestSessionPtr new_test_session(new TestSession());
@@ -842,6 +875,13 @@ public:
     }
     test_sessions_[index]->stream_response_callbacks_->decodeTrailers(
         Http::ResponseTrailerMapPtr{new Http::TestResponseTrailerMapImpl{{"some", "trailer"}}});
+  }
+
+  // Completes the in-flight request of session `index` with a headers-only response.
+  void respondHeaders(size_t index,
+                      const std::initializer_list<std::pair<std::string, std::string>>& headers) {
+    test_sessions_[index]->stream_response_callbacks_->decodeHeaders(
+        std::make_unique<Http::TestResponseHeaderMapImpl>(headers), true);
   }
 
   void expectSessionCreate() { expectSessionCreate(health_checker_map_); }
@@ -954,6 +994,8 @@ public:
   std::vector<TestSessionPtr> test_sessions_;
   // Codec mocks that no codec client ever took ownership of, see expectNoCodecClient().
   std::vector<std::unique_ptr<Http::MockClientConnection>> unattached_codecs_;
+  // Declared before health_checker_ so that it outlives the health checker that uses it.
+  SeparateHealthFlagCallbacks separate_health_flag_callbacks_;
   std::shared_ptr<TestHttpHealthCheckerImpl> health_checker_;
   std::list<uint32_t> connection_index_;
   std::list<uint32_t> codec_index_;
@@ -1059,6 +1101,298 @@ TEST_F(HttpHealthCheckerImplTest, LastHealthCheckHttpStatusClearedOnNetworkFailu
                    ->hosts_[0]
                    ->lastHealthCheckHttpStatus()
                    .has_value());
+}
+
+// The configured response headers are attached to the host as health check metadata keyed by the
+// lower-cased header name. A header missing from the response has no entry, the values of a
+// repeated header are joined, and headers that are not configured are ignored.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataRecorded) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Unchanged));
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillOnce(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"},
+                     {"x-probe-status", "ok"},
+                     {"x-probe-zone", "a"},
+                     {"x-probe-zone", "b"},
+                     {"x-not-configured", "ignored"}});
+  EXPECT_THAT(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata(),
+              testing::UnorderedElementsAre(testing::Pair("x-probe-status", "ok"),
+                                            testing::Pair("x-probe-zone", "a,b")));
+}
+
+// Every complete response replaces the whole metadata map, including an unhealthy one, so a header
+// that disappears from the response disappears from the metadata.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataReplacedOnEveryResponse) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, _)).Times(2);
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillRepeatedly(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"}, {"x-probe-status", "ok"}, {"x-probe-zone", "a"}});
+  EXPECT_THAT(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata(),
+              testing::UnorderedElementsAre(testing::Pair("x-probe-status", "ok"),
+                                            testing::Pair("x-probe-zone", "a")));
+
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  expectStreamCreate(0);
+  test_sessions_[0]->interval_timer_->invokeCallback();
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  EXPECT_CALL(event_logger_, logEjectUnhealthy(_, _, _, _));
+  respondHeaders(0, {{":status", "503"}, {"x-probe-status", "draining"}});
+  EXPECT_THAT(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata(),
+              testing::UnorderedElementsAre(testing::Pair("x-probe-status", "draining")));
+}
+
+// A timeout clears the metadata so that HDS does not report the headers of an earlier response.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataClearedOnTimeout) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, _)).Times(2);
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _)).Times(2);
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillRepeatedly(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"}, {"x-probe-status", "ok"}});
+  EXPECT_FALSE(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata().empty());
+
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  expectStreamCreate(0);
+  test_sessions_[0]->interval_timer_->invokeCallback();
+  EXPECT_CALL(*test_sessions_[0]->client_connection_,
+              close(Network::ConnectionCloseType::Abort, _));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  test_sessions_[0]->timeout_timer_->invokeCallback();
+  EXPECT_TRUE(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata().empty());
+}
+
+// A connection failure while the request is in flight clears the metadata too. Unlike a timeout,
+// it is reported by the session itself rather than by the timeout handling of the base class.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataClearedOnDisconnect) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, _)).Times(2);
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _)).Times(2);
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillRepeatedly(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"}, {"x-probe-status", "ok"}});
+  EXPECT_FALSE(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata().empty());
+
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  expectStreamCreate(0);
+  test_sessions_[0]->interval_timer_->invokeCallback();
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  test_sessions_[0]->client_connection_->raiseEvent(Network::ConnectionEvent::RemoteClose);
+  EXPECT_EQ(1UL, cluster_->info_->stats_store_.counter("health_check.network_failure").value());
+  EXPECT_TRUE(cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata().empty());
+}
+
+// Header values come from the upstream and HDS reports them in protobuf strings: a value that is
+// not valid UTF-8 is sanitized, and a long one is truncated.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataSanitizesValues) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Unchanged));
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillOnce(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(
+      0,
+      {{":status", "200"}, {"x-probe-status", std::string(1000, 'a')}, {"x-probe-zone", "z\xff"}});
+  const auto& metadata =
+      cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->healthCheckMetadata();
+  EXPECT_EQ(std::string(256, 'a'), metadata.at("x-probe-status"));
+  EXPECT_EQ(MessageUtil::sanitizeUtf8String("z\xff"), metadata.at("x-probe-zone"));
+  EXPECT_NE("z\xff", metadata.at("x-probe-zone"));
+}
+
+// The host outlives the health checker's session and can be reused by a checker that does not
+// collect response headers, so the metadata is cleared once the session is gone.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataClearedWhenHostRemoved) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Unchanged));
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  const HostSharedPtr host = cluster_->prioritySet().getMockHostSet(0)->hosts_[0];
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillOnce(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"}, {"x-probe-status", "ok"}});
+  EXPECT_FALSE(host->healthCheckMetadata().empty());
+
+  EXPECT_CALL(*test_sessions_[0]->client_connection_,
+              close(Network::ConnectionCloseType::Abort, _));
+  cluster_->prioritySet().getMockHostSet(0)->hosts_.clear();
+  cluster_->prioritySet().getMockHostSet(0)->runCallbacks({}, {host});
+  EXPECT_TRUE(host->healthCheckMetadata().empty());
+}
+
+// An HDS update can replace the health checker and keep the host, so the metadata is also cleared
+// when the health checker is destroyed with its sessions.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataClearedWhenHealthCheckerDestroyed) {
+  setupResponseHeadersToMetadataHC();
+  EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Unchanged));
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  const HostSharedPtr host = cluster_->prioritySet().getMockHostSet(0)->hosts_[0];
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillOnce(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"}, {"x-probe-status", "ok"}});
+  EXPECT_FALSE(host->healthCheckMetadata().empty());
+
+  EXPECT_CALL(*test_sessions_[0]->client_connection_,
+              close(Network::ConnectionCloseType::Abort, _));
+  health_checker_.reset();
+  EXPECT_TRUE(host->healthCheckMetadata().empty());
+}
+
+// Without response_headers_to_metadata the checker never writes the host's health check metadata,
+// neither on a response nor on a network failure, so metadata set by anything else is preserved.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataUnsetLeavesMetadataUntouched) {
+  setupNoServiceValidationHC();
+  EXPECT_CALL(*this, onHostStatus(_, _)).Times(2);
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  const HostSharedPtr& host = cluster_->prioritySet().getMockHostSet(0)->hosts_[0];
+  host->setHealthCheckMetadata({{"owned-elsewhere", "x"}});
+  cluster_->info_->trafficStats()->upstream_cx_total_.inc();
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.max_interval", _)).Times(2);
+  EXPECT_CALL(runtime_.snapshot_, getInteger("health_check.min_interval", _))
+      .WillRepeatedly(Return(45000));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondHeaders(0, {{":status", "200"}, {"x-probe-status", "ok"}});
+  EXPECT_EQ(200U, host->lastHealthCheckHttpStatus());
+  EXPECT_THAT(host->healthCheckMetadata(),
+              testing::UnorderedElementsAre(testing::Pair("owned-elsewhere", "x")));
+
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  expectStreamCreate(0);
+  test_sessions_[0]->interval_timer_->invokeCallback();
+  EXPECT_CALL(*test_sessions_[0]->client_connection_,
+              close(Network::ConnectionCloseType::Abort, _));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  test_sessions_[0]->timeout_timer_->invokeCallback();
+  EXPECT_FALSE(host->lastHealthCheckHttpStatus().has_value());
+  EXPECT_THAT(host->healthCheckMetadata(),
+              testing::UnorderedElementsAre(testing::Pair("owned-elsewhere", "x")));
+}
+
+// HDS reports the response status code under ``http_status_code``, so a header of that name, in any
+// case, is rejected rather than allowed to overwrite it.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataRejectsReservedName) {
+  for (const std::string name : {"http_status_code", "HTTP_Status_Code"}) {
+    SCOPED_TRACE(name);
+    const std::string yaml = fmt::format(R"EOF(
+    timeout: 1s
+    interval: 1s
+    unhealthy_threshold: 2
+    healthy_threshold: 2
+    http_health_check:
+      path: /healthcheck
+      response_headers_to_metadata: ["x-probe-status", "{}"]
+    )EOF",
+                                         name);
+    EXPECT_THROW_WITH_MESSAGE(allocHealthChecker(yaml), EnvoyException,
+                              "response_headers_to_metadata of the health check of cluster "
+                              "fake_cluster cannot contain the reserved name 'http_status_code'");
+  }
+}
+
+// An empty header name could never match a response header, so it is rejected.
+TEST_F(HttpHealthCheckerImplTest, ResponseHeadersToMetadataRejectsEmptyName) {
+  const std::string yaml = R"EOF(
+    timeout: 1s
+    interval: 1s
+    unhealthy_threshold: 2
+    healthy_threshold: 2
+    http_health_check:
+      path: /healthcheck
+      response_headers_to_metadata: [""]
+    )EOF";
+  EXPECT_THROW(allocHealthChecker(yaml), ProtoValidationException);
 }
 
 // Tests that a failure to create the health check connection (e.g. a network namespace binding
@@ -3031,6 +3365,62 @@ TEST_F(HttpHealthCheckerImplTest, ImmediateFailure) {
             cluster_->prioritySet().getMockHostSet(0)->hosts_[0]->coarseHealth());
 }
 
+// With multiple health checks, each health checker sets its flags through the health flag
+// callbacks, and MultiHealthChecker overwrites the host's flags with the aggregate of them. So the
+// immediate health check fail flag must be set through the callbacks too, or it is lost.
+TEST_F(HttpHealthCheckerImplTest, ImmediateFailureSetsFlagThroughHealthFlagCallbacks) {
+  ON_CALL(context_, healthFlagCallbacks())
+      .WillByDefault(ReturnRef(separate_health_flag_callbacks_));
+  setupNoServiceValidationHC();
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Changed));
+  EXPECT_CALL(event_logger_, logEjectUnhealthy(_, _, _, _));
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  EXPECT_CALL(event_logger_, logUnhealthy(_, _, _, true, _));
+  respond(0, "503", false, false, true, false, std::nullopt, false, true);
+
+  Host& host = *cluster_->prioritySet().getMockHostSet(0)->hosts_[0];
+  EXPECT_TRUE(separate_health_flag_callbacks_.get(host, Host::HealthFlag::FAILED_ACTIVE_HC));
+  EXPECT_TRUE(
+      separate_health_flag_callbacks_.get(host, Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
+  // Nothing is set on the host directly.
+  EXPECT_EQ(0U, host.healthFlagsGetAll());
+}
+
+// Same as above, for a response that fails because its body does not match.
+TEST_F(HttpHealthCheckerImplTest, ImmediateFailExpectedResponseSetsFlagThroughHealthFlagCallbacks) {
+  ON_CALL(context_, healthFlagCallbacks())
+      .WillByDefault(ReturnRef(separate_health_flag_callbacks_));
+  setupServiceValidationWithNoBufferSizeHC("Everything OK");
+  EXPECT_CALL(*this, onHostStatus(_, HealthTransition::Changed));
+  EXPECT_CALL(event_logger_, logEjectUnhealthy(_, _, _, _));
+  EXPECT_CALL(event_logger_, logUnhealthy(_, _, _, true, _));
+
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  expectSessionCreate();
+  expectStreamCreate(0);
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(*test_sessions_[0]->interval_timer_, enableTimer(_, _));
+  EXPECT_CALL(*test_sessions_[0]->timeout_timer_, disableTimer());
+  respondBody(0, "200", {"Something Not OK"}, true);
+
+  Host& host = *cluster_->prioritySet().getMockHostSet(0)->hosts_[0];
+  EXPECT_TRUE(separate_health_flag_callbacks_.get(host, Host::HealthFlag::FAILED_ACTIVE_HC));
+  EXPECT_TRUE(
+      separate_health_flag_callbacks_.get(host, Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
+  EXPECT_EQ(0U, host.healthFlagsGetAll());
+}
+
 TEST_F(HttpHealthCheckerImplTest, HttpFailLogError) {
   setupNoServiceValidationHCAlwaysLogFailure();
   cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
@@ -3967,7 +4357,7 @@ TEST_F(HttpHealthCheckerImplTest, TransportSocketMatchCriteria) {
   expectStreamCreate(0);
   EXPECT_CALL(*test_sessions_[0]->timeout_timer_, enableTimer(_, _));
   health_checker_->start();
-  EXPECT_EQ(health_transport_socket_stats.total_match_count_.value(), 1);
+  EXPECT_EQ(health_transport_socket_stats.match_total_.value(), 1);
 }
 
 TEST_F(HttpHealthCheckerImplTest, NoTransportSocketMatchCriteria) {

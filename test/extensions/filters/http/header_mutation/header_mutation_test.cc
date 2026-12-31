@@ -1039,6 +1039,321 @@ TEST(HeaderMutationFilterTest, CustomFormatterTest) {
   EXPECT_EQ("TestFormatter", response_trailers.get_("flag-header"));
 }
 
+class RequestCookieMutationTest : public testing::Test {
+protected:
+  void initialize(const std::string& config_yaml,
+                  const std::vector<std::string>& route_config_yamls = {}) {
+    ProtoConfig proto_config;
+    TestUtility::loadFromYaml(config_yaml, proto_config);
+    absl::Status creation_status = absl::OkStatus();
+    config_ = std::make_shared<HeaderMutationConfig>(proto_config, context_, creation_status);
+    ASSERT_TRUE(creation_status.ok());
+
+    // Route configs are listed from the least specific level to the most specific level.
+    for (const std::string& route_config_yaml : route_config_yamls) {
+      PerRouteProtoConfig per_route_proto_config;
+      TestUtility::loadFromYaml(route_config_yaml, per_route_proto_config);
+      route_configs_.push_back(std::make_shared<PerRouteHeaderMutation>(per_route_proto_config,
+                                                                        context_, creation_status));
+      ASSERT_TRUE(creation_status.ok());
+    }
+  }
+
+  void decodeHeaders(Http::TestRequestHeaderMapImpl& headers) {
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+    HeaderMutation filter{config_};
+    filter.setDecoderFilterCallbacks(decoder_callbacks);
+
+    EXPECT_CALL(*decoder_callbacks.route_, perFilterConfigs(_))
+        .WillOnce([&](absl::string_view) -> Router::RouteSpecificFilterConfigs {
+          Router::RouteSpecificFilterConfigs configs;
+          for (const auto& route_config : route_configs_) {
+            configs.push_back(route_config.get());
+          }
+          return configs;
+        });
+
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter.decodeHeaders(headers, true));
+  }
+
+  // Returns the request cookies after decoding, one entry per cookie header.
+  std::vector<std::string> decodeCookies(const std::vector<std::string>& cookie_headers) {
+    Http::TestRequestHeaderMapImpl headers{
+        {":method", "GET"}, {":path", "/path"}, {":scheme", "http"}, {":authority", "host"}};
+    for (const std::string& cookie_header : cookie_headers) {
+      headers.addCopy(Http::LowerCaseString("cookie"), cookie_header);
+    }
+    decodeHeaders(headers);
+    return cookieValues(headers);
+  }
+
+  static std::vector<std::string> cookieValues(const Http::RequestHeaderMap& headers) {
+    std::vector<std::string> values;
+    const auto cookie_headers = headers.get(Http::LowerCaseString("cookie"));
+    for (size_t i = 0; i < cookie_headers.size(); i++) {
+      values.emplace_back(cookie_headers[i]->value().getStringView());
+    }
+    return values;
+  }
+
+  NiceMock<Server::Configuration::MockFactoryContext> context_;
+  HeaderMutationConfigSharedPtr config_;
+  std::vector<PerRouteHeaderMutationSharedPtr> route_configs_;
+};
+
+TEST_F(RequestCookieMutationTest, DisallowedCookies) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "b"
+        - prefix: "id-"
+  )EOF");
+
+  EXPECT_THAT(decodeCookies({"a=1; b=2; c=3; id-x=4; id-y=5"}), testing::ElementsAre("a=1; c=3"));
+  // Every cookie with a matching name is removed.
+  EXPECT_THAT(decodeCookies({"b=1; a=2; b=3"}), testing::ElementsAre("a=2"));
+  // Matching is case-sensitive unless the matcher sets ignore_case.
+  EXPECT_THAT(decodeCookies({"B=1; b=2"}), testing::ElementsAre("B=1"));
+  // Whitespace around a name does not prevent a removal.
+  EXPECT_THAT(decodeCookies({"a=1; b =2;\tb=3; id-z = 4"}), testing::ElementsAre("a=1"));
+  // An entry without '=' that does not match is kept.
+  EXPECT_THAT(decodeCookies({"flag; b=2"}), testing::ElementsAre("flag"));
+}
+
+TEST_F(RequestCookieMutationTest, DisallowedCookiesMatchEntriesWithoutEquals) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "b"
+        - prefix: "id-"
+  )EOF");
+
+  // Some parsers read an entry without '=' as a name with an empty value, so its whole text is
+  // matched against the disallowed list.
+  EXPECT_THAT(decodeCookies({"a=1; b"}), testing::ElementsAre("a=1"));
+  EXPECT_THAT(decodeCookies({"b; a=1; id-x"}), testing::ElementsAre("a=1"));
+  // Whitespace around the entry does not prevent a removal.
+  EXPECT_THAT(decodeCookies({"a=1;  b\t; c"}), testing::ElementsAre("a=1; c"));
+  // An entry left alone in its header removes the header.
+  EXPECT_THAT(decodeCookies({"a=1", "b"}), testing::ElementsAre("a=1"));
+  // Entries that do not match are kept, and the header is not modified.
+  EXPECT_THAT(decodeCookies({"a=1;bb;  c"}), testing::ElementsAre("a=1;bb;  c"));
+}
+
+TEST_F(RequestCookieMutationTest, EntriesWithoutEqualsAreNeverAllowed) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      allowed_cookies:
+        patterns:
+        - exact: "a"
+        - exact: "flag"
+      disallowed_cookies:
+        patterns:
+        - exact: "b"
+  )EOF");
+
+  // An entry without '=' is removed when allowed_cookies is set, even if its text matches.
+  EXPECT_THAT(decodeCookies({"a=1; flag; b; flag=2"}), testing::ElementsAre("a=1; flag=2"));
+}
+
+TEST_F(RequestCookieMutationTest, IgnoreCase) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "b"
+          ignore_case: true
+  )EOF");
+
+  EXPECT_THAT(decodeCookies({"a=1; B=2; b=3"}), testing::ElementsAre("a=1"));
+}
+
+TEST_F(RequestCookieMutationTest, OtherCookiesAreKeptAsTheyAre) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "b"
+  )EOF");
+
+  // Quoted values, values with '=' and entries without '=' are kept as they are. Only the
+  // separators and the whitespace around each cookie are rewritten.
+  EXPECT_THAT(decodeCookies({R"(a="x=y";flag;  b=2 ;c=3==;;)"}),
+              testing::ElementsAre(R"(a="x=y"; flag; c=3==)"));
+  // An empty name only matches a pattern that matches the empty string.
+  EXPECT_THAT(decodeCookies({"=1; b=2"}), testing::ElementsAre("=1"));
+}
+
+TEST_F(RequestCookieMutationTest, HeaderNotModifiedWhenNothingIsRemoved) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "b"
+  )EOF");
+
+  EXPECT_THAT(decodeCookies({"a=1;c=2;;  ab=3"}), testing::ElementsAre("a=1;c=2;;  ab=3"));
+  EXPECT_THAT(decodeCookies({"a=1", "c=2"}), testing::ElementsAre("a=1", "c=2"));
+  EXPECT_THAT(decodeCookies({}), testing::IsEmpty());
+}
+
+TEST_F(RequestCookieMutationTest, HeaderRemovedWhenEveryCookieIsRemoved) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "a"
+  )EOF");
+
+  EXPECT_THAT(decodeCookies({"a=1; a=2"}), testing::IsEmpty());
+  EXPECT_THAT(decodeCookies({"a=1", "a=2"}), testing::IsEmpty());
+}
+
+TEST_F(RequestCookieMutationTest, MultipleCookieHeaders) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "b"
+  )EOF");
+
+  // One header is kept per original header, and a header left empty is dropped.
+  EXPECT_THAT(decodeCookies({"a=1; b=2", "b=3", "c=4"}), testing::ElementsAre("a=1", "c=4"));
+}
+
+TEST_F(RequestCookieMutationTest, AllowedCookies) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      allowed_cookies:
+        patterns:
+        - exact: "a"
+        - prefix: "x-"
+  )EOF");
+
+  // Entries without '=' are removed too.
+  EXPECT_THAT(decodeCookies({"a=1; flag; b=2; x-1=3; a=4"}),
+              testing::ElementsAre("a=1; x-1=3; a=4"));
+  EXPECT_THAT(decodeCookies({"a=1; x-2=2"}), testing::ElementsAre("a=1; x-2=2"));
+  EXPECT_THAT(decodeCookies({"b=1; flag"}), testing::IsEmpty());
+}
+
+TEST_F(RequestCookieMutationTest, DisallowedCookiesOverrideAllowedCookies) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      allowed_cookies:
+        patterns:
+        - prefix: "a"
+      disallowed_cookies:
+        patterns:
+        - exact: "a2"
+        - exact: "b"
+  )EOF");
+
+  // a1: allowed only, kept. a2: allowed and disallowed, removed. b: disallowed only, removed.
+  // c: in neither list, removed because allowed_cookies is set.
+  EXPECT_THAT(decodeCookies({"a1=1; a2=2; b=3; c=4"}), testing::ElementsAre("a1=1"));
+}
+
+TEST_F(RequestCookieMutationTest, EmptyRulesDoNothing) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules: {}
+  )EOF");
+
+  EXPECT_THAT(decodeCookies({"a=1; flag"}), testing::ElementsAre("a=1; flag"));
+}
+
+TEST_F(RequestCookieMutationTest, AppliedAfterRequestMutationsAndBeforeQueryParameters) {
+  initialize(R"EOF(
+  mutations:
+    request_mutations:
+    - append:
+        header:
+          key: "cookie"
+          value: "added=1; other=2"
+        append_action: "ADD_IF_ABSENT"
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "added"
+    query_parameter_mutations:
+    - remove: "flag"
+  )EOF");
+
+  Http::TestRequestHeaderMapImpl headers{
+      {":method", "GET"}, {":path", "/path?flag=1"}, {":scheme", "http"}, {":authority", "host"}};
+  decodeHeaders(headers);
+  EXPECT_THAT(cookieValues(headers), testing::ElementsAre("other=2"));
+  EXPECT_EQ("/path", headers.getPathValue());
+}
+
+TEST_F(RequestCookieMutationTest, EveryLevelIsApplied) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      allowed_cookies:
+        patterns:
+        - exact: "a"
+        - exact: "b"
+        - exact: "c"
+  )EOF",
+             {R"EOF(
+  mutations:
+    request_cookie_rules:
+      allowed_cookies:
+        patterns:
+        - exact: "b"
+        - exact: "c"
+        - exact: "d"
+  )EOF",
+              R"EOF(
+  mutations:
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "c"
+  )EOF"});
+
+  // Only the cookies kept at every level remain, and 'c' is removed by a route level. The result
+  // does not depend on the order of the levels, because every level only removes cookies.
+  EXPECT_THAT(decodeCookies({"a=1; b=2; c=3; d=4; e=5"}), testing::ElementsAre("b=2"));
+}
+
+TEST_F(RequestCookieMutationTest, CookieAddedByLaterLevelIsForwarded) {
+  initialize(R"EOF(
+  mutations:
+    request_cookie_rules:
+      disallowed_cookies:
+        patterns:
+        - exact: "a"
+  )EOF",
+             {R"EOF(
+  mutations:
+    request_mutations:
+    - append:
+        header:
+          key: "cookie"
+          value: "a=1"
+        append_action: "APPEND_IF_EXISTS_OR_ADD"
+  )EOF"});
+
+  // The filter level removes the 'a' cookie of the request, but it does not check the one that the
+  // route level adds after it.
+  EXPECT_THAT(decodeCookies({"a=0; b=2"}), testing::ElementsAre("b=2", "a=1"));
+}
+
 } // namespace
 } // namespace HeaderMutation
 } // namespace HttpFilters

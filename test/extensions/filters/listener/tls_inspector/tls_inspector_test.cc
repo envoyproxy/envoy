@@ -15,6 +15,7 @@
 #include "test/mocks/api/mocks.h"
 #include "test/mocks/network/mocks.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/threadsafe_singleton_injector.h"
 
 #include "absl/strings/str_format.h"
@@ -178,7 +179,7 @@ public:
 
   void mockSysCallForPeek(std::vector<uint8_t>& client_hello, bool windows_recv = false) {
 #ifdef WIN32
-    // In some cases the syscall used for windows is recv, not readv.
+    // Single-slice reads in IoSocketHandleImpl::readv dispatch to os_sys_calls_.recv.
     if (windows_recv) {
       EXPECT_CALL(os_sys_calls_, recv(_, _, _, _))
           .WillOnce([=, &client_hello](os_fd_t, void* buffer, size_t length,
@@ -188,14 +189,14 @@ public:
             return Api::SysCallSizeResult{ssize_t(amount_to_copy), 0};
           });
     } else {
-      EXPECT_CALL(os_sys_calls_, readv(_, _, _))
+      EXPECT_CALL(os_sys_calls_, recv(_, _, _, _))
           .WillOnce(
-              [&client_hello](os_fd_t fd, const iovec* iov, int iovcnt) -> Api::SysCallSizeResult {
-                const size_t amount_to_copy = std::min(iov->iov_len, client_hello.size());
-                memcpy(iov->iov_base, client_hello.data(), amount_to_copy);
+              [&client_hello](os_fd_t, void* buffer, size_t length, int) -> Api::SysCallSizeResult {
+                const size_t amount_to_copy = std::min(length, client_hello.size());
+                memcpy(buffer, client_hello.data(), amount_to_copy);
                 return Api::SysCallSizeResult{ssize_t(amount_to_copy), 0};
               })
-          .WillOnce(Return(Api::SysCallSizeResult{ssize_t(-1), SOCKET_ERROR_AGAIN}));
+          .WillRepeatedly(Return(Api::SysCallSizeResult{ssize_t(-1), SOCKET_ERROR_AGAIN}));
     }
 #else
     (void)windows_recv;
@@ -213,8 +214,6 @@ public:
                const std::string& hash = {}, bool expect_alpn = true);
   void testJA4(const std::string& expected_ja4, const std::string& sni = "",
                const std::string& alpn = "");
-  void testJA4(testing::Matcher<absl::string_view> expected_ja4_matcher,
-               const std::string& sni = "", const std::string& alpn = "");
 
   NiceMock<Api::MockOsSysCalls> os_sys_calls_;
   TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> os_calls_{&os_sys_calls_};
@@ -315,14 +314,14 @@ TEST_P(TlsInspectorTest, MultipleReads) {
 #ifdef WIN32
   {
     InSequence s;
-    EXPECT_CALL(os_sys_calls_, readv(_, _, _))
+    EXPECT_CALL(os_sys_calls_, recv(_, _, _, _))
         .WillOnce(Return(Api::SysCallSizeResult{ssize_t(-1), SOCKET_ERROR_AGAIN}));
     for (size_t i = 0; i < client_hello.size(); i++) {
-      EXPECT_CALL(os_sys_calls_, readv(_, _, _))
-          .WillOnce([&client_hello, i](os_fd_t fd, const iovec* iov,
-                                       int iovcnt) -> Api::SysCallSizeResult {
-            ASSERT(iov->iov_len >= client_hello.size());
-            memcpy(iov->iov_base, client_hello.data() + i, 1);
+      EXPECT_CALL(os_sys_calls_, recv(_, _, _, _))
+          .WillOnce([&client_hello, i](os_fd_t, void* buffer, size_t length,
+                                       int) -> Api::SysCallSizeResult {
+            ASSERT(length >= client_hello.size());
+            memcpy(buffer, client_hello.data() + i, 1);
             return Api::SysCallSizeResult{ssize_t(1), 0};
           })
           .WillOnce(Return(Api::SysCallSizeResult{ssize_t(-1), SOCKET_ERROR_AGAIN}));
@@ -555,6 +554,48 @@ TEST_P(TlsInspectorTest, ConnectionJA3HashGREASE) {
   testJA3(fingerprint_with_grease, true, hash);
 }
 
+// Returns the `JA3` fingerprint of a curl ClientHello with GREASE values in its cipher suites,
+// extensions and supported groups, and sets `expected_hash` to the hash of the same fingerprint
+// without the GREASE groups if `filter_grease_groups` is true, or with them otherwise.
+std::string ja3FingerprintWithGreaseGroups(bool filter_grease_groups, std::string& expected_hash) {
+  const std::string version("771");
+  const std::string ciphers("49200-49196-49192-49188-49172-49162-159-107-57-52393-52392-52394-"
+                            "49199-49195-49191-49187-49171-49161-158-103-51-255");
+  const std::string extensions("0-11-10-13-16");
+  const std::string groups("29-23-24");
+  const std::string ec_formats("0");
+  // 0x0a0a and 0xfafa are GREASE values.
+  const std::string grease("2570-64250");
+  const std::string fingerprint_with_grease =
+      absl::StrCat(version, ",", grease, "-", ciphers, ",", grease, "-", extensions, ",", grease,
+                   "-", groups, ",", ec_formats);
+  const std::string expected =
+      absl::StrCat(version, ",", ciphers, ",", extensions, ",",
+                   filter_grease_groups ? "" : grease + "-", groups, ",", ec_formats);
+  uint8_t buf[MD5_DIGEST_LENGTH];
+  MD5(reinterpret_cast<const uint8_t*>(expected.data()), expected.size(), buf);
+  expected_hash = Envoy::Hex::encode(absl::Span<const uint8_t>(buf, MD5_DIGEST_LENGTH));
+  return fingerprint_with_grease;
+}
+
+// Test that GREASE values in the supported groups are left out of the `JA3` hash.
+TEST_P(TlsInspectorTest, ConnectionJA3HashGreaseSupportedGroups) {
+  std::string hash;
+  const std::string fingerprint = ja3FingerprintWithGreaseGroups(true, hash);
+  testJA3(fingerprint, true, hash);
+}
+
+// Test that GREASE values in the supported groups are kept in the `JA3` hash when
+// `envoy.reloadable_features.ja3_filter_grease_supported_groups` is false.
+TEST_P(TlsInspectorTest, ConnectionJA3HashGreaseSupportedGroupsLegacy) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.ja3_filter_grease_supported_groups", "false"}});
+  std::string hash;
+  const std::string fingerprint = ja3FingerprintWithGreaseGroups(false, hash);
+  testJA3(fingerprint, true, hash);
+}
+
 // Test that the filter sets the correct `JA3` hash with no elliptic curves or elliptic curve point
 // formats in ClientHello message. Fingerprint is from ja3er.com/getAllHashesJson.
 TEST_P(TlsInspectorTest, ConnectionJA3HashNoEllipticCurvesOrPointFormats) {
@@ -728,11 +769,6 @@ TEST_P(TlsInspectorTest, RequestedMaxReadSizeDoesNotGoBeyondMaxSize) {
 
 void TlsInspectorTest::testJA4(const std::string& expected_ja4, const std::string& sni,
                                const std::string& alpn) {
-  testJA4(testing::Matcher<absl::string_view>(expected_ja4), sni, alpn);
-}
-
-void TlsInspectorTest::testJA4(testing::Matcher<absl::string_view> expected_ja4_matcher,
-                               const std::string& sni, const std::string& alpn) {
   envoy::extensions::filters::listener::tls_inspector::v3::TlsInspector proto_config;
   proto_config.mutable_enable_ja4_fingerprinting()->set_value(true);
   cfg_ = std::make_shared<Config>(*store_.rootScope(), proto_config);
@@ -743,14 +779,14 @@ void TlsInspectorTest::testJA4(testing::Matcher<absl::string_view> expected_ja4_
   init();
   mockSysCallForPeek(client_hello);
 
-  EXPECT_CALL(socket_, setJA4Hash(expected_ja4_matcher));
+  EXPECT_CALL(socket_, setJA4Hash(absl::string_view(expected_ja4)));
 
   if (!sni.empty()) {
     EXPECT_CALL(socket_, setRequestedServerName(absl::string_view(sni)));
   }
 
   if (alpn.empty() || alpn[0] == 0) {
-    // No ALPN extension at all or empty ALPN list
+    // No ALPN extension at all, or an ALPN list that the filter ignores as malformed.
     EXPECT_CALL(socket_, setRequestedApplicationProtocols(_)).Times(0);
   } else {
     // Normal ALPN list
@@ -773,14 +809,10 @@ void TlsInspectorTest::testJA4(testing::Matcher<absl::string_view> expected_ja4_
 }
 
 const absl::flat_hash_map<uint16_t, std::string> basic_test_version_to_ja4_ = {
-    {TLS1_VERSION,
-     SSL_SELECT("t10i040500_cefcabfea53d_950472255fe9", "t10i130500_dcdf5333bb11_195413a0cc0f")},
-    {TLS1_1_VERSION,
-     SSL_SELECT("t11i040500_cefcabfea53d_950472255fe9", "t11i120600_ae7a23af395f_bae9ea5c9ec9")},
-    {TLS1_2_VERSION,
-     SSL_SELECT("t12i100600_a8cf61a50a39_0f3b2bcde21d", "t12i510700_86dbeb5bcae6_322a62d02564")},
-    {TLS1_3_VERSION,
-     SSL_SELECT("t13i030500_55b375c5d22e_678be4e4848e", "t13i030900_55b375c5d22e_3217d83565aa")}};
+    {TLS1_VERSION, "t10i040500_cefcabfea53d_950472255fe9"},
+    {TLS1_1_VERSION, "t11i040500_cefcabfea53d_950472255fe9"},
+    {TLS1_2_VERSION, "t12i100600_a8cf61a50a39_0f3b2bcde21d"},
+    {TLS1_3_VERSION, "t13i030500_55b375c5d22e_678be4e4848e"}};
 
 TEST_P(TlsInspectorTest, JA4Basic) {
   const uint16_t min_version = std::get<0>(GetParam());
@@ -788,22 +820,17 @@ TEST_P(TlsInspectorTest, JA4Basic) {
 
   std::string expected_value = (min_version == Config::TLS_MIN_SUPPORTED_VERSION &&
                                 max_version == Config::TLS_MAX_SUPPORTED_VERSION)
-                                   ? SSL_SELECT("t13i130900_f57a46bbacb6_78e6aca7449b",
-                                                "t13i550900_54f589121d70_3cecfd2c111c")
+                                   ? "t13i130900_f57a46bbacb6_78e6aca7449b"
                                    : basic_test_version_to_ja4_.at(min_version);
 
   testJA4(expected_value);
 }
 
 const absl::flat_hash_map<uint16_t, std::string> sni_test_version_to_ja4_ = {
-    {TLS1_VERSION,
-     SSL_SELECT("t10d040600_cefcabfea53d_950472255fe9", "t10d130600_dcdf5333bb11_195413a0cc0f")},
-    {TLS1_1_VERSION,
-     SSL_SELECT("t11d040600_cefcabfea53d_950472255fe9", "t11d120700_ae7a23af395f_bae9ea5c9ec9")},
-    {TLS1_2_VERSION,
-     SSL_SELECT("t12d100700_a8cf61a50a39_0f3b2bcde21d", "t12d510800_86dbeb5bcae6_322a62d02564")},
-    {TLS1_3_VERSION,
-     SSL_SELECT("t13d030600_55b375c5d22e_678be4e4848e", "t13d031000_55b375c5d22e_3217d83565aa")}};
+    {TLS1_VERSION, "t10d040600_cefcabfea53d_950472255fe9"},
+    {TLS1_1_VERSION, "t11d040600_cefcabfea53d_950472255fe9"},
+    {TLS1_2_VERSION, "t12d100700_a8cf61a50a39_0f3b2bcde21d"},
+    {TLS1_3_VERSION, "t13d030600_55b375c5d22e_678be4e4848e"}};
 
 TEST_P(TlsInspectorTest, JA4WithSNI) {
   const uint16_t min_version = std::get<0>(GetParam());
@@ -811,22 +838,17 @@ TEST_P(TlsInspectorTest, JA4WithSNI) {
 
   std::string expected_value = (min_version == Config::TLS_MIN_SUPPORTED_VERSION &&
                                 max_version == Config::TLS_MAX_SUPPORTED_VERSION)
-                                   ? SSL_SELECT("t13d131000_f57a46bbacb6_78e6aca7449b",
-                                                "t13d551000_54f589121d70_3cecfd2c111c")
+                                   ? "t13d131000_f57a46bbacb6_78e6aca7449b"
                                    : sni_test_version_to_ja4_.at(min_version);
 
   testJA4(expected_value, "example.com");
 }
 
 const absl::flat_hash_map<uint16_t, std::string> alpn_test_version_to_ja4_ = {
-    {TLS1_VERSION,
-     SSL_SELECT("t10i0406h2_cefcabfea53d_950472255fe9", "t10i1306h2_dcdf5333bb11_195413a0cc0f")},
-    {TLS1_1_VERSION,
-     SSL_SELECT("t11i0406h2_cefcabfea53d_950472255fe9", "t11i1207h2_ae7a23af395f_bae9ea5c9ec9")},
-    {TLS1_2_VERSION,
-     SSL_SELECT("t12i1007h2_a8cf61a50a39_0f3b2bcde21d", "t12i5108h2_86dbeb5bcae6_322a62d02564")},
-    {TLS1_3_VERSION,
-     SSL_SELECT("t13i0306h2_55b375c5d22e_678be4e4848e", "t13i0310h2_55b375c5d22e_3217d83565aa")}};
+    {TLS1_VERSION, "t10i0406h2_cefcabfea53d_950472255fe9"},
+    {TLS1_1_VERSION, "t11i0406h2_cefcabfea53d_950472255fe9"},
+    {TLS1_2_VERSION, "t12i1007h2_a8cf61a50a39_0f3b2bcde21d"},
+    {TLS1_3_VERSION, "t13i0306h2_55b375c5d22e_678be4e4848e"}};
 
 TEST_P(TlsInspectorTest, JA4WithALPN) {
   const uint16_t min_version = std::get<0>(GetParam());
@@ -834,49 +856,35 @@ TEST_P(TlsInspectorTest, JA4WithALPN) {
 
   std::string expected_value = (min_version == Config::TLS_MIN_SUPPORTED_VERSION &&
                                 max_version == Config::TLS_MAX_SUPPORTED_VERSION)
-                                   ? SSL_SELECT("t13i1310h2_f57a46bbacb6_78e6aca7449b",
-                                                "t13i5510h2_54f589121d70_3cecfd2c111c")
+                                   ? "t13i1310h2_f57a46bbacb6_78e6aca7449b"
                                    : alpn_test_version_to_ja4_.at(min_version);
 
   testJA4(expected_value, "", "\x02h2\x08http/1.1");
 }
 
 const absl::flat_hash_map<uint16_t, std::string> alpn_sni_test_version_to_ja4_ = {
-    {TLS1_VERSION,
-     SSL_SELECT("t10d0407h2_cefcabfea53d_950472255fe9", "t10d1307h2_dcdf5333bb11_195413a0cc0f")},
-    {TLS1_1_VERSION,
-     SSL_SELECT("t11d0407h2_cefcabfea53d_950472255fe9", "t11d1208h2_ae7a23af395f_bae9ea5c9ec9")},
-    {TLS1_2_VERSION,
-     SSL_SELECT("t12d1008h2_a8cf61a50a39_0f3b2bcde21d", "t12d5109h2_86dbeb5bcae6_322a62d02564")},
-    {TLS1_3_VERSION,
-     SSL_SELECT("t13d0307h2_55b375c5d22e_678be4e4848e", "t13d0311h2_55b375c5d22e_3217d83565aa")}};
+    {TLS1_VERSION, "t10d0407h2_cefcabfea53d_950472255fe9"},
+    {TLS1_1_VERSION, "t11d0407h2_cefcabfea53d_950472255fe9"},
+    {TLS1_2_VERSION, "t12d1008h2_a8cf61a50a39_0f3b2bcde21d"},
+    {TLS1_3_VERSION, "t13d0307h2_55b375c5d22e_678be4e4848e"}};
 
 TEST_P(TlsInspectorTest, JA4WithSNIAndALPN) {
   const uint16_t min_version = std::get<0>(GetParam());
   const uint16_t max_version = std::get<1>(GetParam());
 
-  testing::Matcher<absl::string_view> expected_value =
-      (min_version == Config::TLS_MIN_SUPPORTED_VERSION &&
-       max_version == Config::TLS_MAX_SUPPORTED_VERSION)
-          ? SSL_SELECT(testing::Matcher<absl::string_view>(
-                           testing::AnyOf(testing::Eq("t13d1312h2_f57a46bbacb6_ef7df7f74e48"),
-                                          testing::Eq("t13d1311h2_f57a46bbacb6_78e6aca7449b"))),
-                       testing::Matcher<absl::string_view>(
-                           testing::Eq("t13d5511h2_54f589121d70_3cecfd2c111c")))
-          : alpn_sni_test_version_to_ja4_.at(min_version);
+  std::string expected_value = (min_version == Config::TLS_MIN_SUPPORTED_VERSION &&
+                                max_version == Config::TLS_MAX_SUPPORTED_VERSION)
+                                   ? "t13d1311h2_f57a46bbacb6_78e6aca7449b"
+                                   : alpn_sni_test_version_to_ja4_.at(min_version);
 
   testJA4(expected_value, "example.com", "\x02h2\x08http/1.1");
 }
 
 const absl::flat_hash_map<uint16_t, std::string> alpn_single_char_test_version_to_ja4_ = {
-    {TLS1_VERSION,
-     SSL_SELECT("t10i0406hh_cefcabfea53d_950472255fe9", "t10i1306hh_dcdf5333bb11_195413a0cc0f")},
-    {TLS1_1_VERSION,
-     SSL_SELECT("t11i0406hh_cefcabfea53d_950472255fe9", "t11i1207hh_ae7a23af395f_bae9ea5c9ec9")},
-    {TLS1_2_VERSION,
-     SSL_SELECT("t12i1007hh_a8cf61a50a39_0f3b2bcde21d", "t12i5108hh_86dbeb5bcae6_322a62d02564")},
-    {TLS1_3_VERSION,
-     SSL_SELECT("t13i0306hh_55b375c5d22e_678be4e4848e", "t13i0310hh_55b375c5d22e_3217d83565aa")}};
+    {TLS1_VERSION, "t10i0406hh_cefcabfea53d_950472255fe9"},
+    {TLS1_1_VERSION, "t11i0406hh_cefcabfea53d_950472255fe9"},
+    {TLS1_2_VERSION, "t12i1007hh_a8cf61a50a39_0f3b2bcde21d"},
+    {TLS1_3_VERSION, "t13i0306hh_55b375c5d22e_678be4e4848e"}};
 
 TEST_P(TlsInspectorTest, JA4WithSingleCharacterALPN) {
   const uint16_t min_version = std::get<0>(GetParam());
@@ -887,40 +895,33 @@ TEST_P(TlsInspectorTest, JA4WithSingleCharacterALPN) {
   alpn.push_back(0x01); // length
   alpn.push_back('h');  // single character
 
-  std::string expected_ja4 =
-      (min_version == Config::TLS_MIN_SUPPORTED_VERSION &&
-       max_version == Config::TLS_MAX_SUPPORTED_VERSION)
-          ? SSL_SELECT("t13i1310hh_f57a46bbacb6_78e6aca7449b",
-                       "t13i5510hh_54f589121d70_3cecfd2c111c") // same char repeated
-          : alpn_single_char_test_version_to_ja4_.at(min_version);
+  std::string expected_ja4 = (min_version == Config::TLS_MIN_SUPPORTED_VERSION &&
+                              max_version == Config::TLS_MAX_SUPPORTED_VERSION)
+                                 ? "t13i1310hh_f57a46bbacb6_78e6aca7449b" // same char repeated
+                                 : alpn_single_char_test_version_to_ja4_.at(min_version);
 
   testJA4(expected_ja4, "", alpn);
 }
 
-const absl::flat_hash_map<uint16_t, std::string> no_alpn_test_version_to_ja4_ = {
-    {TLS1_VERSION,
-     SSL_SELECT("t10i040500_cefcabfea53d_950472255fe9", "t10i130500_dcdf5333bb11_195413a0cc0f")},
-    {TLS1_1_VERSION,
-     SSL_SELECT("t11i040500_cefcabfea53d_950472255fe9", "t11i120600_ae7a23af395f_bae9ea5c9ec9")},
-    {TLS1_2_VERSION,
-     SSL_SELECT("t12i100600_a8cf61a50a39_0f3b2bcde21d", "t12i510700_86dbeb5bcae6_322a62d02564")},
-    {TLS1_3_VERSION,
-     SSL_SELECT("t13i030500_55b375c5d22e_678be4e4848e", "t13i030900_55b375c5d22e_3217d83565aa")}};
+const absl::flat_hash_map<uint16_t, std::string> empty_alpn_test_version_to_ja4_ = {
+    {TLS1_VERSION, "t10i040600_cefcabfea53d_950472255fe9"},
+    {TLS1_1_VERSION, "t11i040600_cefcabfea53d_950472255fe9"},
+    {TLS1_2_VERSION, "t12i100700_a8cf61a50a39_0f3b2bcde21d"},
+    {TLS1_3_VERSION, "t13i030600_55b375c5d22e_678be4e4848e"}};
 
 TEST_P(TlsInspectorTest, JA4WithEmptyALPN) {
   const uint16_t min_version = std::get<0>(GetParam());
   const uint16_t max_version = std::get<1>(GetParam());
 
-  // Create empty ALPN list
+  // Create an ALPN list holding one zero-length protocol name. This is not valid ALPN, but it is
+  // what this test sends.
   std::string alpn;
   alpn.push_back(0x00); // zero length
 
-  std::string expected_ja4 =
-      (min_version == Config::TLS_MIN_SUPPORTED_VERSION &&
-       max_version == Config::TLS_MAX_SUPPORTED_VERSION)
-          ? SSL_SELECT("t13i130900_f57a46bbacb6_78e6aca7449b",
-                       "t13i550900_54f589121d70_3cecfd2c111c") // "00" for empty ALPN
-          : no_alpn_test_version_to_ja4_.at(min_version);
+  std::string expected_ja4 = (min_version == Config::TLS_MIN_SUPPORTED_VERSION &&
+                              max_version == Config::TLS_MAX_SUPPORTED_VERSION)
+                                 ? "t13i131000_f57a46bbacb6_78e6aca7449b" // "00" for empty ALPN
+                                 : empty_alpn_test_version_to_ja4_.at(min_version);
 
   testJA4(expected_ja4, "", alpn);
 }
@@ -986,8 +987,7 @@ TEST_P(TlsInspectorTest, JA4VersionFallback) {
   mockSysCallForPeek(client_hello);
 
   // Should fall back to ClientHello version field
-  std::string expected_ja4 =
-      SSL_SELECT("t12i100600_a8cf61a50a39_0f3b2bcde21d", "t12i510700_86dbeb5bcae6_322a62d02564");
+  std::string expected_ja4 = "t12i100600_a8cf61a50a39_0f3b2bcde21d";
   EXPECT_CALL(socket_, setJA4Hash(absl::string_view(expected_ja4)));
   EXPECT_CALL(socket_, setDetectedTransportProtocol(absl::string_view("tls")));
   EXPECT_CALL(socket_, detectedTransportProtocol()).Times(::testing::AnyNumber());
@@ -1035,14 +1035,10 @@ TEST_P(TlsInspectorTest, JA4EmptyExtensionsList) {
 }
 
 const absl::flat_hash_map<uint16_t, std::string> max_ciphers_test_version_to_ja4_ = {
-    {TLS1_VERSION,
-     SSL_SELECT("t10i990500_f254cf4fa23b_950472255fe9", "t10i990500_f254cf4fa23b_195413a0cc0f")},
-    {TLS1_1_VERSION,
-     SSL_SELECT("t11i990500_f254cf4fa23b_950472255fe9", "t11i990600_f254cf4fa23b_bae9ea5c9ec9")},
-    {TLS1_2_VERSION,
-     SSL_SELECT("t12i990600_f254cf4fa23b_0f3b2bcde21d", "t12i990700_f254cf4fa23b_322a62d02564")},
-    {TLS1_3_VERSION,
-     SSL_SELECT("t13i990500_b33cacf22aea_678be4e4848e", "t13i990900_b33cacf22aea_3217d83565aa")}};
+    {TLS1_VERSION, "t10i990500_f254cf4fa23b_950472255fe9"},
+    {TLS1_1_VERSION, "t11i990500_f254cf4fa23b_950472255fe9"},
+    {TLS1_2_VERSION, "t12i990600_f254cf4fa23b_0f3b2bcde21d"},
+    {TLS1_3_VERSION, "t13i990500_b33cacf22aea_678be4e4848e"}};
 
 TEST_P(TlsInspectorTest, JA4MaxValuesCiphers) {
   const uint16_t min_version = std::get<0>(GetParam());
@@ -1159,8 +1155,7 @@ TEST_P(TlsInspectorTest, JA4MaxValuesCiphers) {
   // Set up proper expectations for socket calls
   std::string expected_ja4 = (min_version == Config::TLS_MIN_SUPPORTED_VERSION &&
                               max_version == Config::TLS_MAX_SUPPORTED_VERSION)
-                                 ? SSL_SELECT("t13i990900_b33cacf22aea_78e6aca7449b",
-                                              "t13i990900_b33cacf22aea_3cecfd2c111c")
+                                 ? "t13i990900_b33cacf22aea_78e6aca7449b"
                                  : max_ciphers_test_version_to_ja4_.at(min_version);
 
   EXPECT_CALL(socket_, setDetectedTransportProtocol(absl::string_view("tls")));

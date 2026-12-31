@@ -165,6 +165,18 @@ public:
     return cluster_manager;
   }
 
+  // Access the production manager's owner for test-only decoration. Replace it on the main
+  // server thread before workers start, and keep the original manager alive in the decorator.
+  static Grpc::AsyncClientManagerPtr& grpcAsyncClientManagerForTest(ClusterManagerImpl& manager) {
+    return manager.async_client_manager_;
+  }
+
+  using ClusterData = ClusterManagerImpl::ClusterData;
+  using ClusterMap = ClusterManagerImpl::ClusterMap;
+
+  const ClusterMap& activeClusterData() const { return active_clusters_; }
+  const ClusterMap& warmingClusterData() const { return warming_clusters_; }
+
   std::map<std::string, std::reference_wrapper<Cluster>> activeClusters() {
     std::map<std::string, std::reference_wrapper<Cluster>> clusters;
     for (auto& cluster : active_clusters_) {

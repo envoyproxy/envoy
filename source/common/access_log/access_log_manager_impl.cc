@@ -1,6 +1,7 @@
 #include "source/common/access_log/access_log_manager_impl.h"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include "envoy/common/exception.h"
@@ -50,7 +51,7 @@ AccessLogManagerImpl::createAccessLog(const Filesystem::FilePathAndType& file_in
   auto [it, insert_success] = access_logs_.emplace(
       file_name, std::make_shared<AccessLogFileImpl>(
                      std::move(file), dispatcher_, lock_, file_stats_, file_flush_interval_msec_,
-                     file_min_flush_size_kb_, api_.threadFactory()));
+                     file_min_flush_size_kb_, file_max_buffer_size_kb_, api_.threadFactory()));
   // Insertion was successful because the key wasn't found in the map or else
   // the value would have been previously returned.
   ASSERT(insert_success);
@@ -60,7 +61,7 @@ AccessLogManagerImpl::createAccessLog(const Filesystem::FilePathAndType& file_in
 AccessLogFileImpl::AccessLogFileImpl(Filesystem::FilePtr&& file, Event::Dispatcher& dispatcher,
                                      Thread::BasicLockable& lock, AccessLogFileStats& stats,
                                      std::chrono::milliseconds flush_interval_msec,
-                                     uint64_t min_flush_size_kb,
+                                     uint64_t min_flush_size_kb, uint64_t max_buffer_size_kb,
                                      Thread::ThreadFactory& thread_factory)
     : file_(std::move(file)), file_lock_(lock),
       flush_timer_(dispatcher.createTimer([this]() -> void {
@@ -69,7 +70,11 @@ AccessLogFileImpl::AccessLogFileImpl(Filesystem::FilePtr&& file, Event::Dispatch
         flush_timer_->enableTimer(flush_interval_msec_);
       })),
       thread_factory_(thread_factory), flush_interval_msec_(flush_interval_msec),
-      min_flush_size_(min_flush_size_kb * 1024), stats_(stats) {
+      min_flush_size_(min_flush_size_kb * 1024),
+      max_buffer_size_(max_buffer_size_kb > std::numeric_limits<uint64_t>::max() / 1024
+                           ? std::numeric_limits<uint64_t>::max()
+                           : max_buffer_size_kb * 1024),
+      stats_(stats) {
   flush_timer_->enableTimer(flush_interval_msec_);
 }
 
@@ -126,6 +131,7 @@ void AccessLogFileImpl::doWrite(Buffer::Instance& buffer) {
     }
   }
 
+  total_buffered_bytes_ -= buffer.length();
   stats_.write_total_buffered_.sub(buffer.length());
   buffer.drain(buffer.length());
 }
@@ -217,8 +223,20 @@ void AccessLogFileImpl::write(absl::string_view data) {
     createFlushStructures();
   }
 
+  // This is a soft limit: the entry that reaches it is still buffered. Wake the flush thread if
+  // data is buffered in case max_buffer_size_ <= min_flush_size_ (e.g. when OptionsImplBase
+  // setters are used directly without CLI validation).
+  if (max_buffer_size_ > 0 && total_buffered_bytes_.load() >= max_buffer_size_) {
+    stats_.write_dropped_.inc();
+    if (flush_buffer_.length() > 0) {
+      flush_event_.notifyOne();
+    }
+    return;
+  }
+
   stats_.write_buffered_.inc();
   stats_.write_total_buffered_.add(data.length());
+  total_buffered_bytes_ += data.length();
   flush_buffer_.add(data.data(), data.size());
   if (flush_buffer_.length() > min_flush_size_) {
     flush_event_.notifyOne();

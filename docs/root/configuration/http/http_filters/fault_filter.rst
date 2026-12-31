@@ -112,24 +112,12 @@ x-envoy-fault-throughput-response-percentage
 The following is an example configuration that enables header control for both of the above
 options:
 
-.. code-block:: yaml
-
-  name: envoy.filters.http.fault
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.fault.v3.HTTPFault
-    max_active_faults: 100
-    abort:
-      header_abort: {}
-      percentage:
-        numerator: 100
-    delay:
-      header_delay: {}
-      percentage:
-        numerator: 100
-    response_rate_limit:
-      header_limit: {}
-      percentage:
-        numerator: 100
+.. yamlinclude:: _include/fault-filter-header-control.yaml
+    :path:
+       static_resources.listeners[name=listener_0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.fault]
 
 .. _config_http_filters_fault_injection_runtime:
 
@@ -179,7 +167,7 @@ fault.http.delay.fixed_duration_ms
   <envoy_v3_api_field_extensions.filters.http.fault.v3.HTTPFault.delay>`.
 
 fault.http.max_active_faults
-  The maximum number of active faults (of all types) that Envoy will will inject via the fault
+  The maximum number of active faults (of all types) that Envoy will inject via the fault
   filter. This can be used in cases where it is desired that faults are 100% injected,
   but the user wants to avoid a situation in which too many unexpected concurrent faulting requests
   cause resource constraint issues. If not specified, the :ref:`max_active_faults

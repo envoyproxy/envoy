@@ -32,9 +32,12 @@ host in the upstream cluster. This means that if the query returns three IP addr
 assume the cluster has three hosts, and all three should be load balanced to. If a host is removed
 from the result Envoy assumes it no longer exists and will drain traffic from any existing
 connection pools. Consequently, if a successful DNS resolution returns 0 hosts, Envoy will assume
-that the cluster does not have any hosts. Note that Envoy never synchronously resolves DNS in the
-forwarding path. At the expense of eventual consistency, there is never a worry of blocking on a
-long running DNS query.
+that the cluster does not have any hosts, unless the DNS cluster extension's
+:ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
+keeps the endpoint's current hosts for a configured hold, as
+:ref:`DNS answers with no addresses <arch_overview_service_discovery_dns_empty_response_hold>`
+describes. Note that Envoy never synchronously resolves DNS in the forwarding path. At the expense
+of eventual consistency, there is never a worry of blocking on a long running DNS query.
 
 If a single DNS name resolves to the same IP multiple times, these IPs will be de-duplicated.
 
@@ -51,6 +54,9 @@ defaults to 5000ms if not specified. The :ref:`dns_failure_refresh_rate <envoy_v
 controls the refresh frequency during failures, and, if not configured, the DNS refresh rate will be used.
 
 DNS resolving emits :ref:`cluster statistics <config_cluster_manager_cluster_stats>` fields *update_attempt*, *update_success* and *update_failure*.
+It also emits *update_empty* for a resolution with no addresses that
+:ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
+holds.
 
 .. _arch_overview_service_discovery_types_logical_dns:
 .. _extension_envoy.clusters.logical_dns:
@@ -181,3 +187,50 @@ Host discovered / health check FAIL
 Host absent / health check FAIL
   Envoy **will not route and will delete** the target host. This
   is the only state in which Envoy will purge host data.
+
+.. _arch_overview_service_discovery_dns_empty_response_hold:
+
+DNS answers with no addresses
+-----------------------------
+
+The DNS cluster extension's
+:ref:`empty_response_hold_time <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.empty_response_hold_time>`
+lets a strict DNS endpoint keep its hosts through DNS resolutions that complete with no
+addresses. The hold starts with the first such resolution while the endpoint has hosts, so it holds
+at least one such resolution whatever the refresh rate or the TTL. Until the hold has passed, each
+such resolution keeps the hosts and counts *update_success* and *update_empty*, so a rising
+*update_empty* shows a hold in progress. The first such resolution that completes after the hold
+removes the hosts, by the host removal rules described below, so they stay for at least the hold
+and until the next resolution after it, and longer while resolutions fail. A resolution that
+returns addresses ends the hold, so the next one with no addresses starts a new hold. A resolution
+that fails keeps the hosts whether or not the field is set, and neither starts nor ends the hold.
+
+A resolver that reports an NXDOMAIN or a NODATA answer as completed, as c-ares does, gives a
+resolution with no addresses. One that reports it as a failure, as getaddrinfo and Hickory do, gives
+a failed resolution, so the hosts stay with no time limit, though getaddrinfo still completes with
+no addresses when the name has addresses only outside
+:ref:`dns_lookup_family <envoy_v3_api_field_extensions.clusters.dns.v3.DnsCluster.dns_lookup_family>`.
+
+Strict DNS removes the hosts as it removes any host that leaves DNS. With active health checking, a
+host that still passes its checks stays until it fails them and the next resolution completes,
+unless
+:ref:`ignore_health_on_host_removal <envoy_v3_api_field_config.cluster.v3.Cluster.ignore_health_on_host_removal>`
+is set.
+
+The hold lives with the cluster, so anything that rebuilds the cluster, such as a change to any of
+its fields or a restart, starts it with no hosts, and a rebuild while DNS returns no addresses
+leaves the endpoint empty. Change the cluster, or roll it back, while DNS returns addresses. The
+field is ignored, with a warning when the cluster is created, for logical DNS, which keeps its host
+through such resolutions without it, and when
+``envoy.reloadable_features.enable_new_dns_implementation`` is false, and that flag takes effect
+only for clusters created after it changes.
+
+.. note::
+
+  A held address may stop serving while it is held, for example when every pod behind a headless
+  Kubernetes service has gone and its name returns no records, and it may have been given to
+  another workload, such as a reused pod IP. An answer with addresses that should not have been
+  trusted also outlives the empty answers that follow it for the hold. Keep the hold, plus a refresh
+  interval and its jitter, no longer than such an address can safely receive traffic. Health
+  checking and outlier detection take such a host out of rotation only within the limits the panic
+  threshold and the maximum ejection percentage set.

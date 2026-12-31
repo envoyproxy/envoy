@@ -7,11 +7,13 @@
 #include "source/common/common/assert.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/cleanup/cleanup.h"
+
 namespace Envoy {
 namespace Network {
 
 void FilterManagerImpl::addWriteFilter(WriteFilterSharedPtr filter) {
-  ASSERT(connection_.state() == Connection::State::Open);
+  ASSERT(connection_.state() == Connection::State::Open || connection_.connecting());
   ActiveWriteFilterPtr new_filter = std::make_unique<ActiveWriteFilter>(*this, filter);
   filter->initializeWriteFilterCallbacks(*new_filter);
   LinkedList::moveIntoList(std::move(new_filter), downstream_filters_);
@@ -23,7 +25,7 @@ void FilterManagerImpl::addFilter(FilterSharedPtr filter) {
 }
 
 void FilterManagerImpl::addReadFilter(ReadFilterSharedPtr filter) {
-  ASSERT(connection_.state() == Connection::State::Open);
+  ASSERT(connection_.state() == Connection::State::Open || connection_.connecting());
   ActiveReadFilterPtr new_filter = std::make_unique<ActiveReadFilter>(*this, filter);
   filter->initializeReadFilterCallbacks(*new_filter);
   LinkedList::moveIntoListBack(std::move(new_filter), upstream_filters_);
@@ -201,17 +203,35 @@ FilterStatus FilterManagerImpl::onWrite(ActiveWriteFilter* filter,
     entry = std::next(filter->entry());
   }
 
-  for (; entry != downstream_filters_.end(); entry++) {
-    StreamBuffer write_buffer = buffer_source.getWriteBuffer();
-    FilterStatus status = (*entry)->filter_->onWrite(write_buffer.buffer, write_buffer.end_stream);
-    if (status == FilterStatus::StopIteration || connection_.state() != Connection::State::Open) {
-      return FilterStatus::StopIteration;
+  if (entry != downstream_filters_.end()) {
+    // The buffer is the same for every write filter of this write.
+    const ActiveWriteBuffer active{buffer_source.getWriteBuffer().buffer, active_write_buffer_};
+    active_write_buffer_ = &active;
+    absl::Cleanup restore_active_write_buffer = [this, &active] {
+      active_write_buffer_ = active.outer_;
+    };
+    for (; entry != downstream_filters_.end(); entry++) {
+      StreamBuffer write_buffer = buffer_source.getWriteBuffer();
+      FilterStatus status =
+          (*entry)->filter_->onWrite(write_buffer.buffer, write_buffer.end_stream);
+      if (status == FilterStatus::StopIteration || connection_.state() != Connection::State::Open) {
+        return FilterStatus::StopIteration;
+      }
     }
   }
 
   // Report the final bytes written to the wire
   connection_.streamInfo().addBytesSent(buffer_source.getWriteBuffer().buffer.length());
   return FilterStatus::Continue;
+}
+
+bool FilterManagerImpl::writeFilterChainHoldsBytes() const {
+  for (auto* active = active_write_buffer_; active != nullptr; active = active->outer_) {
+    if (active->buffer_.length() > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void FilterManagerImpl::onResumeWriting(ActiveWriteFilter* filter,

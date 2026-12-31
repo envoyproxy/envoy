@@ -93,7 +93,9 @@ PayloadSchema createPayloadSchema() {
   return PayloadSchema{
       /*request_schema=*/RequestSchema{
           Schema::object({
-              {"model", Schema::string().required()},
+              // Required by Anthropic's direct API (`/v1/messages`), but omitted on hosted
+              // providers (Vertex AI, AWS Bedrock) that carry the model in the request path.
+              {"model", Schema::string()},
               // Zero is valid: it is how a caller pre-warms the prompt cache, asking for the
               // input to be processed and cached without any output being generated.
               {"max_tokens", Schema::integer().min(0).required()},

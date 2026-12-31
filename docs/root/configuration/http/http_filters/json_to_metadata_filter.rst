@@ -28,24 +28,26 @@ Example
 A sample filter configuration to route traffic to endpoints based on the presence or
 absence of a version attribute could be:
 
-.. literalinclude:: _include/json-to-metadata-filter.yaml
-    :language: yaml
-    :lines: 25-45
-    :lineno-start: 25
-    :linenos:
-    :caption: :download:`json-to-metadata-filter.yaml <_include/json-to-metadata-filter.yaml>`
+.. yamlinclude:: _include/json-to-metadata-filter.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.http_filters[name=envoy.filters.http.json_to_metadata]
 
 Statistics
 ----------
 
 Note that this filter also supports per route configuration.
 
-.. literalinclude:: _include/json-to-metadata-filter-route-config.yaml
-    :language: yaml
-    :lines: 14-45
-    :lineno-start: 14
-    :linenos:
-    :caption: :download:`json-to-metadata-filter-route-config.yaml <_include/json-to-metadata-filter-route-config.yaml>`
+.. yamlinclude:: _include/json-to-metadata-filter-route-config.yaml
+    :path:
+       static_resources.listeners[0]
+       filter_chains[0]
+       filters[name=envoy.filters.network.http_connection_manager]
+       typed_config.route_config.virtual_hosts[name=local_service]
+       routes[0]
+       typed_per_filter_config
 
 This can be used to either override the global configuration or if the global configuration
 is empty (no rules), it can be used to only enable the filter at a per route level.

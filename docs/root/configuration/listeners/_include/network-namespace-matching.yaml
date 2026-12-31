@@ -1,0 +1,129 @@
+static_resources:
+  listeners:
+  - name: ns_aware_listener
+    address:
+      socket_address:
+        protocol: TCP
+        address: 127.0.0.1
+        port_value: 8080
+        network_namespace_filepath: "/var/run/netns/development"
+    additional_addresses:
+    - address:
+        socket_address:
+          protocol: TCP
+          address: 127.0.0.1
+          port_value: 8080
+          network_namespace_filepath: "/var/run/netns/staging"
+    - address:
+        socket_address:
+          protocol: TCP
+          address: 127.0.0.1
+          port_value: 8080
+          network_namespace_filepath: "/var/run/netns/production"
+
+    filter_chain_matcher:
+      matcher_tree:
+        input:
+          name: envoy.matching.inputs.network_namespace
+          typed_config:
+            "@type": type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.NetworkNamespaceInput
+        exact_match_map:
+          map:
+            "/var/run/netns/production":
+              action:
+                name: production_chain
+                typed_config:
+                  "@type": type.googleapis.com/google.protobuf.StringValue
+                  value: production_chain
+            "/var/run/netns/staging":
+              action:
+                name: staging_chain
+                typed_config:
+                  "@type": type.googleapis.com/google.protobuf.StringValue
+                  value: staging_chain
+            "/var/run/netns/development":
+              action:
+                name: development_chain
+                typed_config:
+                  "@type": type.googleapis.com/google.protobuf.StringValue
+                  value: development_chain
+
+    filter_chains:
+    - name: production_chain
+      # Production-specific filters
+      filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: production
+          cluster: production
+    - name: staging_chain
+      # Staging-specific filters
+      filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: staging
+          cluster: staging
+    - name: development_chain
+      # Development-specific filters
+      filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: development
+          cluster: development
+
+    default_filter_chain:
+      # Default chain for unknown namespaces
+      filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: default
+          cluster: default
+  clusters:
+  - name: production
+    type: STATIC
+    load_assignment:
+      cluster_name: production
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 10001
+  - name: staging
+    type: STATIC
+    load_assignment:
+      cluster_name: staging
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 10002
+  - name: development
+    type: STATIC
+    load_assignment:
+      cluster_name: development
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 10003
+  - name: default
+    type: STATIC
+    load_assignment:
+      cluster_name: default
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 10004

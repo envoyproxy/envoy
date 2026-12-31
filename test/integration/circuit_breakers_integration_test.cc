@@ -484,5 +484,78 @@ TEST_P(OutlierDetectionIntegrationTest, ClusterOverwriteGatewayErrors) {
   cleanupUpstreamAndDownstream();
 }
 
+// A request queued behind a host at its connection limit, or on HTTP/2 at its one stream, fails
+// once the cluster's pending request timeout passes, which sits below the connect timeout. The
+// router retries it under connect-failure, and outlier detection, set to eject on the first local
+// origin failure, does not count it. The first request also waits in the queue while its own
+// connection is established, so the timeout leaves a loopback connect ample time on a slow build.
+TEST_P(CircuitBreakersIntegrationTest, PendingRequestTimeoutIsRetriedWithoutEjection) {
+  // Keep the harness from merging its default connect timeout over the one set below.
+  config_helper_.setConnectTimeout(std::chrono::seconds(2));
+  config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    auto* cluster = bootstrap.mutable_static_resources()->mutable_clusters(0);
+    envoy::config::cluster::v3::Cluster cluster_patch;
+    TestUtility::loadFromYaml(R"EOF(
+connect_timeout: 2s
+circuit_breakers:
+  thresholds:
+  - max_connections: 1
+queuing_policies:
+  pending_rq_timeout: 1s
+outlier_detection:
+  split_external_local_origin_errors: true
+  consecutive_local_origin_failure: 1
+  enforcing_consecutive_local_origin_failure: 100
+  max_ejection_percent: 100
+  interval: 0.000000001s
+  base_ejection_time: 3600s
+)EOF",
+                              cluster_patch);
+    // A Duration merges field by field, so drop the default connect timeout before the merge.
+    cluster->clear_connect_timeout();
+    cluster->MergeFrom(cluster_patch);
+    if (upstreamProtocol() == Http::CodecType::HTTP2) {
+      // One stream on the only connection, so that a second request waits for that stream.
+      ConfigHelper::HttpProtocolOptions protocol_options;
+      protocol_options.mutable_explicit_http_config()
+          ->mutable_http2_protocol_options()
+          ->mutable_max_concurrent_streams()
+          ->set_value(1);
+      ConfigHelper::setProtocolOptions(*cluster, protocol_options);
+    }
+  });
+  initialize();
+
+  // The first request takes the only connection, and on HTTP/2 its only stream, and gets no
+  // response yet.
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto first_response = codec_client_->makeHeaderOnlyRequest(default_request_headers_);
+  waitForNextUpstreamRequest();
+
+  // The second request queues for that connection or its stream, times out, is retried, and times
+  // out again.
+  IntegrationCodecClientPtr second_client = makeHttpConnection(lookupPort("http"));
+  Http::TestRequestHeaderMapImpl retried_headers = default_request_headers_;
+  // An internal address keeps the retry headers, which are stripped from external requests.
+  retried_headers.addCopy("x-forwarded-for", "10.0.0.1");
+  retried_headers.addCopy("x-envoy-retry-on", "connect-failure");
+  retried_headers.addCopy("x-envoy-max-retries", "1");
+  auto second_response = second_client->makeHeaderOnlyRequest(retried_headers);
+  ASSERT_TRUE(second_response->waitForEndStream());
+  EXPECT_EQ("503", second_response->headers().getStatusValue());
+  test_server_->waitForCounter("cluster.cluster_0.upstream_rq_pending_timeout", Eq(2));
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.upstream_rq_retry")->value());
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.outlier_detection.ejections_enforced_total")
+                   ->value());
+  second_client->close();
+
+  // The first request still completes on its connection, which no timeout closed.
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(first_response->waitForEndStream());
+  EXPECT_EQ("200", first_response->headers().getStatusValue());
+
+  cleanupUpstreamAndDownstream();
+}
+
 } // namespace
 } // namespace Envoy

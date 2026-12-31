@@ -2,6 +2,8 @@
 
 #include "source/extensions/dynamic_modules/sdk/cpp/sdk_listener.h"
 
+#include "test/extensions/dynamic_modules/test_data/cpp/pending_task.h"
+
 namespace Envoy {
 namespace DynamicModules {
 
@@ -171,6 +173,33 @@ public:
 };
 
 REGISTER_LISTENER_FILTER_CONFIG_FACTORY(LoadShedPointConfigFactory, "load_shed_point");
+
+class PendingTaskFilter : public ListenerFilter {
+public:
+  PendingTaskFilter(ListenerFilterHandle& handle, const std::string& mode) : tasks_(handle, mode) {}
+
+  ListenerFilterStatus onAccept() override {
+    tasks_.start();
+    return ListenerFilterStatus::StopIteration;
+  }
+  void onDestroy() override { tasks_.destroy(); }
+
+private:
+  PendingTaskOwner tasks_;
+};
+
+class PendingTaskListenerFactory
+    : public PendingTaskFactory<PendingTaskFilter, ListenerFilter, ListenerFilterHandle,
+                                ListenerFilterFactory, ListenerFilterConfigHandle> {
+public:
+  using PendingTaskFactory::PendingTaskFactory;
+  void onDestroy() override { tasks_.destroyFactory(); }
+};
+using PendingTaskListenerConfigFactory =
+    PendingTaskConfigFactory<PendingTaskListenerFactory, ListenerFilterFactory,
+                             ListenerFilterConfigHandle, ListenerFilterConfigFactory>;
+
+REGISTER_LISTENER_FILTER_CONFIG_FACTORY(PendingTaskListenerConfigFactory, "pending_task");
 
 } // namespace DynamicModules
 } // namespace Envoy

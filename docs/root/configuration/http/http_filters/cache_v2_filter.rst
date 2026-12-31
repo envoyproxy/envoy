@@ -72,34 +72,35 @@ Example configuration
 
 Example filter configuration with a ``SimpleHttpCache`` cache implementation:
 
-.. literalinclude:: _include/http-cache-v2-configuration.yaml
-   :language: yaml
-   :lines: 29-34
-   :linenos:
-   :lineno-start: 29
-   :caption: :download:`http-cache-v2-configuration.yaml <_include/http-cache-v2-configuration.yaml>`
+.. yamlinclude:: _include/http-cache-v2-configuration.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.cache_v2]
 
 Example filter configuration with a ``FileSystemHttpCacheV2`` cache implementation:
 
-.. literalinclude:: _include/http-cache-v2-configuration-fs.yaml
-   :language: yaml
-   :start-at: http_filters:
-   :end-before: envoy.filters.http.router
-   :linenos:
-   :lineno-match:
-   :caption: :download:`http-cache-v2-configuration-fs.yaml <_include/http-cache-v2-configuration-fs.yaml>`
+.. yamlinclude:: _include/http-cache-v2-configuration-fs.yaml
+   :path:
+      static_resources.listeners[0]
+      filter_chains[0]
+      filters[name=envoy.filters.network.http_connection_manager]
+      typed_config.http_filters[name=envoy.filters.http.cache_v2]
 
 
 The more complicated filter chain configuration required if mutations occur upstream of the cache filter
 involves duplicating the full route config into an internal listener (unfortunately this is currently unavoidable):
 
-.. literalinclude:: _include/http-cache-v2-configuration-internal-listener.yaml
-   :language: yaml
-   :start-at: http_filters:
-   :end-at: server_listener_name: cache_internal_listener
-   :linenos:
-   :lineno-match:
-   :caption: :download:`http-cache-v2-configuration-internal-listener.yaml <_include/http-cache-v2-configuration-internal-listener.yaml>`
+.. yamlinclude:: _include/http-cache-v2-configuration-internal-listener.yaml
+   :path: static_resources
+   :emphasize:
+      listeners[0]
+         filter_chains[0]
+         filters[name=envoy.filters.network.http_connection_manager]
+         typed_config.http_filters[name=envoy.filters.http.cache_v2]
+      listeners[name=cache_internal_listener]
+      clusters[name=cache_internal_listener_cluster]
 
 .. TODO(ravenblackx): Add sandbox and link it below, similar to what cache_filter does.
 

@@ -31,6 +31,16 @@ public:
   bool hasActiveConnections() const { return pool_->hasActiveConnections(); };
 
   /**
+   * See documentation of Http::ConnectionPool::Instance, which says what a refusal counts and why
+   * this object is fetched immediately before the call and not kept past it, since fetching another
+   * pool for the host can destroy this one at once. Unlike newStream(), this does not run the
+   * cluster's preconnect for an incoming stream.
+   */
+  Http::ConnectionPool::OpenIdleConnectionResult openIdleConnection() {
+    return pool_->openIdleConnection();
+  }
+
+  /**
    * See documentation of Envoy::ConnectionPool::Instance.
    */
   void addIdleCallback(ConnectionPool::Instance::IdleCb cb) { pool_->addIdleCallback(cb); };

@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 
 	sdk "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go"
 	_ "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/abi"
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/shared"
+	"github.com/envoyproxy/envoy/test/extensions/dynamic_modules/test_data/go/pending_task"
 )
 
 func init() {
@@ -27,6 +29,7 @@ func init() {
 		"filter_state_object_callbacks":    &filterStateObjectCallbacksConfigFactory{},
 		"body_callbacks":                   &bodyCallbacksConfigFactory{},
 		"config_init_failure":              &configInitFailureConfigFactory{},
+		"pending_task":                     &pendingTaskConfigFactory{},
 	})
 }
 
@@ -474,6 +477,7 @@ func (p *spanCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 		span.SetBaggage("key", "value")
 		_, _ = span.GetTraceID()
 		_, _ = span.GetSpanID()
+		headers.Set("x-span-sampled", fmt.Sprintf("%t", span.IsSampled()))
 		if child := span.SpawnChild("child"); child != nil {
 			child.SetTag("child-key", "child-value")
 			child.Finish()
@@ -658,6 +662,11 @@ func (p *dynamicMetadataCallbacksFilter) OnRequestBody(body shared.BodyBuffer, e
 	if val, ok := p.handle.GetMetadataString(shared.MetadataSourceTypeDynamic, "ns_req_body", "key"); !ok || val.ToUnsafeString() != "value" {
 		panic("metadata key mismatch")
 	}
+	// An empty string value is present.
+	p.handle.SetMetadata("ns_req_body", "empty_key", "")
+	if val, ok := p.handle.GetMetadataString(shared.MetadataSourceTypeDynamic, "ns_req_body", "empty_key"); !ok || val.ToUnsafeString() != "" {
+		panic("empty metadata string read as absent")
+	}
 	// Try getting a string as number.
 	if _, ok := p.handle.GetMetadataNumber(shared.MetadataSourceTypeDynamic, "ns_req_body", "key"); ok {
 		panic("metadata type mismatch")
@@ -791,15 +800,37 @@ func (f *filterStateCallbacksFactory) Create(handle shared.HttpFilterHandle) sha
 func (p *filterStateCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 	endOfStream bool) shared.HeadersStatus {
 	p.testFilterState("req_header_key", "req_header_value")
-	if val, ok := p.handle.GetFilterStateTyped("envoy.test.http_typed_object_for_rust"); ok {
+	if val, ok := p.handle.GetFilterStateTyped("envoy.test.http_typed_object_for_sdk"); ok {
 		panic(fmt.Sprintf("unexpected typed filter state: %s", val.ToUnsafeString()))
 	}
-	if !p.handle.SetFilterStateTyped("envoy.test.http_typed_object_for_rust", []byte("typed_value")) {
+	if !p.handle.SetFilterStateTyped("envoy.test.http_typed_object_for_sdk", []byte("typed_value")) {
 		panic("failed to set typed filter state")
 	}
-	if val, ok := p.handle.GetFilterStateTyped("envoy.test.http_typed_object_for_rust"); !ok ||
+	if val, ok := p.handle.GetFilterStateTyped("envoy.test.http_typed_object_for_sdk"); !ok ||
 		val.ToUnsafeString() != "typed_value" {
 		panic(fmt.Sprintf("typed filter state mismatch: ok=%v val=%q", ok, val.ToUnsafeString()))
+	}
+	const typedKey = "envoy.test.http_typed_object_for_sdk"
+	if val, ok := p.handle.GetFilterStateFieldString(typedKey, "value"); !ok || val.ToUnsafeString() != "typed_value" {
+		panic("unexpected string field")
+	}
+	if val, ok := p.handle.GetFilterStateFieldInt(typedKey, "length"); !ok || val != int64(len("typed_value")) {
+		panic("unexpected integer field")
+	}
+	if val, ok := p.handle.GetFilterStateFieldString(typedKey, "empty"); !ok || val.Len != 0 {
+		panic("expected a present empty string field")
+	}
+	if val, ok := p.handle.GetFilterStateFieldInt(typedKey, "zero"); !ok || val != 0 {
+		panic("expected a present zero integer field")
+	}
+	if val, ok := p.handle.GetFilterStateFieldInt(typedKey, "delta"); !ok || val != -42 {
+		panic("expected a negative integer field")
+	}
+	if _, ok := p.handle.GetFilterStateFieldString(typedKey, "length"); ok {
+		panic("read integer field as string")
+	}
+	if _, ok := p.handle.GetFilterStateFieldInt(typedKey, "missing"); ok {
+		panic("read missing field as integer")
 	}
 	if !p.handle.SetFilterStateValue("shared_filter_state_key", []byte("shared_filter_state_value"),
 		shared.FilterStateLifeSpanConnection, shared.FilterStateStreamSharingSharedWithUpstreamConnection) {
@@ -809,7 +840,7 @@ func (p *filterStateCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 		val.ToUnsafeString() != "shared_filter_state_value" {
 		panic(fmt.Sprintf("shared filter state mismatch: ok=%v val=%q", ok, val.ToUnsafeString()))
 	}
-	if !p.handle.HasFilterState("envoy.test.http_typed_object_for_rust") {
+	if !p.handle.HasFilterState("envoy.test.http_typed_object_for_sdk") {
 		panic("expected HasFilterState to return true for existing key")
 	}
 	if p.handle.HasFilterState("nonexistent_key") {
@@ -820,6 +851,11 @@ func (p *filterStateCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 
 func (p *filterStateCallbacksFilter) OnRequestBody(body shared.BodyBuffer, endOfStream bool) shared.BodyStatus {
 	p.testFilterState("req_body_key", "req_body_value")
+	// An empty value is present.
+	p.handle.SetFilterState("req_body_empty_key", []byte{})
+	if val, ok := p.handle.GetFilterState("req_body_empty_key"); !ok || val.ToUnsafeString() != "" {
+		panic("empty filter state read as absent")
+	}
 	return shared.BodyStatusContinue
 }
 
@@ -1027,3 +1063,47 @@ func (p *bodyCallbacksFilter) OnResponseBody(body shared.BodyBuffer, endOfStream
 
 	return shared.BodyStatusContinue
 }
+
+// --- pending_task ---
+
+type pendingTaskConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+}
+
+func (f *pendingTaskConfigFactory) Create(handle shared.HttpFilterConfigHandle,
+	config []byte) (shared.HttpFilterFactory, error) {
+	factory := &pendingTaskFactory{Owner: pending_task.NewOwner(handle, string(config))}
+	factory.StartFactory()
+	if factory.Mode == "no_config" {
+		return nil, errors.New("no_config")
+	}
+	return factory, nil
+}
+
+type pendingTaskFactory struct {
+	shared.EmptyHttpFilterFactory
+	pending_task.Owner
+}
+
+func (f *pendingTaskFactory) Create(handle shared.HttpFilterHandle) shared.HttpFilter {
+	filter := &pendingTaskFilter{Owner: pending_task.NewOwner(handle, f.Mode)}
+	if f.Mode == "no_filter" {
+		filter.Schedule()
+		return nil
+	}
+	return filter
+}
+
+func (f *pendingTaskFactory) OnDestroy() { f.DestroyFactory() }
+
+type pendingTaskFilter struct {
+	shared.EmptyHttpFilter
+	pending_task.Owner
+}
+
+func (f *pendingTaskFilter) OnRequestHeaders(shared.HeaderMap, bool) shared.HeadersStatus {
+	f.Start()
+	return shared.HeadersStatusStop
+}
+
+func (f *pendingTaskFilter) OnDestroy() { f.Destroy() }

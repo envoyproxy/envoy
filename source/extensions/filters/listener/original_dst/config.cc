@@ -40,10 +40,12 @@ public:
     }
 #endif
 
-    return [listener_filter_matcher, traffic_direction = context.listenerInfo().direction()](
+    return [listener_filter_matcher,
+            config = std::make_shared<FilterConfig>(context.listenerScope()),
+            traffic_direction = context.listenerInfo().direction()](
                Network::ListenerFilterManager& filter_manager) -> void {
-      filter_manager.addAcceptFilter(listener_filter_matcher,
-                                     std::make_unique<OriginalDstFilter>(traffic_direction));
+      filter_manager.addAcceptFilter(
+          listener_filter_matcher, std::make_unique<OriginalDstFilter>(config, traffic_direction));
     };
   }
 

@@ -11,6 +11,7 @@ namespace Envoy {
 namespace Router {
 class PerFilterConfigs : public Logger::Loggable<Logger::Id::http> {
 public:
+  // Returns nullptr when typed_configs is empty.
   static absl::StatusOr<std::unique_ptr<PerFilterConfigs>>
   create(const Protobuf::Map<std::string, Protobuf::Any>& typed_configs,
          Server::Configuration::ServerFactoryContext& factory_context,

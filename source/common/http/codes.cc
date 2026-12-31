@@ -300,6 +300,17 @@ void TaggedCodeStatsImpl::incCounter(Stats::Scope& scope,
 
 void TaggedCodeStatsImpl::incCounter(Stats::Scope& scope, Stats::StatName prefix,
                                      CodeStatName leaf) const {
+  if (prefix.empty()) {
+    // Most callers pass no prefix. The joiners below would only hand back the names as they are,
+    // so use them directly and skip building the joiners on every charge.
+    if (leaf.tag_.first.empty()) {
+      scope.counterFromStatName(leaf.name_).inc();
+    } else {
+      scope.counterFromTaggedName(leaf.base_name_, Stats::StatNameTagSpan{leaf.tag_}, leaf.name_)
+          .inc();
+    }
+    return;
+  }
   incCounter(scope, {prefix, leaf.base_name_},
              leaf.tag_.first.empty() ? Stats::StatNameTagSpan{} : Stats::StatNameTagSpan{leaf.tag_},
              {prefix, leaf.name_});
@@ -397,7 +408,7 @@ void TaggedCodeStatsImpl::chargeBasicResponseStat(Stats::Scope& scope, Stats::St
   ASSERT(&symbol_table_ == &scope.symbolTable());
 
   // Build a dynamic stat for the response code and increment it.
-  incCounter(scope, {prefix, basic_rq_names_.completed()});
+  incCounter(scope, prefix, basic_rq_names_.completed());
 
   if (!exclude_http_code_stats) {
     const CodeStatName rq_group = basic_rq_names_.statusClass(response_code);

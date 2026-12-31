@@ -176,6 +176,29 @@ TEST_F(IoHandleBioTest, ReadErrorDoesNotSetRetry) {
   ERR_clear_error();
 }
 
+TEST_F(IoHandleBioTest, ReadErrorSyncsErrno) {
+  // A failed readv() sets errno; IoHandle implementations that fail without a syscall
+  // (e.g. test mocks, user-space sockets) don't. The BIO bridge must sync errno so SSL
+  // libraries that mirror it (OpenSSL's record layer) report the real failure reason.
+  char buf[16];
+  errno = 9142; // Sentinel: a value no real syscall would produce.
+  EXPECT_CALL(io_handle_, readv(10, _, 1))
+      .WillOnce(Return(testing::ByMove(makeErrorResult(ECONNABORTED))));
+  EXPECT_EQ(-1, BIO_read(bio_, buf, 10));
+  EXPECT_EQ(errno, ECONNABORTED);
+  ERR_clear_error();
+}
+
+TEST_F(IoHandleBioTest, WriteErrorSyncsErrno) {
+  // See ReadErrorSyncsErrno: keep errno in sync for non-syscall IoHandle failures.
+  errno = 9142; // Sentinel: a value no real syscall would produce.
+  EXPECT_CALL(io_handle_, writev(_, 1))
+      .WillOnce(Return(testing::ByMove(makeErrorResult(ECONNABORTED))));
+  EXPECT_EQ(-1, BIO_write(bio_, "x", 1));
+  EXPECT_EQ(errno, ECONNABORTED);
+  ERR_clear_error();
+}
+
 TEST_F(IoHandleBioTest, WriteSuccess) {
   const char data[] = "hello";
   EXPECT_CALL(io_handle_, writev(_, 1)).WillOnce(Return(testing::ByMove(makeSuccessResult(5))));

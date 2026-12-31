@@ -1,0 +1,6 @@
+bootstrap_extensions:
+- name: envoy.extensions.network.socket_interface.sockmap
+  typed_config:
+    "@type": type.googleapis.com/envoy.extensions.network.socket_interface.sockmap.v3.Sockmap
+    bpf_program_path: /etc/envoy/sockmap_kern.o
+default_socket_interface: "envoy.extensions.network.socket_interface.sockmap"

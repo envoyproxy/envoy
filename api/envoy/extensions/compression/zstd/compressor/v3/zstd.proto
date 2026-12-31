@@ -60,6 +60,6 @@ message Zstd {
   config.core.v3.DataSource dictionary = 4;
 
   // Value for compressor's next output buffer. If not set, defaults to the zstd recommended
-  // output buffer size, ``ZSTD_CStreamOutSize()`` (about 128 KiB).
-  google.protobuf.UInt32Value chunk_size = 5 [(validate.rules).uint32 = {lte: 65536 gte: 4096}];
+  // output buffer size (about 128 KiB). Values range from 4096 to 131591 bytes, inclusive.
+  google.protobuf.UInt32Value chunk_size = 5 [(validate.rules).uint32 = {lte: 131591 gte: 4096}];
 }

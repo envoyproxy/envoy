@@ -415,6 +415,101 @@ TEST_F(HotRestartingChildWaitingForParentTest, ServicesUdpForwardingWhileWaiting
   EXPECT_FALSE(helper_->parentUnresponsive());
 }
 
+// The child takes over UDP once the parent's sessions drain, then delivers the packets the parent
+// forwarded before reporting it can be terminated.
+TEST_F(HotRestartingChildWaitingForParentTest, ParentReadyToTerminateAfterUdpTakeover) {
+  std::vector<bool> stop_udp_listeners;
+  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _))
+      .Times(3)
+      .WillRepeatedly([&](int, const msghdr* msg, int) {
+        HotRestartMessage sent;
+        EXPECT_TRUE(
+            sent.ParseFromArray(static_cast<uint8_t*>(msg->msg_iov[0].iov_base) + sizeof(uint64_t),
+                                msg->msg_iov[0].iov_len - sizeof(uint64_t)));
+        EXPECT_EQ(sent.request().request_case(), HotRestartMessage::Request::kDrainStatus);
+        stop_udp_listeners.push_back(sent.request().drain_status().stop_udp_listeners());
+        return Api::SysCallSizeResult{static_cast<ssize_t>(msg->msg_iov[0].iov_len), 0};
+      });
+  std::string forwarded = std::move(forwarded_wire_);
+  forwarded_wire_.clear();
+  // One reply datagram per request.
+  std::list<std::string> replies;
+  EXPECT_CALL(os_sys_calls_, recvmsg(_, _, _)).WillRepeatedly([&](int fd, msghdr* msg, int) {
+    if (fd == helper_->udpForwardingSocketFd()) {
+      return forwarded_wire_.empty() ? FakeHotRestartingParent::wouldBlock()
+                                     : FakeHotRestartingParent::deliver(forwarded_wire_, msg);
+    }
+    if (replies.empty()) {
+      return FakeHotRestartingParent::wouldBlock();
+    }
+    std::string wire = std::move(replies.front());
+    replies.pop_front();
+    return FakeHotRestartingParent::deliver(wire, msg);
+  });
+  testing::MockFunction<void()> taken_over;
+  hot_restarting_child_->registerParentDrainedCallback(test_listener_addr_,
+                                                       taken_over.AsStdFunction());
+
+  // Once the parent's UDP sessions drain, the child immediately asks it to stop reading.
+  HotRestartMessage reply;
+  reply.mutable_reply()->mutable_drain_status()->set_udp_listeners_drained(true);
+  replies.push_back(FakeHotRestartingParent::serialize(reply));
+  reply.mutable_reply()->mutable_drain_status()->Clear();
+  replies.push_back(FakeHotRestartingParent::serialize(reply));
+  EXPECT_CALL(taken_over, Call());
+  EXPECT_EQ(false, hot_restarting_child_->parentReadyToTerminate());
+
+  reply.mutable_reply()->mutable_drain_status()->set_ready_to_terminate(true);
+  replies.push_back(FakeHotRestartingParent::serialize(reply));
+  forwarded_wire_ = std::move(forwarded);
+  expectPacketDelivered();
+  EXPECT_EQ(true, hot_restarting_child_->parentReadyToTerminate());
+  EXPECT_EQ(stop_udp_listeners, (std::vector<bool>{false, true, true}));
+}
+
+TEST_F(HotRestartingChildWaitingForParentTest, ParentThatExitedIsNotReadyToTerminate) {
+  testing::StrictMock<testing::MockFunction<void()>> drained_callback;
+  hot_restarting_child_->registerParentDrainedCallback(test_listener_addr_,
+                                                       drained_callback.AsStdFunction());
+  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _))
+      .WillOnce(Return(Api::SysCallSizeResult{-1, ECONNREFUSED}));
+  EXPECT_CALL(drained_callback, Call());
+  EXPECT_EQ(std::nullopt, hot_restarting_child_->parentReadyToTerminate());
+  EXPECT_TRUE(helper_->parentUnresponsive());
+  EXPECT_TRUE(helper_->parentTerminated());
+  EXPECT_EQ(std::nullopt, hot_restarting_child_->parentReadyToTerminate());
+  hot_restarting_child_->sendParentTerminateRequest();
+}
+
+TEST_F(HotRestartingChildWaitingForParentTest, DrainStatusSendTimeoutKeepsDrainsPending) {
+  testing::StrictMock<testing::MockFunction<void()>> drained_callback;
+  hot_restarting_child_->registerParentDrainedCallback(test_listener_addr_,
+                                                       drained_callback.AsStdFunction());
+  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).WillOnce(Return(Api::SysCallSizeResult{-1, EAGAIN}));
+  EXPECT_EQ(std::nullopt, hot_restarting_child_->parentReadyToTerminate());
+  EXPECT_TRUE(helper_->parentUnresponsive());
+  EXPECT_FALSE(helper_->parentTerminated());
+  EXPECT_EQ(std::nullopt, hot_restarting_child_->parentReadyToTerminate());
+}
+
+TEST_F(HotRestartingChildWaitingForParentTest, OlderParentIsAskedForDrainStatusOnce) {
+  EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).WillOnce([](int, const msghdr* msg, int) {
+    return Api::SysCallSizeResult{static_cast<ssize_t>(msg->msg_iov[0].iov_len), 0};
+  });
+  HotRestartMessage reply;
+  reply.set_didnt_recognize_your_last_message(true);
+  std::string reply_wire = FakeHotRestartingParent::serialize(reply);
+  EXPECT_CALL(os_sys_calls_, recvmsg(_, _, _)).WillRepeatedly([&](int fd, msghdr* msg, int) {
+    if (fd == helper_->udpForwardingSocketFd() || reply_wire.empty()) {
+      return FakeHotRestartingParent::wouldBlock();
+    }
+    return FakeHotRestartingParent::deliver(reply_wire, msg);
+  });
+  EXPECT_EQ(std::nullopt, hot_restarting_child_->parentReadyToTerminate());
+  EXPECT_EQ(std::nullopt, hot_restarting_child_->parentReadyToTerminate());
+  EXPECT_FALSE(helper_->parentUnresponsive());
+}
+
 TEST_F(HotRestartingChildWaitingForParentTest,
        ServicesUdpForwardingWhileWaitingForParentListenSocket) {
   EXPECT_CALL(os_sys_calls_, sendmsg(_, _, _)).WillOnce([](int, const msghdr* msg, int) {
@@ -679,6 +774,44 @@ TEST_F(HotRestartingChildTest, ForwardsPacketToListenerInNamedNetworkNamespace) 
   EXPECT_CALL(mock_worker_router, deliver(worker_index, IsUdpWith(test_local_addr, test_remote_addr,
                                                                   "y", uint64_t(0))));
   EXPECT_LOG_NOT_CONTAINS("error", "", fake_parent_->sendUdpForwardingMessage(msg));
+}
+
+// A parent with more workers than this child (concurrency lowered across the hot restart) forwards
+// packets tagged with a worker index the child does not have. The child's own worker router must
+// deliver them to one of its workers (index modulo its worker count) instead of indexing past the
+// end of its worker table.
+TEST_F(HotRestartingChildTest, ForwardsPacketFromAParentWorkerTheChildDoesNotHave) {
+  envoy::HotRestartMessage msg;
+  auto* packet = msg.mutable_request()->mutable_forwarded_udp_packet();
+  // Two workers, with the real worker router.
+  auto listener_config = std::make_shared<testing::NiceMock<Network::MockUdpListenerConfig>>(2);
+  auto test_listener_addr = *Network::Utility::resolveUrl("udp://127.0.0.1:1234");
+  auto test_remote_addr = *Network::Utility::resolveUrl("udp://127.0.0.1:4321");
+  HotRestartUdpForwardingTestHelper(*hot_restarting_child_)
+      .registerUdpForwardingListener(
+          test_listener_addr,
+          std::dynamic_pointer_cast<Network::UdpListenerConfig>(listener_config));
+  testing::NiceMock<Network::MockUdpListenerCallbacks> worker0;
+  testing::NiceMock<Network::MockUdpListenerCallbacks> worker1;
+  ON_CALL(worker0, workerIndex()).WillByDefault(Return(0));
+  ON_CALL(worker1, workerIndex()).WillByDefault(Return(1));
+  Network::UdpListenerWorkerRouter& router =
+      listener_config->listenerWorkerRouter(*test_listener_addr);
+  router.registerWorkerForListener(worker0);
+  router.registerWorkerForListener(worker1);
+
+  packet->set_local_addr(Network::Utility::urlFromDatagramAddress(*test_listener_addr));
+  packet->set_peer_addr(Network::Utility::urlFromDatagramAddress(*test_remote_addr));
+  packet->set_payload("from parent worker 3");
+  // Worker 3 of a four-worker parent.
+  packet->set_worker_index(3);
+  EXPECT_CALL(worker0, post(_)).Times(0);
+  EXPECT_CALL(worker1, post(IsUdpWith(test_listener_addr, test_remote_addr, "from parent worker 3",
+                                      uint64_t(0))));
+  EXPECT_LOG_NOT_CONTAINS("error", "", fake_parent_->sendUdpForwardingMessage(msg));
+
+  router.unregisterWorkerForListener(worker0);
+  router.unregisterWorkerForListener(worker1);
 }
 
 // A listener is not matched across network namespaces, nor by a namespace-less lookup.

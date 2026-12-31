@@ -1,7 +1,12 @@
 #pragma once
 
+#include <map>
 #include <memory>
 #include <optional>
+
+#include "envoy/common/optref.h"
+#include "envoy/config/core/v3/base.pb.h"
+#include "envoy/upstream/locality.h"
 
 #include "source/common/upstream/upstream_impl.h"
 
@@ -11,6 +16,32 @@ namespace Envoy {
 namespace Extensions {
 namespace Clusters {
 namespace DynamicModules {
+
+// Values keyed by locality, in the order Upstream::HostsPerLocality requires of non-local ones.
+template <class T>
+using LocalityMap = std::map<envoy::config::core::v3::Locality, T, Upstream::LocalityLess>;
+
+/**
+ * Calls `fn` with each value of `localities`, a LocalityMap, in the order
+ * Upstream::HostsPerLocality requires, the one for `local_locality` first.
+ * @return whether `localities` has a value for `local_locality`.
+ */
+template <class Map, class Fn>
+bool forEachLocalityLocalFirst(Map& localities,
+                               OptRef<const envoy::config::core::v3::Locality> local_locality,
+                               Fn fn) {
+  const auto local =
+      local_locality.has_value() ? localities.find(*local_locality) : localities.end();
+  if (local != localities.end()) {
+    fn(local->second);
+  }
+  for (auto it = localities.begin(); it != localities.end(); ++it) {
+    if (it != local) {
+      fn(it->second);
+    }
+  }
+  return local != localities.end();
+}
 
 /**
  * Host set whose partitions are persistent maps patched by membership and health deltas. Each flat
@@ -75,6 +106,12 @@ public:
                    std::optional<bool> weighted_priority_health = std::nullopt,
                    std::optional<uint32_t> overprovisioning_factor = std::nullopt) override;
 
+  // Sets Envoy's own locality, which must outlive this set. Only the main thread's set needs it,
+  // since the snapshots carry the resulting locality order and local flag to the workers.
+  void setLocalLocality(OptRef<const envoy::config::core::v3::Locality> local_locality) {
+    local_locality_ = local_locality;
+  }
+
   // The changes below each return a snapshot that must reach updateHosts() before the next change.
   // Patches the partitions with a membership delta. A host in both lists ends up present. Locality
   // weights are not supported.
@@ -107,6 +144,7 @@ private:
   // Marks `partitions_` current, drops the stale flat views, and returns their snapshot.
   Upstream::HostSetSnapshotConstSharedPtr partitionsChanged();
 
+  OptRef<const envoy::config::core::v3::Locality> local_locality_;
   std::unique_ptr<Partitions> partitions_;
   // Adopted from another host set; current while `source_` is Snapshot.
   Upstream::HostSetSnapshotConstSharedPtr adopted_snapshot_;

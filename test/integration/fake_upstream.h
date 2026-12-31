@@ -32,6 +32,7 @@
 #include "source/common/http/utility.h"
 #include "source/common/network/connection_balancer_impl.h"
 #include "source/common/network/filter_impl.h"
+#include "source/common/network/hot_restart_drain_tracker.h"
 #include "source/common/network/listen_socket_impl.h"
 #include "source/common/network/udp_listener_impl.h"
 #include "source/common/network/udp_packet_writer_handler_impl.h"
@@ -140,7 +141,7 @@ public:
                         headers_->getMethodValue() == Http::Headers::get().MethodValues.Head;
     }
     Http::Utility::sendLocalReply(
-        false,
+        []() { return false; },
         Http::Utility::EncodeFunctions(
             {nullptr, nullptr,
              [&](Http::ResponseHeaderMapPtr&& headers, bool end_stream) -> void {
@@ -212,39 +213,13 @@ public:
   ABSL_MUST_USE_RESULT testing::AssertionResult
   waitForGrpcMessage(Event::Dispatcher& client_dispatcher, T& message,
                      std::chrono::milliseconds timeout = TestUtility::DefaultTimeout) {
-    Event::TestTimeSystem::RealTimeBound bound(timeout);
     ENVOY_LOG(debug, "Waiting for gRPC message...");
-    if (!decoded_grpc_frames_.empty()) {
-      decodeGrpcFrame(message);
-      return AssertionSuccess();
-    }
-    if (!waitForData(client_dispatcher, 5, timeout)) {
-      return testing::AssertionFailure() << "Timed out waiting for start of gRPC message.";
-    }
-    int last_body_size = 0;
-    {
-      absl::MutexLock lock(lock_);
-      last_body_size = body_.length();
-      if (!grpc_decoder_.decode(body_, decoded_grpc_frames_).ok()) {
-        return testing::AssertionFailure()
-               << "Couldn't decode gRPC data frame: " << body_.toString();
-      }
-    }
-    if (decoded_grpc_frames_.empty()) {
-      if (!waitForData(client_dispatcher, grpc_decoder_.length() - last_body_size,
-                       bound.timeLeft())) {
-        return testing::AssertionFailure() << "Timed out waiting for end of gRPC message.";
-      }
-      {
-        absl::MutexLock lock(lock_);
-        if (!grpc_decoder_.decode(body_, decoded_grpc_frames_).ok()) {
-          return testing::AssertionFailure()
-                 << "Couldn't decode gRPC data frame: " << body_.toString();
-        }
-      }
+    const testing::AssertionResult result = waitForGrpcFrame(client_dispatcher, timeout);
+    if (!result) {
+      return result;
     }
     decodeGrpcFrame(message);
-    return AssertionSuccess();
+    return testing::AssertionSuccess();
   }
 
   // Http::StreamDecoder
@@ -310,6 +285,10 @@ protected:
   FakeHttpConnection& parent_;
 
 private:
+  ABSL_MUST_USE_RESULT
+  testing::AssertionResult waitForGrpcFrame(Event::Dispatcher& client_dispatcher,
+                                            std::chrono::milliseconds timeout);
+
   class FakeStreamRequestDecoderHandle : public Http::RequestDecoderHandle {
   public:
     explicit FakeStreamRequestDecoderHandle(FakeStream& stream) : stream_(stream) {}
@@ -966,6 +945,11 @@ private:
             listener_worker_router_(1) {}
 
       // Network::UdpListenerConfig
+      std::shared_ptr<Network::HotRestartDrainTracker> hotRestartDrainTracker() override {
+        return hot_restart_drain_tracker_;
+      }
+      const std::shared_ptr<Network::HotRestartDrainTracker> hot_restart_drain_tracker_ =
+          std::make_shared<Network::HotRestartDrainTrackerImpl>();
       Network::ActiveUdpListenerFactory& listenerFactory() override { return *listener_factory_; }
       Network::UdpPacketWriterFactory& packetWriterFactory() override { return *writer_factory_; }
       Network::UdpListenerWorkerRouter&
@@ -981,7 +965,9 @@ private:
       Network::UdpListenerWorkerRouterImpl listener_worker_router_;
     };
 
-    FakeListener(FakeUpstream& parent, bool is_quic = false);
+    FakeListener(FakeUpstream& parent,
+                 const Network::DownstreamTransportSocketFactory& transport_socket_factory,
+                 bool is_quic = false);
     ~FakeListener() override;
 
     UdpListenerConfigImpl udp_listener_config_;

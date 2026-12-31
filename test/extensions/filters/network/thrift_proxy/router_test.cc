@@ -775,7 +775,8 @@ TEST_P(ThriftRouterRainidayTest, PoolRemoteConnectionFailure) {
                 .counterFromString("thrift.upstream_resp_exception")
                 .value());
   EXPECT_EQ(0UL, context_.server_factory_context_.cluster_manager_.thread_local_cluster_
-                     .tcp_conn_pool_.host_->stats_.rq_error_.value());
+                     .tcp_conn_pool_.host_->stats_.rqError()
+                     .value());
 }
 
 TEST_P(ThriftRouterRainidayTest, PoolLocalConnectionFailure) {
@@ -810,7 +811,8 @@ TEST_P(ThriftRouterRainidayTest, PoolLocalConnectionFailure) {
                 .counterFromString("thrift.upstream_resp_exception")
                 .value());
   EXPECT_EQ(0UL, context_.server_factory_context_.cluster_manager_.thread_local_cluster_
-                     .tcp_conn_pool_.host_->stats_.rq_error_.value());
+                     .tcp_conn_pool_.host_->stats_.rqError()
+                     .value());
 }
 
 TEST_P(ThriftRouterRainidayTest, PoolTimeout) {
@@ -854,7 +856,38 @@ TEST_P(ThriftRouterRainidayTest, PoolTimeout) {
                 .counterFromString("thrift.upstream_resp_exception")
                 .value());
   EXPECT_EQ(0UL, context_.server_factory_context_.cluster_manager_.thread_local_cluster_
-                     .tcp_conn_pool_.host_->stats_.rq_error_.value());
+                     .tcp_conn_pool_.host_->stats_.rqError()
+                     .value());
+}
+
+// A pending request timeout replies as an overflow does, keeping the downstream connection open,
+// and is not reported to outlier detection.
+TEST_P(ThriftRouterRainidayTest, PoolPendingTimeout) {
+  initializeRouter(GetParam());
+
+  startRequest(MessageType::Call);
+
+  EXPECT_CALL(callbacks_, sendLocalReply(_, _))
+      .WillOnce([&](const DirectResponse& response, bool end_stream) -> void {
+        auto& app_ex = dynamic_cast<const AppException&>(response);
+        EXPECT_EQ(AppExceptionType::InternalError, app_ex.type_);
+        EXPECT_THAT(app_ex.what(), ContainsRegex(".*pending request timeout.*"));
+        EXPECT_FALSE(end_stream);
+      });
+  EXPECT_CALL(callbacks_, resetDownstreamConnection()).Times(0);
+  EXPECT_CALL(callbacks_, continueDecoding());
+  EXPECT_CALL(context_.server_factory_context_.cluster_manager_.thread_local_cluster_.tcp_conn_pool_
+                  .host_->outlier_detector_,
+              putResult(_, _))
+      .Times(0);
+  context_.server_factory_context_.cluster_manager_.thread_local_cluster_.tcp_conn_pool_
+      .poolFailure(ConnectionPool::PoolFailureReason::PendingTimeout);
+
+  EXPECT_EQ(1UL,
+            context_.server_factory_context_.cluster_manager_.thread_local_cluster_.cluster_.info_
+                ->statsScope()
+                .counterFromString("thrift.upstream_resp_exception_local.timeout")
+                .value());
 }
 
 TEST_P(ThriftRouterRainidayTest, PoolOverflowFailure) {
@@ -894,7 +927,8 @@ TEST_P(ThriftRouterRainidayTest, PoolOverflowFailure) {
                 .counterFromString("thrift.upstream_resp_exception")
                 .value());
   EXPECT_EQ(0UL, context_.server_factory_context_.cluster_manager_.thread_local_cluster_
-                     .tcp_conn_pool_.host_->stats_.rq_error_.value());
+                     .tcp_conn_pool_.host_->stats_.rqError()
+                     .value());
 }
 
 TEST_P(ThriftRouterRainidayTest, PoolConnectionFailureWithOnewayMessage) {
@@ -917,7 +951,8 @@ TEST_P(ThriftRouterRainidayTest, PoolConnectionFailureWithOnewayMessage) {
                 .counterFromString("thrift.upstream_resp_exception")
                 .value());
   EXPECT_EQ(0UL, context_.server_factory_context_.cluster_manager_.thread_local_cluster_
-                     .tcp_conn_pool_.host_->stats_.rq_error_.value());
+                     .tcp_conn_pool_.host_->stats_.rqError()
+                     .value());
 
   destroyRouter();
 }
@@ -2023,7 +2058,8 @@ TEST_F(ThriftRouterTest, UpstreamZoneCallSuccess) {
                 .counterFromString("zone.zone_name.other_zone_name.thrift.upstream_resp_success")
                 .value());
   EXPECT_EQ(1UL, context_.server_factory_context_.cluster_manager_.thread_local_cluster_
-                     .tcp_conn_pool_.host_->stats_.rq_success_.value());
+                     .tcp_conn_pool_.host_->stats_.rqSuccess()
+                     .value());
 }
 
 TEST_F(ThriftRouterTest, UpstreamZoneCallError) {
@@ -2046,7 +2082,8 @@ TEST_F(ThriftRouterTest, UpstreamZoneCallError) {
                 .counterFromString("zone.zone_name.other_zone_name.thrift.upstream_resp_error")
                 .value());
   EXPECT_EQ(1UL, context_.server_factory_context_.cluster_manager_.thread_local_cluster_
-                     .tcp_conn_pool_.host_->stats_.rq_error_.value());
+                     .tcp_conn_pool_.host_->stats_.rqError()
+                     .value());
 }
 
 TEST_F(ThriftRouterTest, UpstreamZoneCallException) {
@@ -2063,7 +2100,90 @@ TEST_F(ThriftRouterTest, UpstreamZoneCallException) {
                 .counterFromString("zone.zone_name.other_zone_name.thrift.upstream_resp_exception")
                 .value());
   EXPECT_EQ(1UL, context_.server_factory_context_.cluster_manager_.thread_local_cluster_
-                     .tcp_conn_pool_.host_->stats_.rq_error_.value());
+                     .tcp_conn_pool_.host_->stats_.rqError()
+                     .value());
+}
+
+class ScopedLrsSkipIdleClustersRuntime {
+protected:
+  explicit ScopedLrsSkipIdleClustersRuntime(bool skip_idle_clusters) {
+    scoped_runtime_.mergeValues(
+        {{"envoy.restart_features.lrs_skip_idle_clusters", skip_idle_clusters ? "true" : "false"}});
+  }
+
+  TestScopedRuntime scoped_runtime_;
+};
+
+class ThriftRouterHostLoadUpdatesTest : public testing::TestWithParam<bool>,
+                                        private ScopedLrsSkipIdleClustersRuntime,
+                                        public ThriftRouterTestBase {
+protected:
+  ThriftRouterHostLoadUpdatesTest() : ScopedLrsSkipIdleClustersRuntime(GetParam()) {}
+};
+
+INSTANTIATE_TEST_SUITE_P(SkipIdleClusters, ThriftRouterHostLoadUpdatesTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SkipIdleClusters" : "VisitAllClusters";
+                         });
+
+TEST_P(ThriftRouterHostLoadUpdatesTest, SuccessMarksHostLoadUpdates) {
+  initializeRouter();
+  initializeUpstreamZone();
+  Upstream::HostLoadUpdates& host_load_updates =
+      context_.server_factory_context_.cluster_manager_.thread_local_cluster_.tcp_conn_pool_.host_
+          ->cluster_.host_load_updates_;
+  EXPECT_FALSE(host_load_updates.take());
+
+  startRequest(MessageType::Call);
+  connectUpstream();
+  sendTrivialStruct(FieldType::I32);
+  completeRequest();
+  returnResponse();
+
+  EXPECT_EQ(1UL, context_.server_factory_context_.cluster_manager_.thread_local_cluster_
+                     .tcp_conn_pool_.host_->stats_.rqSuccess()
+                     .value());
+  EXPECT_EQ(GetParam(), host_load_updates.take());
+}
+
+TEST_P(ThriftRouterHostLoadUpdatesTest, ErrorMarksHostLoadUpdates) {
+  initializeRouter();
+  initializeUpstreamZone();
+  Upstream::HostLoadUpdates& host_load_updates =
+      context_.server_factory_context_.cluster_manager_.thread_local_cluster_.tcp_conn_pool_.host_
+          ->cluster_.host_load_updates_;
+  EXPECT_FALSE(host_load_updates.take());
+
+  startRequest(MessageType::Call);
+  connectUpstream();
+  sendTrivialStruct(FieldType::I32);
+  completeRequest();
+  returnResponse(MessageType::Reply, false);
+
+  EXPECT_EQ(1UL, context_.server_factory_context_.cluster_manager_.thread_local_cluster_
+                     .tcp_conn_pool_.host_->stats_.rqError()
+                     .value());
+  EXPECT_EQ(GetParam(), host_load_updates.take());
+}
+
+TEST_P(ThriftRouterHostLoadUpdatesTest, RemoteExceptionMarksHostLoadUpdates) {
+  initializeRouter();
+  initializeUpstreamZone();
+  Upstream::HostLoadUpdates& host_load_updates =
+      context_.server_factory_context_.cluster_manager_.thread_local_cluster_.tcp_conn_pool_.host_
+          ->cluster_.host_load_updates_;
+  EXPECT_FALSE(host_load_updates.take());
+
+  startRequest(MessageType::Call);
+  connectUpstream();
+  sendTrivialStruct(FieldType::I32);
+  completeRequest();
+  returnResponse(MessageType::Exception);
+
+  EXPECT_EQ(1UL, context_.server_factory_context_.cluster_manager_.thread_local_cluster_
+                     .tcp_conn_pool_.host_->stats_.rqError()
+                     .value());
+  EXPECT_EQ(GetParam(), host_load_updates.take());
 }
 
 TEST_F(ThriftRouterTest, UpstreamZoneCallWithRqTime) {

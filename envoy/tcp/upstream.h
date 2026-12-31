@@ -54,10 +54,13 @@ public:
   // namespace. If empty, the default key "tunnel_request_id" is used.
   virtual const std::string& requestIDMetadataKey() const PURE;
 
-  // Save HTTP response headers to the downstream filter state.
-  virtual void
-  propagateResponseHeaders(Http::ResponseHeaderMapPtr&& headers,
-                           const StreamInfo::FilterStateSharedPtr& filter_state) const PURE;
+  // When the tunneling config enables it, save HTTP response headers to the downstream filter
+  // state and, when tunnel_established is true, also to the tunnel state of an internal connection.
+  // tunnel_established indicates whether these headers accepted a tunnel that remains open for
+  // application traffic.
+  virtual void propagateResponseHeaders(Http::ResponseHeaderMapPtr&& headers,
+                                        const StreamInfo::FilterStateSharedPtr& filter_state,
+                                        bool tunnel_established) const PURE;
 
   // Save HTTP response trailers to the downstream filter state.
   virtual void
@@ -114,7 +117,8 @@ public:
    * @param failure_reason failure reason string (Note: it is expected that the caller will provide
    * matching `reason` and `failure_reason`).
    * @param host supplies the description of the host that caused the failure. This may be nullptr
-   *             if no host was involved in the failure (for example overflow).
+   *             if no host was involved in the failure (for example overflow). For a pending
+   *             timeout it is the pool's host, which should not be charged for the timeout.
    */
   virtual void onGenericPoolFailure(ConnectionPool::PoolFailureReason reason,
                                     absl::string_view failure_reason,
@@ -144,6 +148,14 @@ public:
   virtual void encodeData(Buffer::Instance& data, bool end_stream) PURE;
 
   /**
+   * Whether the upstream updates the upstream bytes meter in the downstream StreamInfo.
+   * Implementations returning true must account for both sent and received bytes in that meter.
+   * The TCP proxy will then only update its downstream bytes meter. Implementations returning
+   * false rely on the TCP proxy to account for upstream payload bytes.
+   */
+  virtual bool accountsForUpstreamBytes() const { return false; }
+
+  /**
    * Adds a callback to be called when the data is sent to the kernel.
    * @param cb supplies the callback to be called
    */
@@ -161,6 +173,9 @@ public:
 
   /* Called to convert underlying transport socket from non-secure mode
    * to secure mode. Implemented only by start_tls transport socket.
+   * A TCP upstream calls Network::Connection::startSecureTransport() on the upstream connection,
+   * and returns its result. Before the first switch, writing buffered clear-text bytes can run
+   * connection callbacks and close the connection.
    */
   virtual bool startUpstreamSecureTransport() PURE;
 

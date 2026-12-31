@@ -31,6 +31,7 @@ namespace Mcp {
   COUNTER(invalid_json)                                                                            \
   COUNTER(body_too_large)                                                                          \
   COUNTER(duplicate_keys_rejected)                                                                 \
+  COUNTER(duplicate_keys_passthrough)                                                              \
   COUNTER(header_mismatch)
 
 /**
@@ -185,6 +186,9 @@ public:
     decoder_callbacks_ = &callbacks;
   }
 
+  // Returns whether the streaming JSON parser is currently allocated.
+  bool hasActiveParserForTest() const { return parser_ != nullptr; }
+
 private:
   bool isValidMcpSseRequest(const Http::RequestHeaderMap& headers) const;
   bool isValidMcpPostRequest(const Http::RequestHeaderMap& headers) const;
@@ -222,10 +226,13 @@ private:
     Mismatch,
   };
   ProtocolVersionValidationResult validateProtocolVersion() const;
-  Http::FilterDataStatus completeParsing();
+  Http::FilterDataStatus completeParsing(Buffer::Instance& data, bool end_stream);
   void setDynamicMetadataStatus(Protobuf::Struct metadata);
   void populateMetadataFromHeaders();
   bool shouldUseNewSpecSemantics() const;
+  void maybeReparentActiveSpan(const Protobuf::Map<std::string, Protobuf::Value>& meta_fields,
+                               Http::RequestHeaderMap& headers, Buffer::Instance& data,
+                               bool end_stream);
 
   McpFilterConfigSharedPtr config_;
   Http::StreamDecoderFilterCallbacks* decoder_callbacks_{};
