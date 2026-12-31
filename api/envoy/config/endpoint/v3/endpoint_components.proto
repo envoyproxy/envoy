@@ -51,10 +51,11 @@ message Endpoint {
 
     // Optional alternative health check host address.
     //
-    // When set, health checks connect only to this address and do not use
-    // :ref:`Happy Eyeballs <arch_overview_happy_eyeballs>` over :ref:`additional_addresses
+    // For HTTP, gRPC, TCP, UDP, and Thrift health checks, setting this restricts checks to this
+    // address and disables :ref:`Happy Eyeballs <arch_overview_happy_eyeballs>` over
+    // :ref:`additional_addresses
     // <envoy_v3_api_field_config.endpoint.v3.Endpoint.additional_addresses>` or multiple
-    // ``LOGICAL_DNS`` addresses.
+    // ``LOGICAL_DNS`` addresses. Redis and dynamic module health checks ignore this field.
     //
     // .. attention::
     //
