@@ -68,6 +68,26 @@ public:
   const StreamInfo::StreamInfo& streamInfo() const override {
     return upstream_request_.parent_.callbacks()->streamInfo();
   }
+  void onDeferredNoErrorReset() override {
+    // The codec can delete its stream before asynchronous response filters finish. Release the
+    // encoder and its watermark subscription now, while notifying the router remains deferred.
+    upstream_request_.clearRequestEncoder();
+
+    // The upstream has finished, so its deadlines must not expire while response filters drain.
+    // Release the timers as well as disabling them: partial response delivery can otherwise
+    // re-arm the per-try idle timer. A late request EOS must not create new per-try timers either.
+    const auto disarm_timer = [](Event::TimerPtr& timer) {
+      if (timer != nullptr) {
+        timer->disableTimer();
+        timer.reset();
+      }
+    };
+    disarm_timer(upstream_request_.per_try_timeout_);
+    disarm_timer(upstream_request_.per_try_idle_timeout_);
+    disarm_timer(upstream_request_.max_stream_duration_timer_);
+    upstream_request_.create_per_try_timeout_on_request_complete_ = false;
+  }
+
   // Route local replies through the upstream HTTP encoder filter chain and then to the router,
   // which handles them like an upstream response (retries included, see sentLocalReply()).
   // Otherwise, local replies are sent via the downstream HTTP filter manager and are not seen by

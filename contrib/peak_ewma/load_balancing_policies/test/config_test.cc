@@ -7,6 +7,7 @@
 #include "test/common/stats/stat_test_utility.h"
 #include "test/mocks/common.h"
 #include "test/mocks/runtime/mocks.h"
+#include "test/mocks/server/factory_context.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/mocks/upstream/host.h"
@@ -186,6 +187,19 @@ TEST_F(PeakEwmaConfigTest, ConfigValidation) {
 
   TypedPeakEwmaLbConfig config2(proto_config);
   EXPECT_EQ(config2.lb_config_.decay_time().seconds(), 300);
+}
+
+// The RTT ring of each host needs at least one slot.
+TEST_F(PeakEwmaConfigTest, ZeroMaxSamplesPerHostIsRejected) {
+  Factory factory;
+  NiceMock<Server::Configuration::MockServerFactoryContext> server_context;
+  NiceMock<Server::Configuration::MockUpstreamFactoryContext> upstream_context;
+  envoy::extensions::load_balancing_policies::peak_ewma::v3alpha::PeakEwma proto_config;
+  proto_config.mutable_max_samples_per_host()->set_value(0);
+  EXPECT_EQ("peak_ewma: max_samples_per_host must be greater than 0",
+            factory.loadConfig(server_context, proto_config).status().message());
+  EXPECT_EQ("peak_ewma: max_samples_per_host must be greater than 0",
+            factory.createLoadBalancerConfig(upstream_context, proto_config).status().message());
 }
 
 TEST_F(PeakEwmaConfigTest, MultipleLoadBalancerInstances) {

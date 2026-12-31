@@ -71,6 +71,7 @@ public:
   Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap& headers,
                                           bool end_stream) override;
   Http::FilterDataStatus decodeData(Buffer::Instance& data, bool end_stream) override;
+  Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap& trailers) override;
 
 private:
   bool isValidA2aGetRequest(const Http::RequestHeaderMap& headers) const;
@@ -80,6 +81,7 @@ private:
   uint32_t getMaxRequestBodySize() const;
 
   void handleParseError(absl::string_view error_msg);
+  Http::FilterDataStatus finishBody();
   Http::FilterDataStatus completeParsing();
 
   const A2aFilterConfigSharedPtr config_;

@@ -79,6 +79,59 @@ TEST_P(EnvoyGrpcFlowControlTest, BasicStreamFlowControlWithStreamOption) {
   dispatcher_helper_.runDispatcher();
 }
 
+// Verify that when a stream error occurs while end_stream is false (e.g., non-200 HTTP response
+// headers with a body), watermark callbacks registered via setWatermarkCallbacks() are
+// unregistered before onRemoteClose() is invoked. Otherwise, an owner that destroys its watermark
+// callbacks inside onRemoteClose() would hit a use-after-free when cleanup() subsequently calls
+// removeWatermarkCallbacks() with async_client_downstream_flow_control2 enabled.
+TEST_P(EnvoyGrpcFlowControlTest, WatermarkCallbacksDestroyedInOnRemoteCloseOnStreamError) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_downstream_flow_control2", "true"}});
+
+  initialize();
+
+  auto stream = std::make_unique<HelloworldStream>(dispatcher_helper_);
+  EXPECT_CALL(*stream, onCreateInitialMetadata(_));
+
+  auto watermark_callbacks =
+      std::make_unique<testing::StrictMock<Http::MockSidestreamWatermarkCallbacks>>();
+  EXPECT_CALL(*watermark_callbacks, addDownstreamWatermarkCallbacks(_));
+
+  stream->grpc_stream_ =
+      grpc_client_->start(*method_descriptor_, *stream, Http::AsyncClient::StreamOptions());
+  ASSERT_NE(stream->grpc_stream_, nullptr);
+  stream->grpc_stream_->setWatermarkCallbacks(*watermark_callbacks);
+
+  AssertionResult result = fake_upstream_->waitForHttpConnection(*dispatcher_, fake_connection_);
+  RELEASE_ASSERT(result, result.message());
+  fake_streams_.emplace_back();
+  result = fake_connection_->waitForNewStream(*dispatcher_, fake_streams_.back());
+  RELEASE_ASSERT(result, result.message());
+  stream->fake_stream_ = fake_streams_.back().get();
+  expectInitialHeaders(*stream->fake_stream_, empty_metadata_);
+
+  bool removed_before_remote_close = false;
+  EXPECT_CALL(*stream, onReceiveInitialMetadata_(_));
+  EXPECT_CALL(*stream, onReceiveTrailingMetadata_(_));
+  EXPECT_CALL(*watermark_callbacks, removeDownstreamWatermarkCallbacks(_))
+      .WillOnce([&removed_before_remote_close] { removed_before_remote_close = true; });
+  EXPECT_CALL(*stream, onRemoteClose(Status::WellKnownGrpcStatus::Unavailable, _))
+      .WillOnce([this, &watermark_callbacks, &removed_before_remote_close] {
+        EXPECT_TRUE(removed_before_remote_close);
+        watermark_callbacks.reset();
+        dispatcher_helper_.exitDispatcherIfNeeded();
+      });
+  dispatcher_helper_.setStreamEventPending();
+
+  // Send a non-200 HTTP response with end_stream=false so the router has not yet completed the
+  // upstream request when Grpc::AsyncStreamImpl::onHeaders() triggers streamError().
+  stream->fake_stream_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "503"}},
+                                      /*end_stream=*/false);
+  dispatcher_helper_.runDispatcher();
+  stream->waitForReset();
+}
+
 // Parameterize the loopback test server socket address and gRPC client type.
 INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, GrpcClientIntegrationTest,
                          GRPC_CLIENT_INTEGRATION_PARAMS,

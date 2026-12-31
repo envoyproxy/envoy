@@ -1,7 +1,5 @@
 #include "source/extensions/filters/http/wasm/wasm_filter.h"
 
-#include "source/common/runtime/runtime_features.h"
-
 namespace Envoy {
 namespace Extensions {
 namespace HttpFilters {
@@ -22,11 +20,7 @@ Stats::Scope& statsScope(Server::Configuration::ServerFactoryContext& context,
   }
 
   // Upstream filters.
-  if (Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.upstream_wasm_filter_uses_root_scope")) {
-    return context.serverScope();
-  }
-  return *extra_context.scope;
+  return context.serverScope();
 }
 
 Init::Manager& initManager(Server::Configuration::ServerFactoryContext& context,

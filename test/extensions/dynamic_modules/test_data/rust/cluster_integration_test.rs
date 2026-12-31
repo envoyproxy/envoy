@@ -209,7 +209,7 @@ struct SyncHostSelectionCluster {
 }
 
 impl Cluster for SyncHostSelectionCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     let addresses = vec![self.upstream_address.clone()];
     let weights = vec![1u32];
     let host_ptrs = match &self.logical_hostname {
@@ -288,7 +288,7 @@ struct AsyncHostSelectionCluster {
 }
 
 impl Cluster for AsyncHostSelectionCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     let weights = vec![1u32; self.upstream_addresses.len()];
     let host_ptrs = if self.logical_hostnames.is_empty() {
       envoy_cluster.add_hosts(&self.upstream_addresses, &weights)
@@ -426,7 +426,7 @@ struct SchedulerHostUpdateCluster {
 const ADD_HOST_EVENT_ID: u64 = 100;
 
 impl Cluster for SchedulerHostUpdateCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     envoy_cluster.pre_init_complete();
     let scheduler = envoy_cluster.new_scheduler();
     scheduler.commit(ADD_HOST_EVENT_ID);
@@ -504,7 +504,7 @@ struct LifecycleCallbacksCluster {
 }
 
 impl Cluster for LifecycleCallbacksCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     envoy_log_info!("cluster lifecycle: on_init called");
     let addresses = vec![self.upstream_address.clone()];
     let weights = vec![1u32];
@@ -523,15 +523,15 @@ impl Cluster for LifecycleCallbacksCluster {
     }))
   }
 
-  fn on_server_initialized(&mut self, _envoy_cluster: &dyn EnvoyCluster) {
+  fn on_server_initialized(&self, _envoy_cluster: &dyn EnvoyCluster) {
     envoy_log_info!("cluster lifecycle: on_server_initialized called");
   }
 
-  fn on_drain_started(&mut self, _envoy_cluster: &dyn EnvoyCluster) {
+  fn on_drain_started(&self, _envoy_cluster: &dyn EnvoyCluster) {
     envoy_log_info!("cluster lifecycle: on_drain_started called");
   }
 
-  fn on_shutdown(&mut self, _envoy_cluster: &dyn EnvoyCluster, completion: CompletionCallback) {
+  fn on_shutdown(&self, _envoy_cluster: &dyn EnvoyCluster, completion: CompletionCallback) {
     envoy_log_info!("cluster lifecycle: on_shutdown called");
     completion.done();
   }
@@ -600,7 +600,7 @@ struct RunOnAllWorkersCluster {
 }
 
 impl Cluster for RunOnAllWorkersCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     let addresses = vec![self.upstream_address.clone()];
     let weights = vec![1u32];
     if let Some(host_ptrs) = envoy_cluster.add_hosts(&addresses, &weights) {
@@ -695,7 +695,7 @@ struct WorkerLocalRebuildCluster {
 }
 
 impl Cluster for WorkerLocalRebuildCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     envoy_cluster.pre_init_complete();
     let scheduler = envoy_cluster.new_scheduler();
     scheduler.commit(WORKER_LOCAL_REBUILD_ADD_EVENT_ID);
@@ -807,7 +807,7 @@ struct PersistentHostMapCluster {
 }
 
 impl Cluster for PersistentHostMapCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     envoy_cluster.use_persistent_host_map();
     envoy_cluster.add_hosts(std::slice::from_ref(&self.upstream_address), &[1u32]);
     envoy_cluster.pre_init_complete();
@@ -899,7 +899,7 @@ struct MemberUpdatePackedAddressCluster {
 }
 
 impl Cluster for MemberUpdatePackedAddressCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     envoy_cluster.pre_init_complete();
     let scheduler = envoy_cluster.new_scheduler();
     scheduler.commit(PACKED_ADDRESS_ADD_EVENT_ID);
@@ -1037,7 +1037,7 @@ struct WorkerTimerCluster {
 }
 
 impl Cluster for WorkerTimerCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     let addresses = vec![self.upstream_address.clone()];
     let weights = vec![1u32];
     if let Some(host_ptrs) = envoy_cluster.add_hosts(&addresses, &weights) {
@@ -1151,7 +1151,7 @@ struct NativeLbTestCluster {
 }
 
 impl Cluster for NativeLbTestCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     let addresses = vec![self.upstream_address.clone()];
     let weights = vec![1u32];
     if let Some(host_ptrs) = envoy_cluster.add_hosts(&addresses, &weights) {
@@ -1232,7 +1232,7 @@ struct HealthyHostsRebuildCluster {
 }
 
 impl Cluster for HealthyHostsRebuildCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     envoy_cluster.pre_init_complete();
     let scheduler = envoy_cluster.new_scheduler();
     scheduler.commit(HEALTHY_HOSTS_REBUILD_ADD_EVENT_ID);
@@ -1338,7 +1338,7 @@ struct HostChurnCluster {
 }
 
 impl Cluster for HostChurnCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     envoy_cluster.pre_init_complete();
     let scheduler = envoy_cluster.new_scheduler();
     scheduler.commit(HOST_CHURN_EVENT_ID);
@@ -1486,7 +1486,7 @@ struct HealthPatchCluster {
 }
 
 impl Cluster for HealthPatchCluster {
-  fn on_init(&mut self, envoy_cluster: &dyn EnvoyCluster) {
+  fn on_init(&self, envoy_cluster: &dyn EnvoyCluster) {
     envoy_cluster.pre_init_complete();
     let scheduler = envoy_cluster.new_scheduler();
     scheduler.commit(HEALTH_PATCH_EVENT_ID);

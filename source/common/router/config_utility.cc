@@ -47,13 +47,13 @@ ConfigUtility::QueryParameterMatcher::QueryParameterMatcher(
 bool ConfigUtility::QueryParameterMatcher::matches(
     const Http::Utility::QueryParamsMulti& request_query_params) const {
   // This preserves the legacy behavior of ignoring all but the first value for a given key
-  auto data = request_query_params.getFirstValue(name_);
+  const auto data = request_query_params.getFirstValueView(name_);
 
   // If we're doing a present_match, return whether the parameter exists and matches the expected
   // presence
-  if (Runtime::runtimeFeatureEnabled(
-          "envoy.reloadable_features.enable_new_query_param_present_match_behavior") &&
-      present_match_.has_value()) {
+  if (present_match_.has_value() &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.enable_new_query_param_present_match_behavior")) {
     return data.has_value() == present_match_.value();
   }
 

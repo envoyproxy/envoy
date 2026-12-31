@@ -1,11 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 
 	sdk "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go"
 	_ "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/abi"
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/shared"
+	"github.com/envoyproxy/envoy/test/extensions/dynamic_modules/test_data/go/pending_task"
 )
 
 func init() {
@@ -27,6 +29,7 @@ func init() {
 		"filter_state_object_callbacks":    &filterStateObjectCallbacksConfigFactory{},
 		"body_callbacks":                   &bodyCallbacksConfigFactory{},
 		"config_init_failure":              &configInitFailureConfigFactory{},
+		"pending_task":                     &pendingTaskConfigFactory{},
 	})
 }
 
@@ -659,6 +662,11 @@ func (p *dynamicMetadataCallbacksFilter) OnRequestBody(body shared.BodyBuffer, e
 	if val, ok := p.handle.GetMetadataString(shared.MetadataSourceTypeDynamic, "ns_req_body", "key"); !ok || val.ToUnsafeString() != "value" {
 		panic("metadata key mismatch")
 	}
+	// An empty string value is present.
+	p.handle.SetMetadata("ns_req_body", "empty_key", "")
+	if val, ok := p.handle.GetMetadataString(shared.MetadataSourceTypeDynamic, "ns_req_body", "empty_key"); !ok || val.ToUnsafeString() != "" {
+		panic("empty metadata string read as absent")
+	}
 	// Try getting a string as number.
 	if _, ok := p.handle.GetMetadataNumber(shared.MetadataSourceTypeDynamic, "ns_req_body", "key"); ok {
 		panic("metadata type mismatch")
@@ -843,6 +851,11 @@ func (p *filterStateCallbacksFilter) OnRequestHeaders(headers shared.HeaderMap,
 
 func (p *filterStateCallbacksFilter) OnRequestBody(body shared.BodyBuffer, endOfStream bool) shared.BodyStatus {
 	p.testFilterState("req_body_key", "req_body_value")
+	// An empty value is present.
+	p.handle.SetFilterState("req_body_empty_key", []byte{})
+	if val, ok := p.handle.GetFilterState("req_body_empty_key"); !ok || val.ToUnsafeString() != "" {
+		panic("empty filter state read as absent")
+	}
 	return shared.BodyStatusContinue
 }
 
@@ -1050,3 +1063,47 @@ func (p *bodyCallbacksFilter) OnResponseBody(body shared.BodyBuffer, endOfStream
 
 	return shared.BodyStatusContinue
 }
+
+// --- pending_task ---
+
+type pendingTaskConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+}
+
+func (f *pendingTaskConfigFactory) Create(handle shared.HttpFilterConfigHandle,
+	config []byte) (shared.HttpFilterFactory, error) {
+	factory := &pendingTaskFactory{Owner: pending_task.NewOwner(handle, string(config))}
+	factory.StartFactory()
+	if factory.Mode == "no_config" {
+		return nil, errors.New("no_config")
+	}
+	return factory, nil
+}
+
+type pendingTaskFactory struct {
+	shared.EmptyHttpFilterFactory
+	pending_task.Owner
+}
+
+func (f *pendingTaskFactory) Create(handle shared.HttpFilterHandle) shared.HttpFilter {
+	filter := &pendingTaskFilter{Owner: pending_task.NewOwner(handle, f.Mode)}
+	if f.Mode == "no_filter" {
+		filter.Schedule()
+		return nil
+	}
+	return filter
+}
+
+func (f *pendingTaskFactory) OnDestroy() { f.DestroyFactory() }
+
+type pendingTaskFilter struct {
+	shared.EmptyHttpFilter
+	pending_task.Owner
+}
+
+func (f *pendingTaskFilter) OnRequestHeaders(shared.HeaderMap, bool) shared.HeadersStatus {
+	f.Start()
+	return shared.HeadersStatusStop
+}
+
+func (f *pendingTaskFilter) OnDestroy() { f.Destroy() }
