@@ -2948,40 +2948,40 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
   const bool dont_remove_healthy_hosts =
       health_checker_ != nullptr && !info()->drainConnectionsOnHostRemoval();
   if (!current_priority_hosts.empty() && dont_remove_healthy_hosts) {
-    std::erase_if(current_priority_hosts, [&all_new_hosts, &new_hosts_for_current_priority,
-                                           &hosts_to_remove_immediately, &final_hosts,
-                                           &max_host_weight](const HostSharedPtr& p) {
-      const auto address_string = addressToString(p->address());
-      if (hosts_to_remove_immediately.contains(address_string)) {
-        return false;
-      }
+    std::erase_if(current_priority_hosts,
+                  [&all_new_hosts, &new_hosts_for_current_priority, &hosts_to_remove_immediately,
+                   &final_hosts, &max_host_weight](const HostSharedPtr& p) {
+                    const auto address_string = addressToString(p->address());
+                    if (hosts_to_remove_immediately.contains(address_string)) {
+                      return false;
+                    }
 
-      if (all_new_hosts.contains(address_string) &&
-          !new_hosts_for_current_priority.contains(address_string)) {
-        // If the address is being completely deleted from this priority, but is
-        // referenced from another priority, then we assume that the other
-        // priority will perform an in-place update to re-use the existing Host.
-        // We should therefore not mark it as PENDING_DYNAMIC_REMOVAL, but
-        // instead remove it immediately from this priority.
-        // Example: health check address changed and priority also changed
-        return false;
-      }
+                    if (all_new_hosts.contains(address_string) &&
+                        !new_hosts_for_current_priority.contains(address_string)) {
+                      // If the address is being completely deleted from this priority, but is
+                      // referenced from another priority, then we assume that the other
+                      // priority will perform an in-place update to re-use the existing Host.
+                      // We should therefore not mark it as PENDING_DYNAMIC_REMOVAL, but
+                      // instead remove it immediately from this priority.
+                      // Example: health check address changed and priority also changed
+                      return false;
+                    }
 
-      // PENDING_DYNAMIC_REMOVAL doesn't apply for the host with disabled active
-      // health check, the host is removed immediately from this priority.
-      if ((!(p->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC) ||
-             p->healthFlagGet(Host::HealthFlag::FAILED_EDS_HEALTH))) &&
-          !p->disableActiveHealthCheck()) {
-        if (p->weight() > max_host_weight) {
-          max_host_weight = p->weight();
-        }
+                    // PENDING_DYNAMIC_REMOVAL doesn't apply for the host with disabled active
+                    // health check, the host is removed immediately from this priority.
+                    if ((!(p->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC) ||
+                           p->healthFlagGet(Host::HealthFlag::FAILED_EDS_HEALTH))) &&
+                        !p->disableActiveHealthCheck()) {
+                      if (p->weight() > max_host_weight) {
+                        max_host_weight = p->weight();
+                      }
 
-        final_hosts.push_back(p);
-        p->healthFlagSet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
-        return true;
-      }
-      return false;
-    });
+                      final_hosts.push_back(p);
+                      p->healthFlagSet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
+                      return true;
+                    }
+                    return false;
+                  });
   }
 
   // At this point we've accounted for all the new hosts as well the hosts that previously
