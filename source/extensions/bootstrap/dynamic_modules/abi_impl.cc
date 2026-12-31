@@ -56,25 +56,12 @@ absl::string_view serializeMetricName(const Envoy::Stats::Metric& metric,
 // than deadlocking on the non-recursive allocator lock. A nested iteration serializes names into
 // its own buffer, leaving the outer callback's name intact.
 //
-// A module may iterate on any thread. On exit, each snapshot reference that is not the last one to
-// its stat is dropped right here, and any potentially last references are posted to the
-// extension's owning main-thread dispatcher, so the main thread does no work for stats that stay
-// alive.
+// A module may iterate on any thread. The snapshot's references are dropped on that thread when the
+// iteration ends.
 template <class StatType, class IteratorFn>
 void iterateStats(DynamicModuleBootstrapExtension& extension, IteratorFn iterator_fn,
                   void* user_data) {
   Envoy::Stats::StatSnapshot<StatType> snapshot(extension.statsStore());
-  // Release snapshots on scope exit, including if a callback unwinds. Always hand off via the
-  // extension's owning main-thread dispatcher so non-last references are dropped locally while
-  // potentially last references are destroyed on this instance's main thread (even when called
-  // from another embedded Envoy instance's main thread).
-  struct SnapshotReleaseGuard {
-    Envoy::Stats::StatSnapshot<StatType>& snapshot;
-    DynamicModuleBootstrapExtension& extension;
-    ~SnapshotReleaseGuard() {
-      snapshot.releaseOnMainThread(extension.getExtensionConfig().main_thread_dispatcher_);
-    }
-  } release_guard{snapshot, extension};
   std::vector<char> name_buffer;
   for (const StatType& stat : snapshot.stats()) {
     const absl::string_view name = serializeMetricName(stat, name_buffer);

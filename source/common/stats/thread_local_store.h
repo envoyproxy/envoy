@@ -129,7 +129,6 @@ public:
   void incRefCount() override;
   bool decRefCount() override;
   uint32_t use_count() const override { return ref_count_.load(std::memory_order_relaxed); }
-  bool decRefCountIfNotLast() override { return tryDecRefCountFastPath(ref_count_); }
 
   // Indicates that the ThreadLocalStore is shutting down, so no need to clear its histogram_set_.
   void setShuttingDown(bool shutting_down) { shutting_down_ = shutting_down; }
@@ -192,9 +191,6 @@ public:
 
   void evictUnused() override;
   uint64_t evictionGeneration() const override;
-  SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const override {
-    return snapshot_release_registry_;
-  }
 
   // Stats::StoreRoot
   void addSink(Sink& sink) override { timer_sinks_.push_back(sink); }
@@ -681,7 +677,6 @@ private:
   CounterSharedPtr counters_overflow_;
   CounterSharedPtr gauges_overflow_;
   CounterSharedPtr histograms_overflow_;
-  SnapshotReleaseRegistrySharedPtr snapshot_release_registry_;
 };
 
 using ThreadLocalStoreImplPtr = std::unique_ptr<ThreadLocalStoreImpl>;

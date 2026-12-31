@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -22,24 +21,6 @@ namespace Stats {
 class Sink;
 class SinkPredicates;
 class StatNamePool;
-
-/**
- * Registry of per-dispatcher queues for deferring off-main-thread release of stat references
- * captured in snapshots. Owned by a store so concurrent snapshot releases from the same store
- * coalesce onto one queue per dispatcher and share a per-iteration release budget.
- */
-class SnapshotReleaseRegistry {
-public:
-  virtual ~SnapshotReleaseRegistry() = default;
-
-  /**
-   * Enqueues `stats` to be released on `dispatcher`, draining at most `chunk_size` references per
-   * event-loop iteration.
-   */
-  virtual void enqueue(Event::Dispatcher& dispatcher, std::vector<RefcountPtr<Metric>>&& stats,
-                       size_t chunk_size) PURE;
-};
-using SnapshotReleaseRegistrySharedPtr = std::shared_ptr<SnapshotReleaseRegistry>;
 
 /**
  * Store keeps track of all Scopes created in it, and the Scopes manage
@@ -224,14 +205,6 @@ public:
    */
   virtual void extractAndAppendTags(absl::string_view name, StatNamePool& pool,
                                     StatNameTagVector& stat_tags) PURE;
-
-  /**
-   * Returns the store's registry for deferring off-main-thread snapshot stat releases. Every call
-   * returns the same one, so that the store's snapshots share a per-iteration release budget. See
-   * `Stats::createSnapshotReleaseRegistry()`. A store may return null only if it never drops its
-   * references to its stats while it is alive, as then a snapshot never holds the last reference.
-   */
-  virtual SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const PURE;
 
   /**
    * Returns the configured fixed tags (which don't depend on the name of the stat). These are

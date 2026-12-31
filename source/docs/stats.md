@@ -109,7 +109,7 @@ Holder | What it holds | When it lets go
 A scope's central cache | A `RefcountPtr` to each stat in the scope | When the scope is destroyed, or the stat is evicted
 A thread's cache of a scope | Plain references to counters, gauges, and text readouts, and a `RefcountPtr` to each parent histogram | When the main thread asks each thread to clear its cache
 `Allocator` and `ThreadLocalStoreImpl` | Sets of raw pointers, used to find stats by name. These do not count as references | When the last reference is dropped
-Snapshots: `StatSnapshot`, `StoreSnapshot`, `ScopeSnapshot`, and the stats flush snapshot | A `RefcountPtr` to each stat captured | When the snapshot is cleared, released, or destroyed
+Snapshots: `StatSnapshot`, `StoreSnapshot`, `ScopeSnapshot`, and the stats flush snapshot | A `RefcountPtr` to each stat captured | When the snapshot is cleared or destroyed
 The store, for stats rejected by a stats matcher set after they were created | A `RefcountPtr` to each | When the store or its allocator is destroyed
 
 Code that uses stats normally holds a `Counter&` or similar, which is not a reference in this sense.
@@ -139,16 +139,13 @@ them:
    another thread changed the count. It never takes the count from 1 to 0.
  * If the count is 1, it changes nothing and returns false. The caller may hold the last reference.
 
-There are two ways to use it, which differ in what happens when it returns false:
+`decRefCount()`, which `RefcountPtr::reset()` and `~RefcountPtr()` call, tries this first. If it
+returns false, `decRefCount()` takes the lock and subtracts 1. If the count reaches zero, it removes
+the stat from its set, releases the lock, and the calling thread frees the stat.
 
-Method | Used by | If this may be the last reference
------- | ------- | ---------------------------------
-`decRefCount()` | `RefcountPtr::reset()` and `~RefcountPtr()` | Takes the lock and subtracts 1. If the count reaches zero, removes the stat from its set, releases the lock, and frees the stat on the calling thread.
-`decRefCountIfNotLast()` | `RefcountPtr::resetIfNotLast()` | Leaves the reference in place and returns false, so the caller can hand it to another thread. Never takes a lock and never frees the stat.
-
-A false return means only that this *may* be the last reference. Before the reference is finally
-dropped, another thread may find the stat by name and take a new one. The slow path handles this by
-checking the count again under the lock.
+A false return means only that this *may* be the last reference. Before the lock is taken, another
+thread may find the stat by name and take a new reference. That is why the count is checked again
+under the lock.
 
 ### Main thread and worker threads
 
@@ -161,7 +158,7 @@ Event | On worker threads | On the main thread
 A scope is destroyed | The destructor, on whichever thread drops the last reference to the scope, queues the scope's central cache for cleanup. Each worker later clears its own cache of the scope. | Posts the request to clear the caches. Once every thread has done so, drops the central cache and frees its stats.
 Stats are evicted | Each worker removes the evicted stats from its own caches | Finds the unused stats, and frees them once every thread has cleared its caches
 A stats flush, or an admin `/stats` request | None | Takes the snapshot, reads it, and drops it
-A dynamic module iterates over stats, possibly on a worker | Takes the snapshot and reads it. Drops the references that are not the last, and queues the others. | Drops the queued references, a chunk at a time
+A dynamic module iterates over stats, possibly on a worker | Takes the snapshot, reads it, and drops it | None
 
 A worker's cache holds a reference to each parent histogram, so clearing the cache drops that
 reference. The central cache, or the list of evicted stats, still holds another one at that point, so
@@ -169,8 +166,8 @@ the worker takes the fast path.
 
 Some releases can still free a stat on a worker. This is safe, but the worker then takes those locks:
 
- * Code that holds its own `RefcountPtr` can drop the last reference on any thread. New code should
-   use `StatSnapshot::releaseOnMainThread()` instead.
+ * A snapshot dropped on a worker frees any stat whose last reference it holds. See
+   [Releasing snapshots](#releasing-snapshots).
  * The callback that keeps a destroyed scope's stats, or the evicted stats, alive until every cache
    is clear is shared between threads. The last worker to finish may destroy its copy of the callback
    after the main thread has destroyed its own, and so free the stats. Likewise, a thread that is
@@ -240,30 +237,13 @@ value, rather than a new stat starting at zero.
 holds a reference to every stat of one type, so a snapshot can hold millions of references. It takes
 them under the lock, and the caller then reads the stats without it.
 
-A snapshot used on the main thread can simply be destroyed there, as those for Prometheus and the
-stats flush are. The releases are cheap, because the scopes still hold nearly all of the stats and
-the fast path applies.
+Destroying a snapshot drops its references on the calling thread. This is cheap, because the scopes
+still hold nearly all of the stats, so the fast path applies.
 
-A snapshot used on another thread must be released with `releaseOnMainThread()`:
-
- 1. It calls `resetIfNotLast()` on each reference. That drops nearly all of them on the calling
-    thread, without a lock and without giving the main thread any work.
- 2. The references that are left may be the last ones. This happens when a stat's scope was destroyed,
-    or the stat was evicted, after the snapshot was taken. The snapshot moves these to a queue that
-    the store keeps for the main-thread dispatcher.
- 3. The main thread drops the queued references, oldest first, with ordinary `RefcountPtr` releases.
-    It takes the slow path, and frees each stat whose last reference this was.
-
-Two properties keep the queue from overloading the main thread:
-
- * **The work per event-loop iteration is limited.** By default the main thread
-   drops at most `DefaultReleaseChunkSize` (1000) references per iteration, and then returns to the
-   event loop so that I/O, timers, and the watchdog can run. All snapshots released from the same
-   store share this limit, even when several are released at once.
- * **The queue holds each stat at most once.** While a stat is queued, the queue holds a reference to
-   it. Any other snapshot of the same stat therefore does not hold the last reference, and drops its
-   own on the fast path. The size of the queue is limited by the number of stats that are waiting to
-   be freed, not by the number of snapshots.
+If a stat's scope was destroyed, or the stat was evicted, after the snapshot was taken, the snapshot
+may hold the last reference. Dropping it takes the slow path: the stat leaves its set at once, so that
+later lookups and snapshots do not find it, and the calling thread frees it. A dynamic module that
+iterates over stats on a worker can therefore free a few stats there.
 
 ### Shutdown
 
@@ -278,16 +258,11 @@ point:
  * Parent histograms can outlive the store. They stop using the store's lock to drop references, and
    the thread that drops the last one frees the histogram.
 
-If the main-thread dispatcher is destroyed while snapshot references are still queued, the queue
-releases them all as the dispatcher closes. The store's threading must be shut down before then,
-because freeing a parent histogram would otherwise post to that dispatcher.
-
 ### Isolated stores
 
 `IsolatedStoreImpl` has no per-thread caches and does not support eviction. The store holds its stats
 itself, rather than its scopes, so destroying a scope releases nothing. All of the stats are released
-when the store is destroyed. A snapshot of an isolated store therefore never holds the last reference
-to a stat, so the store has no queue for releasing snapshots.
+when the store is destroyed.
 
 ## Stat naming infrastructure and memory consumption
 

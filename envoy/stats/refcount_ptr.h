@@ -28,7 +28,6 @@ class ThreadLocalStoreImpl;
 //    void incRefCount()
 //    bool decRefCount()  -- returns true if the reference count goes to zero.
 //    uint32_t use_count()
-// and may also implement `bool decRefCountIfNotLast()` for `resetIfNotLast()`.
 // It may implement them by delegating to RefcountHelper (see below), or by
 // inheriting from RefcountInterface (see below).
 //
@@ -122,25 +121,6 @@ public:
     ptr_ = nullptr;
   }
 
-  /**
-   * Drops this reference if it is not the last one to the object, leaving this pointer null.
-   * Unlike reset(), this never destroys the object. The object must implement
-   * decRefCountIfNotLast(), as RefcountInterface does.
-   * @return true if this pointer is now null (it was already null, or a non-last reference was
-   *         dropped), or false if this pointer is non-null and may hold the last reference, in
-   *         which case nothing changes.
-   */
-  bool resetIfNotLast() {
-    if (ptr_ == nullptr) {
-      return true;
-    }
-    if (ptr_->decRefCountIfNotLast()) {
-      ptr_ = nullptr;
-      return true;
-    }
-    return false;
-  }
-
 private:
   template <class U> friend class RefcountPtr;
   // The classes that own stats. Histograms are owned by ThreadLocalStoreImpl
@@ -217,14 +197,6 @@ public:
   virtual bool decRefCount() PURE;
 
   /**
-   * Decrements the reference count unless this may be the last reference, so it never frees the
-   * object. Implementations can make this lock-free with tryDecRefCountFastPath(). The default
-   * never decrements, which is always correct but leaves every release to decRefCount().
-   * @return true if the reference count was decremented, or false if it was left unchanged.
-   */
-  virtual bool decRefCountIfNotLast() { return false; }
-
-  /**
    * @return the number of references to the object.
    */
   virtual uint32_t use_count() const PURE;
@@ -291,7 +263,6 @@ struct RefcountHelper {
     ASSERT(ref_count_ >= 1);
     return ref_count_.fetch_sub(1, std::memory_order_acq_rel) == 1;
   }
-  bool decRefCountIfNotLast() { return tryDecRefCountFastPath(ref_count_); }
   uint32_t use_count() const { return ref_count_.load(std::memory_order_relaxed); }
 
   std::atomic<uint32_t> ref_count_{0};

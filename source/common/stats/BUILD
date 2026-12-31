@@ -200,20 +200,13 @@ envoy_cc_library(
     srcs = ["store_snapshot.cc"],
     hdrs = ["store_snapshot.h"],
     deps = [
-        "//envoy/common:time_interface",
-        "//envoy/event:dispatcher_interface",
-        "//envoy/event:evwatch_interface",
-        "//envoy/event:schedulable_cb_interface",
         "//envoy/stats:histogram_interface",
         "//envoy/stats:refcount_ptr_interface",
         "//envoy/stats:scope_interface",
         "//envoy/stats:stats_interface",
         "//envoy/stats:store_interface",
         "//source/common/common:assert_lib",
-        "//source/common/common:thread_annotations",
         "@abseil-cpp//absl/base",
-        "@abseil-cpp//absl/container:flat_hash_map",
-        "@abseil-cpp//absl/synchronization",
     ],
 )
 
@@ -294,7 +287,6 @@ envoy_cc_library(
         ":null_text_readout_lib",
         ":stats_lib",
         ":stats_matcher_lib",
-        ":store_snapshot_lib",
         ":tag_producer_lib",
         ":tag_utility_lib",
         "//envoy/stats:stats_matcher_interface",

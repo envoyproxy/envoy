@@ -5,7 +5,6 @@
 #include <iterator>
 #include <vector>
 
-#include "envoy/event/dispatcher.h"
 #include "envoy/stats/histogram.h"
 #include "envoy/stats/refcount_ptr.h"
 #include "envoy/stats/scope.h"
@@ -18,12 +17,6 @@
 
 namespace Envoy {
 namespace Stats {
-
-/**
- * Creates the `SnapshotReleaseRegistry` that a store owns and returns from
- * `Store::snapshotReleaseRegistry()`.
- */
-SnapshotReleaseRegistrySharedPtr createSnapshotReleaseRegistry();
 
 /**
  * A read-only view of stats held in a vector of non-null `RefcountPtr`s, such as the stats of a
@@ -110,8 +103,12 @@ private:
  * across callbacks, as the admin Prometheus handler does across response chunks. The references
  * keep the stats alive even if their scopes are deleted or the stats are evicted in the meantime.
  * Callers see only references to the stats, so they cannot extend the stats' lifetime past the
- * snapshot's. Like any holder of stat references, destroy the snapshot on the main thread, or
- * release it with releaseOnMainThread().
+ * snapshot's.
+ *
+ * A snapshot can be destroyed on any thread. That drops most references without taking a lock. If a
+ * stat's scope was deleted or the stat was evicted in the meantime, the snapshot may hold the last
+ * reference to it, and then the thread that destroys the snapshot takes the store's lock and frees
+ * the stat.
  *
  * The snapshot keeps one `RefcountPtr` per stat, and `stats()` views them in place.
  *
@@ -119,9 +116,6 @@ private:
  */
 template <class StatType> class StatSnapshot {
 public:
-  // Maximum number of potential last references released per main-thread event-loop iteration.
-  static constexpr size_t DefaultReleaseChunkSize = 1000;
-
   /**
    * Constructs an empty snapshot.
    */
@@ -139,50 +133,13 @@ public:
   StatSnapshot& operator=(const StatSnapshot&) = delete;
 
   /**
-   * @return the stats in the snapshot, valid until the snapshot is released, moved from,
-   *         move-assigned, or destroyed.
+   * @return the stats in the snapshot, valid until the snapshot is moved from, move-assigned, or
+   *         destroyed.
    */
   RangeView<StatType> stats() const ABSL_ATTRIBUTE_LIFETIME_BOUND { return holds_; }
 
-  /**
-   * Releases the snapshot off the main thread, leaving it empty. Each reference that is not the
-   * last one to its stat is dropped right here, without taking a lock. The others may be the last
-   * references to stats whose scopes were removed, or that were evicted, while they were held.
-   * Stats are released on the main thread, so those references are posted to
-   * `main_thread_dispatcher`.
-   *
-   * Concurrent releases from the same store targeting the same `main_thread_dispatcher` coalesce
-   * into a single per-dispatcher queue owned by the store's `SnapshotReleaseRegistry`, drain
-   * oldest-first, and share a per-iteration `chunk_size` budget across snapshots and stat types.
-   * The consumed budget is preserved for the remainder of the current event-loop iteration via an
-   * `Event::Evwatch::Observer` (resetting before the next poll) so sequential releases in the same
-   * iteration cannot exceed `chunk_size`. Any remainder is scheduled for the next event-loop
-   * iteration, bounding single-iteration main-thread work and allowing the dispatcher to touch the
-   * watchdog and process ready I/O and timers between chunks.
-   *
-   * For stats that implement `decRefCountIfNotLast()` (including `Allocator`-allocated stats,
-   * `ParentHistogramImpl`, and `RefcountHelper`-backed stats), the main thread does work only for
-   * stats that are being destroyed, rather than for every reference. A stat waits in at most one
-   * such queue entry at a time: while it waits, the queue holds a reference, so no other holder's
-   * reference to it is the last one. However often snapshots are released, the pending queue holds
-   * at most one reference to each stat.
-   *
-   * If the `Store` initialized threading against `main_thread_dispatcher`, call
-   * `Store::shutdownThreading()` before destroying `main_thread_dispatcher` so pending histogram
-   * releases do not post back to a dispatcher being torn down. The `Store` (and its `Allocator`
-   * and `SymbolTable`) must outlive `main_thread_dispatcher`, or all pending release callbacks
-   * must execute or be destroyed before the store is destroyed.
-   *
-   * @param main_thread_dispatcher the dispatcher of the main thread.
-   * @param chunk_size maximum references released per event-loop iteration; must be > 0.
-   * @return the number of references handed off to the main thread.
-   */
-  size_t releaseOnMainThread(Event::Dispatcher& main_thread_dispatcher,
-                             size_t chunk_size = DefaultReleaseChunkSize);
-
 private:
   std::vector<RefcountPtr<StatType>> holds_;
-  SnapshotReleaseRegistrySharedPtr release_registry_;
 };
 
 /**

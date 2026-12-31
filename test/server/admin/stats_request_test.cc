@@ -370,6 +370,31 @@ TEST_F(StatsRequestTest, ReleasesHeldStatsOnCompletion) {
   }
 }
 
+// The stats of an evictable scope held while rendering one phase are released when the next phase
+// starts, rather than being held until the request completes.
+TEST_F(StatsRequestTest, ReleasesHeldStatsBetweenPhases) {
+  Stats::ScopeSharedPtr scope = store_.rootScope()->createScope("scope", /*evictable=*/true);
+  scope->counterFromString("c");
+  Stats::TextReadout& text_readout = scope->textReadoutFromString("t");
+  const uint32_t text_refs = text_readout.use_count();
+
+  std::unique_ptr<StatsRequest> request =
+      makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::All);
+  request->setChunkSize(1);
+  Http::TestResponseHeaderMapImpl response_headers;
+  ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+  Buffer::OwnedImpl data;
+  ASSERT_TRUE(request->nextChunk(data));
+  EXPECT_THAT(data.toString(), testing::HasSubstr("scope.t"));
+  EXPECT_EQ(text_refs + 1, text_readout.use_count());
+
+  // Render until the counter appears. More chunks remain, so the request is not complete.
+  while (data.toString().find("scope.c: 0") == std::string::npos) {
+    ASSERT_TRUE(request->nextChunk(data));
+  }
+  EXPECT_EQ(text_refs, text_readout.use_count());
+}
+
 // Evictable stats of every type stay alive across chunks until rendered, and are released when the
 // request completes.
 TEST_F(StatsRequestTest, EvictionBetweenChunksAllTypes) {

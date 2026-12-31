@@ -1,4 +1,3 @@
-#include <atomic>
 #include <cstddef>
 #include <string>
 #include <type_traits>
@@ -129,30 +128,6 @@ TEST(RefcountPtr, ThreadedCopyDropChurn) {
   }
 }
 
-// A `RefcountInterface` subclass that inherits the default `decRefCountIfNotLast()`.
-class DefaultRefcountString : public std::string, public RefcountInterface {
-public:
-  explicit DefaultRefcountString(const std::string& s) : std::string(s) {}
-  void incRefCount() override { helper_.incRefCount(); }
-  bool decRefCount() override { return helper_.decRefCount(); }
-  uint32_t use_count() const override { return helper_.use_count(); }
-
-private:
-  RefcountHelper helper_;
-};
-
-TEST(RefcountPtr, ResetIfNotLast) {
-  SharedString shared = SharedString::make("Hello");
-  SharedString copy(shared);
-  EXPECT_TRUE(copy.resetIfNotLast());
-  EXPECT_EQ(nullptr, copy);
-  EXPECT_EQ(1, shared.use_count());
-  EXPECT_FALSE(shared.resetIfNotLast()); // The last reference is left alone.
-  EXPECT_EQ(1, shared.use_count());
-  EXPECT_EQ("Hello", *shared);
-  EXPECT_TRUE(copy.resetIfNotLast()); // A null pointer is already empty.
-}
-
 TEST(RefcountPtr, MoveUpcast) {
   struct CountingBase : public RefcountInterface {
     void incRefCount() override {
@@ -182,46 +157,6 @@ TEST(RefcountPtr, MoveUpcast) {
   EXPECT_EQ(1, base.use_count());
   EXPECT_EQ(1, base->inc_calls);
   EXPECT_EQ(0, base->dec_calls);
-}
-
-TEST(RefcountPtr, DefaultDecRefCountIfNotLastReturnsFalse) {
-  auto shared = RefcountPtr<DefaultRefcountString>::make("Hello");
-  RefcountPtr<DefaultRefcountString> copy(shared);
-  EXPECT_FALSE(copy.resetIfNotLast());
-  EXPECT_NE(nullptr, copy);
-  EXPECT_EQ(2, shared.use_count());
-}
-
-// Threads holding the only references to an object race to drop them with resetIfNotLast(). However
-// the decrements interleave, exactly one thread is left holding the last reference, which it then
-// releases. Meaningful primarily under TSAN and ASAN.
-TEST(RefcountPtr, ThreadedResetIfNotLast) {
-  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
-  const uint32_t num_threads = 8;
-  const uint32_t iters = 500;
-  for (uint32_t iter = 0; iter < iters; ++iter) {
-    SharedString shared = SharedString::make("Hello");
-    absl::Notification go;
-    std::atomic<uint32_t> num_last{0};
-    std::vector<Thread::ThreadPtr> threads;
-    for (uint32_t i = 0; i < num_threads; ++i) {
-      threads.push_back(
-          thread_factory.createThread([copy = SharedString(shared), &go, &num_last]() mutable {
-            go.WaitForNotification();
-            if (!copy.resetIfNotLast()) {
-              ++num_last;
-              EXPECT_EQ(1, copy.use_count());
-              copy.reset(); // The final release, which deletes the string.
-            }
-          }));
-    }
-    shared.reset();
-    go.Notify();
-    for (uint32_t i = 0; i < num_threads; ++i) {
-      threads[i]->join();
-    }
-    EXPECT_EQ(1, num_last.load()) << "iter=" << iter;
-  }
 }
 
 } // namespace Stats

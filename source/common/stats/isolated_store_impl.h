@@ -86,10 +86,6 @@ public:
     }
   }
 
-  // An isolated store holds a reference to each of its stats for its entire lifetime, so a snapshot
-  // never holds the last one, and there are no releases to defer.
-  SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const override { return nullptr; }
-
   void evictUnused() override {
     // Do nothing. Eviction is only supported on the thread local stores.
   }

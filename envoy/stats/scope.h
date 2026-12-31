@@ -437,6 +437,10 @@ public:
    * passed reference is valid only until `fn` returns. Iteration stops if `fn`
    * returns false.
    *
+   * In this and the other iterate() overloads, implementations must pass only
+   * stats that they, or their store, hold a counted reference to until `fn`
+   * returns, as `fn` may take another reference; see `Stats::ScopeSnapshot`.
+   *
    * @param fn Function to be run for every counter, or until fn returns false.
    * @return false if fn(counter) returned false during iteration, true if every counter was hit.
    */

@@ -233,7 +233,6 @@ public:
   void incRefCount() override { counter_->incRefCount(); }
   bool decRefCount() override { return counter_->decRefCount(); }
   uint32_t use_count() const override { return counter_->use_count(); }
-  bool decRefCountIfNotLast() override { return counter_->decRefCountIfNotLast(); }
   StatName tagExtractedStatName() const override { return counter_->tagExtractedStatName(); }
   bool used() const override { return counter_->used(); }
   void markUnused() override { counter_->markUnused(); }
@@ -365,9 +364,6 @@ public:
     UNREFERENCED_PARAMETER(sink_predicates);
   }
   OptRef<SinkPredicates> sinkPredicates() override { return OptRef<SinkPredicates>{}; }
-  SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const override {
-    return store_.snapshotReleaseRegistry();
-  }
   void deliverHistogramToSinks(const Histogram& histogram, uint64_t value) override {
     Thread::LockGuard lock(lock_);
     store_.deliverHistogramToSinks(histogram, value);
