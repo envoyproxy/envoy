@@ -170,6 +170,7 @@ envoy_cc_library(
     srcs = ["path_rewrite_utility.cc"],
     hdrs = ["path_rewrite_utility.h"],
     deps = [
+        "//envoy/http:header_map_interface",
         "//source/common/common:regex_lib",
         "//source/common/http:path_utility_lib",
         "@abseil-cpp//absl/strings",

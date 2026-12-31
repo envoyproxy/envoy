@@ -579,27 +579,34 @@ message WeightedCluster {
     // message to specify additional options.]
     map<string, google.protobuf.Any> typed_per_filter_config = 10;
 
-    // The initially selected cluster's path rewrite replaces any route-level path rewrite.
-    // If neither field is set, the route-level rewrite applies. Both preserve the query string.
+    // Replaces the matched portion of the path using the same semantics as
+    // :ref:`RouteAction.prefix_rewrite <envoy_v3_api_field_config.route.v3.RouteAction.prefix_rewrite>`.
+    // Cannot be used with a path matcher extension.
+    //
+    // Only one of :ref:`prefix_rewrite <envoy_v3_api_field_config.route.v3.WeightedCluster.ClusterWeight.prefix_rewrite>`
+    // or :ref:`regex_rewrite <envoy_v3_api_field_config.route.v3.WeightedCluster.ClusterWeight.regex_rewrite>`
+    // may be specified. The initially selected cluster's path rewrite replaces any route-level path
+    // rewrite. If neither field is set, the route-level rewrite applies. Both preserve the query
+    // string.
     //
     // .. note::
     //
     //   If :ref:`refresh_cluster_on_retry <envoy_v3_api_field_config.route.v3.RetryPolicy.refresh_cluster_on_retry>`
     //   selects a different cluster, the retry retains the path from the initial attempt.
-    oneof path_rewrite_specifier {
-      // Replaces the matched portion of the path using the same semantics as
-      // :ref:`RouteAction.prefix_rewrite <envoy_v3_api_field_config.route.v3.RouteAction.prefix_rewrite>`.
-      // Cannot be used with a path matcher extension.
-      string prefix_rewrite = 13 [
-        (validate.rules).string = {min_len: 1 well_known_regex: HTTP_HEADER_VALUE strict: false}
-      ];
+    string prefix_rewrite = 13
+        [(validate.rules).string = {well_known_regex: HTTP_HEADER_VALUE strict: false}];
 
-      // Rewrites the path using the same semantics as
-      // :ref:`RouteAction.regex_rewrite <envoy_v3_api_field_config.route.v3.RouteAction.regex_rewrite>`.
-      // If the pattern does not match, Envoy leaves the path unchanged and skips the
-      // route-level rewrite.
-      type.matcher.v3.RegexMatchAndSubstitute regex_rewrite = 14;
-    }
+    // Rewrites the path using the same semantics as
+    // :ref:`RouteAction.regex_rewrite <envoy_v3_api_field_config.route.v3.RouteAction.regex_rewrite>`.
+    // If the pattern does not match, Envoy leaves the path unchanged and skips the
+    // route-level rewrite.
+    //
+    // Only one of :ref:`prefix_rewrite <envoy_v3_api_field_config.route.v3.WeightedCluster.ClusterWeight.prefix_rewrite>`
+    // or :ref:`regex_rewrite <envoy_v3_api_field_config.route.v3.WeightedCluster.ClusterWeight.regex_rewrite>`
+    // may be specified. See
+    // :ref:`prefix_rewrite <envoy_v3_api_field_config.route.v3.WeightedCluster.ClusterWeight.prefix_rewrite>`
+    // for how this interacts with the route-level rewrite and with retries.
+    type.matcher.v3.RegexMatchAndSubstitute regex_rewrite = 14;
 
     oneof host_rewrite_specifier {
       // Indicates that during forwarding, the host header will be swapped with

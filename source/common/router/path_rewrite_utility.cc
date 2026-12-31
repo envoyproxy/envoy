@@ -52,5 +52,16 @@ std::optional<std::string> rewritePathByPrefixOrRegex(absl::string_view path,
   return std::nullopt;
 }
 
+void applyPathRewrite(Http::RequestHeaderMap& headers, absl::string_view new_path,
+                      bool keep_old_path) {
+  if (new_path.empty()) {
+    return;
+  }
+  if (keep_old_path) {
+    headers.setEnvoyOriginalPath(headers.getPathValue());
+  }
+  headers.setPath(new_path);
+}
+
 } // namespace Router
 } // namespace Envoy

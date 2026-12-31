@@ -8883,6 +8883,7 @@ virtual_hosts:
   check(0, "/legacy/users?q=1", "/new?q=1");
 }
 
+// As for the route-level field, an empty prefix_rewrite is the same as an unset one.
 TEST_F(RouteMatcherTest, WeightedClusterEmptyPrefixRewrite) {
   const std::string yaml = R"EOF(
 virtual_hosts:
@@ -8891,15 +8892,54 @@ virtual_hosts:
       - "*"
     routes:
       - match:
-          prefix: /
+          prefix: /api
         route:
+          prefix_rewrite: /fallback
           weighted_clusters:
             clusters:
               - name: stable
                 weight: 1
                 prefix_rewrite: ""
 )EOF";
-  EXPECT_THROW(parseRouteConfigurationFromYaml(yaml), EnvoyException);
+  factory_context_.cluster_manager_.initializeClusters({"stable"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  ASSERT_TRUE(creation_status_.ok());
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  auto headers = genHeaders("example.com", "/api/users", "GET");
+  const RouteConstSharedPtr route = config.route(headers, 0);
+  ASSERT_NE(nullptr, route);
+  route->routeEntry()->finalizeRequestHeaders(headers, Formatter::Context(&headers), stream_info,
+                                              true);
+  EXPECT_EQ("/fallback/users", headers.getPathValue());
+}
+
+TEST_F(RouteMatcherTest, WeightedClusterPrefixAndRegexRewrite) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+  - name: test
+    domains:
+      - "*"
+    routes:
+      - match:
+          prefix: /api
+        route:
+          weighted_clusters:
+            clusters:
+              - name: stable
+                weight: 1
+                prefix_rewrite: /v1
+                regex_rewrite:
+                  pattern:
+                    regex: '^/api$'
+                  substitution: '/v1'
+)EOF";
+  factory_context_.cluster_manager_.initializeClusters({"stable"}, {});
+  EXPECT_THROW_WITH_MESSAGE(
+      TestConfigImpl(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                     creation_status_),
+      EnvoyException,
+      "Specify only one of prefix_rewrite or regex_rewrite in weighted cluster 'stable'");
 }
 
 TEST_F(RouteMatcherTest, WeightedClusterRegexRewrite) {
@@ -12432,12 +12472,20 @@ virtual_hosts:
             clusters:
               - name: stable
                 weight: 1
+              - CLUSTER_SPECIFIER: canary
+                weight: 1
                 prefix_rewrite: /v1
 )EOF";
-  factory_context_.cluster_manager_.initializeClusters({"stable"}, {});
-  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
-                        creation_status_);
-  EXPECT_EQ(creation_status_.message(), "Cannot use prefix_rewrite with matcher extension");
+  factory_context_.cluster_manager_.initializeClusters({"stable", "canary"}, {});
+  // A cluster that is selected by a header is identified by the name of that header.
+  for (const std::string specifier : {"name", "cluster_header"}) {
+    creation_status_ = absl::OkStatus();
+    TestConfigImpl config(parseRouteConfigurationFromYaml(
+                              absl::StrReplaceAll(yaml, {{"CLUSTER_SPECIFIER", specifier}})),
+                          factory_context_, true, creation_status_);
+    EXPECT_EQ(creation_status_.message(),
+              "Cannot use prefix_rewrite of weighted cluster 'canary' with path_match_policy");
+  }
 }
 
 TEST_F(RouteConfigurationV2, RouteMatcherExtensionAndPrefixRewrite) {

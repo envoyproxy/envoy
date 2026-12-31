@@ -43,6 +43,7 @@
 #include "source/common/router/route_specifier_impl.h"
 #include "source/common/router/router_ratelimit.h"
 #include "source/common/router/tls_context_match_criteria_impl.h"
+#include "source/common/router/weighted_cluster_specifier.h"
 #include "source/common/stats/symbol_table.h"
 
 #include "absl/container/flat_hash_map.h"
@@ -772,6 +773,7 @@ class RouteEntryImplBase : public RouteEntryAndRoute,
                            public DirectResponseEntry,
                            public PathMatchCriterion,
                            public Matcher::ActionBase<envoy::config::route::v3::Route>,
+                           public PrePathRewriteFinalizer,
                            public std::enable_shared_from_this<RouteEntryImplBase>,
                            Logger::Loggable<Logger::Id::router> {
 protected:
@@ -993,11 +995,11 @@ protected:
   void finalizePathHeaderForRedirect(Http::RequestHeaderMap& headers,
                                      absl::string_view matched_path, bool keep_old_path) const;
 
-  void finalizeRequestHeadersWithPathRewrite(Http::RequestHeaderMap& headers,
-                                             const Formatter::Context& context,
-                                             const StreamInfo::StreamInfo& stream_info,
-                                             bool keep_original_host_or_path,
-                                             const RouteEntry& path_rewrite) const;
+  // PrePathRewriteFinalizer
+  void finalizeRequestHeadersBeforePathRewrite(Http::RequestHeaderMap& headers,
+                                               const Formatter::Context& context,
+                                               const StreamInfo::StreamInfo& stream_info,
+                                               bool keep_original_host) const override;
   void finalizeHostHeader(Http::RequestHeaderMap& headers, const Formatter::Context& context,
                           const StreamInfo::StreamInfo& stream_info, bool keep_old_host) const;
 

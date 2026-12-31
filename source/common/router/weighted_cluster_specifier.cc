@@ -24,6 +24,10 @@ absl::Status validateWeightedClusterSpecifier(const ClusterWeightProto& cluster)
   return absl::InvalidArgumentError(error);
 }
 
+const std::string& weightedClusterDisplayName(const ClusterWeightProto& cluster) {
+  return cluster.name().empty() ? cluster.cluster_header() : cluster.name();
+}
+
 template <class T>
 std::optional<size_t> pickClusterIndex(absl::Span<T> weighed_clusters, uint64_t random_value,
                                        uint64_t total_cluster_weight, Runtime::Loader& loader) {
@@ -80,14 +84,35 @@ absl::StatusOr<std::shared_ptr<WeightedClustersConfigEntry>> WeightedClustersCon
     const MetadataMatchCriteria* parent_metadata_match, absl::string_view runtime_key_prefix,
     Server::Configuration::ServerFactoryContext& context, Init::Manager& init_manager) {
   RETURN_IF_NOT_OK(validateWeightedClusterSpecifier(cluster));
-  return std::unique_ptr<WeightedClustersConfigEntry>(new WeightedClustersConfigEntry(
-      cluster, index, parent_metadata_match, runtime_key_prefix, context, init_manager));
+
+  std::unique_ptr<PathRewrite> path_rewrite;
+  if (!cluster.prefix_rewrite().empty()) {
+    if (cluster.has_regex_rewrite()) {
+      return absl::InvalidArgumentError(fmt::format(
+          "Specify only one of prefix_rewrite or regex_rewrite in weighted cluster '{}'",
+          weightedClusterDisplayName(cluster)));
+    }
+    path_rewrite = std::make_unique<PathRewrite>();
+    path_rewrite->replacement_ = cluster.prefix_rewrite();
+  } else if (cluster.has_regex_rewrite()) {
+    const auto& rewrite = cluster.regex_rewrite();
+    auto regex_or_error = Regex::Utility::parseRegex(rewrite.pattern(), context.regexEngine());
+    RETURN_IF_NOT_OK_REF(regex_or_error.status());
+    path_rewrite = std::make_unique<PathRewrite>();
+    path_rewrite->regex_ = std::move(regex_or_error.value());
+    path_rewrite->replacement_ = rewrite.substitution();
+  }
+
+  return std::unique_ptr<WeightedClustersConfigEntry>(
+      new WeightedClustersConfigEntry(cluster, index, parent_metadata_match, runtime_key_prefix,
+                                      context, init_manager, std::move(path_rewrite)));
 }
 
 WeightedClustersConfigEntry::WeightedClustersConfigEntry(
     const envoy::config::route::v3::WeightedCluster::ClusterWeight& cluster, uint64_t index,
     const MetadataMatchCriteria* parent_metadata_match, absl::string_view runtime_key_prefix,
-    Server::Configuration::ServerFactoryContext& context, Init::Manager& init_manager)
+    Server::Configuration::ServerFactoryContext& context, Init::Manager& init_manager,
+    std::unique_ptr<const PathRewrite> path_rewrite)
     : runtime_key_(runtime_key_prefix.empty()
                        ? ""
                        : fmt::format("{}.{}", runtime_key_prefix, cluster.name())),
@@ -96,19 +121,8 @@ WeightedClustersConfigEntry::WeightedClustersConfigEntry(
           PerFilterConfigs::create(cluster.typed_per_filter_config(), context,
                                    context.messageValidationVisitor(), init_manager),
           std::unique_ptr<PerFilterConfigs>)),
-      host_rewrite_(cluster.host_rewrite_literal()), cluster_name_(cluster.name()),
-      cluster_header_name_(cluster.cluster_header()) {
-  if (cluster.has_prefix_rewrite()) {
-    path_rewrite_ = std::make_unique<PathRewrite>();
-    path_rewrite_->replacement_ = cluster.prefix_rewrite();
-  } else if (cluster.has_regex_rewrite()) {
-    path_rewrite_ = std::make_unique<PathRewrite>();
-    const auto& rewrite = cluster.regex_rewrite();
-    path_rewrite_->regex_ =
-        THROW_OR_RETURN_VALUE(Regex::Utility::parseRegex(rewrite.pattern(), context.regexEngine()),
-                              Regex::CompiledMatcherPtr);
-    path_rewrite_->replacement_ = rewrite.substitution();
-  }
+      path_rewrite_(std::move(path_rewrite)), host_rewrite_(cluster.host_rewrite_literal()),
+      cluster_name_(cluster.name()), cluster_header_name_(cluster.cluster_header()) {
   if (!cluster.request_headers_to_add().empty() || !cluster.request_headers_to_remove().empty()) {
     request_headers_parser_ =
         THROW_OR_RETURN_VALUE(HeaderParser::configure(cluster.request_headers_to_add(),
@@ -141,8 +155,8 @@ WeightedClusterSpecifierPlugin::WeightedClusterSpecifierPlugin(
     const WeightedClusterProto& weighted_clusters,
     const MetadataMatchCriteria* parent_metadata_match, absl::string_view route_name,
     Server::Configuration::ServerFactoryContext& context, Init::Manager& init_manager,
-    FinalizeHeaders finalize_headers, absl::Status& creation_status)
-    : finalize_headers_(std::move(finalize_headers)), loader_(context.runtime()),
+    const PrePathRewriteFinalizer& parent_finalizer, absl::Status& creation_status)
+    : parent_finalizer_(parent_finalizer), loader_(context.runtime()),
       random_value_header_(weighted_clusters.header_name()),
       use_hash_policy_(weighted_clusters.random_value_specifier_case() ==
                                WeightedClusterProto::kUseHashPolicy
@@ -249,12 +263,10 @@ public:
     if (!config_->host_rewrite_.empty()) {
       headers.setHost(config_->host_rewrite_);
     }
-    if (config_->path_rewrite_) {
-      plugin_->finalize_headers_(headers, context, stream_info, insert_envoy_original_path, *this);
-    } else {
-      DynamicRouteEntry::finalizeRequestHeaders(headers, context, stream_info,
-                                                insert_envoy_original_path);
-    }
+    plugin_->parent_finalizer_.finalizeRequestHeadersBeforePathRewrite(
+        headers, context, stream_info, insert_envoy_original_path);
+    applyPathRewrite(headers, currentUrlPathAfterRewrite(headers, context, stream_info),
+                     insert_envoy_original_path);
   }
   Http::HeaderTransforms requestHeaderTransforms(const StreamInfo::StreamInfo& stream_info,
                                                  bool do_formatting) const override {
@@ -307,6 +319,9 @@ public:
     // metadata match criteria, header manipulation and so on may have been applied to the request
     // based on the initially selected cluster configuration and won't be applied again.
     // This is known limitation of the current implementation.
+    //
+    // The same applies to path rewrites: after the refresh, currentUrlPathAfterRewrite() uses the
+    // rewrite of the new cluster while the path header still holds the path of the first attempt.
     //
     // Dynamic route entry is created for each request and only used for single request in single
     // thread. So, it is safe to update the cluster config or state in the route entry without
