@@ -88,6 +88,8 @@ absl::StatusOr<std::shared_ptr<MultiHealthChecker>> MultiHealthChecker::create(
     RETURN_IF_NOT_OK(checker_or_error.status());
 
     data.checker = std::move(checker_or_error.value());
+    checker->supports_happy_eyeballs_ =
+        checker->supports_happy_eyeballs_ || data.checker->supportsHappyEyeballs();
 
     data.checker->addHostCheckCompleteCb(
         [multi_checker = checker.get(), checker_idx](

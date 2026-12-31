@@ -80,6 +80,9 @@ public:
                              Upstream::HealthCheckEventLoggerPtr&& event_logger,
                              Upstream::HealthFlagCallbacks& health_flag_callbacks);
 
+  // Upstream::HealthChecker
+  bool supportsHappyEyeballs() const override { return false; }
+
   /**
    * Per-host health check session. Created on the main thread, one per host.
    */

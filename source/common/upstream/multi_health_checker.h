@@ -28,6 +28,7 @@ public:
   // HealthChecker
   void addHostCheckCompleteCb(HostStatusCb callback) override;
   void start() override;
+  bool supportsHappyEyeballs() const override { return supports_happy_eyeballs_; }
 
 private:
   class SubCheckerHealthFlagCallbacks : public HealthFlagCallbacks {
@@ -92,6 +93,7 @@ private:
   std::vector<HostStatusCb> callbacks_;
   Common::CallbackHandlePtr member_update_cb_;
   bool started_{false};
+  bool supports_happy_eyeballs_{false};
 };
 
 } // namespace Upstream

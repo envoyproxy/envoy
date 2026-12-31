@@ -82,6 +82,12 @@ public:
    * Start cyclic health checking based on the provided settings and the type of health checker.
    */
   virtual void start() PURE;
+
+  /**
+   * @return whether this health checker connects using the host's health check address list
+   *         (Happy Eyeballs) rather than only the single healthCheckAddress().
+   */
+  virtual bool supportsHappyEyeballs() const { return true; }
 };
 
 using HealthCheckerSharedPtr = std::shared_ptr<HealthChecker>;

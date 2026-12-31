@@ -374,12 +374,14 @@ TEST_F(MultiHealthCheckerImplTest, MultipleHostsIndependentState) {
 
 class FakeHealthChecker : public HealthChecker {
 public:
-  FakeHealthChecker(HealthFlagCallbacks& flag_callbacks) : flag_callbacks_(flag_callbacks) {}
+  FakeHealthChecker(HealthFlagCallbacks& flag_callbacks, bool supports_happy_eyeballs = true)
+      : flag_callbacks_(flag_callbacks), supports_happy_eyeballs_(supports_happy_eyeballs) {}
 
   void addHostCheckCompleteCb(HostStatusCb callback) override {
     callbacks_.push_back(std::move(callback));
   }
   void start() override {}
+  bool supportsHappyEyeballs() const override { return supports_happy_eyeballs_; }
 
   void reportResult(const HostSharedPtr& host, bool failed, bool degraded, bool pending = false,
                     bool timeout = false, bool excluded = false) {
@@ -417,6 +419,7 @@ public:
 
 private:
   HealthFlagCallbacks& flag_callbacks_;
+  const bool supports_happy_eyeballs_;
   std::vector<HostStatusCb> callbacks_;
 };
 
@@ -425,7 +428,11 @@ public:
   HealthCheckerSharedPtr
   createCustomHealthChecker(const envoy::config::core::v3::HealthCheck&,
                             Server::Configuration::HealthCheckerFactoryContext& context) override {
-    auto checker = std::make_shared<FakeHealthChecker>(context.healthFlagCallbacks());
+    const bool supports_happy_eyeballs = instances_.size() < supports_happy_eyeballs_.size()
+                                             ? supports_happy_eyeballs_[instances_.size()]
+                                             : true;
+    auto checker =
+        std::make_shared<FakeHealthChecker>(context.healthFlagCallbacks(), supports_happy_eyeballs);
     instances_.push_back(checker.get());
     return checker;
   }
@@ -436,6 +443,7 @@ public:
   }
 
   std::vector<FakeHealthChecker*> instances_;
+  std::vector<bool> supports_happy_eyeballs_;
 };
 
 class MultiHealthCheckerDegradedTest : public Event::TestUsingSimulatedTime, public testing::Test {
@@ -924,6 +932,17 @@ TEST_F(MultiHealthCheckerDegradedTest, NoLongerExcludedWhileFailedReportsChange)
   EXPECT_TRUE(host->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
   EXPECT_FALSE(host->healthFlagGet(Host::HealthFlag::EXCLUDED_VIA_IMMEDIATE_HC_FAIL));
   EXPECT_THAT(transitions, ElementsAre(HealthTransition::Changed));
+}
+
+TEST_F(MultiHealthCheckerDegradedTest, SupportsHappyEyeballsIfAnySubCheckerDoes) {
+  fake_factory_.supports_happy_eyeballs_ = {false, false};
+  setup();
+  EXPECT_FALSE(health_checker_->supportsHappyEyeballs());
+
+  fake_factory_.instances_.clear();
+  fake_factory_.supports_happy_eyeballs_ = {false, true};
+  setup();
+  EXPECT_TRUE(health_checker_->supportsHappyEyeballs());
 }
 
 } // namespace

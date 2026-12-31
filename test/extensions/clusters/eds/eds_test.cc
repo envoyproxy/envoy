@@ -199,10 +199,13 @@ protected:
 
   // Build the initial cluster with some endpoints.
   void initializeCluster(const std::vector<uint32_t> endpoint_ports,
-                         const bool ignore_health_on_host_removal) {
+                         const bool ignore_health_on_host_removal,
+                         std::shared_ptr<MockHealthChecker> health_checker = nullptr) {
     resetCluster(ignore_health_on_host_removal);
 
-    auto health_checker = std::make_shared<MockHealthChecker>();
+    if (health_checker == nullptr) {
+      health_checker = std::make_shared<MockHealthChecker>();
+    }
     EXPECT_CALL(*health_checker, start());
     EXPECT_CALL(*health_checker, addHostCheckCompleteCb(_)).Times(2);
     cluster_->setHealthChecker(health_checker);
@@ -263,6 +266,17 @@ protected:
                                ->mutable_socket_address();
     socket_address->set_address("1.2.3.4");
     socket_address->set_port_value(port);
+  }
+
+  void addAdditionalAddress(const uint32_t index, const std::string& address, const uint32_t port) {
+    auto* additional_address = cluster_load_assignment_.mutable_endpoints(index)
+                                   ->mutable_lb_endpoints(0)
+                                   ->mutable_endpoint()
+                                   ->add_additional_addresses()
+                                   ->mutable_address()
+                                   ->mutable_socket_address();
+    additional_address->set_address(address);
+    additional_address->set_port_value(port);
   }
 
   void updateEndpointHealthCheckPortAtIndex(const uint32_t index, const uint32_t port) {
@@ -4999,6 +5013,36 @@ TEST_F(EdsWithHealthCheckUpdateTest, HealthCheckPortChangeOnMultiAddressHostKeep
   EXPECT_EQ(80, hosts[2]->healthCheckAddress()->ip()->port());
   EXPECT_FALSE(hosts[2]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
   EXPECT_TRUE(hosts[2]->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL));
+}
+
+TEST_F(EdsWithHealthCheckUpdateTest, AdditionalAddressIgnoredWhenHappyEyeballsDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.health_check_happy_eyeballs", "false"}});
+  initializeCluster({80, 81}, false);
+  const HostSharedPtr initial_host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+
+  addAdditionalAddress(0, "::1", 80);
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment_);
+
+  auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(hosts.size(), 2);
+  EXPECT_EQ(hosts[0], initial_host);
+}
+
+TEST_F(EdsWithHealthCheckUpdateTest, AdditionalAddressIgnoredWhenHealthCheckerSkipsHappyEyeballs) {
+  class NonHappyEyeballsHealthChecker : public MockHealthChecker {
+  public:
+    bool supportsHappyEyeballs() const override { return false; }
+  };
+  initializeCluster({80, 81}, false, std::make_shared<NonHappyEyeballsHealthChecker>());
+  const HostSharedPtr initial_host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+
+  addAdditionalAddress(0, "::1", 80);
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment_);
+
+  auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(hosts.size(), 2);
+  EXPECT_EQ(hosts[0], initial_host);
 }
 
 TEST_F(EdsWithHealthCheckUpdateTest, EndpointUpdateHealthCheckConfigWithDrainConnectionsOnRemoval) {
