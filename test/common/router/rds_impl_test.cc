@@ -1633,7 +1633,7 @@ TEST_F(RdsVhdsOnDemandTest, WildcardHostIsAnsweredNotFoundWithoutGlobSubscriptio
 
   // "foo_route_config/*" would subscribe to every virtual host of the route configuration.
   EXPECT_CALL(vhdsSubscription(), requestOnDemandUpdate(_)).Times(0);
-  EXPECT_CALL(mock_callback_, Call(false));
+  EXPECT_CALL(mock_callback_, Call(Envoy::Config::OnDemandDiscoveryStatus::Missing));
   rds_->requestVirtualHostsUpdate("*", local_thread_dispatcher_, callback_holder_);
 }
 

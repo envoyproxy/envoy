@@ -250,9 +250,10 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::addOnDemandUpdat
   // RouteConfiguration to be updated.
   maybeInitRdsConfigProvider();
   // The subscription may already know that the table doesn't exist, in which case the server will
-  // not say so again.
-  if (cacheMissingRouteConfig() && route_provider_->subscription().removedByServer() &&
-      routeConfig()->name().empty()) {
+  // not say so again. This does not depend on the runtime guard: a subscription that was kept, by
+  // the guard or by an eager scope sharing the table, never asks again.
+  if (route_provider_->subscription().removedByServer() && routeConfig()->name().empty() &&
+      !route_provider_->subscription().routeConfigUpdate()->configWarming()) {
     runOnDemandUpdateCallback(Envoy::Config::OnDemandDiscoveryStatus::Missing);
   }
 }
@@ -315,8 +316,10 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::onRouteConfigRem
   }
   ENVOY_LOG(debug, "Scope {}: on-demand route configuration removed, unloading", scope_name_);
   // A table that never arrived doesn't exist. Keeping the subscription, and so the interest in the
-  // table, gets it pushed if it is created later.
-  if (cacheMissingRouteConfig() && routeConfig()->name().empty()) {
+  // table, gets it pushed if it is created later. A table that is warming did arrive, so it is
+  // unloaded like a published one, which keeps the warm-up from publishing it.
+  if (cacheMissingRouteConfig() && routeConfig()->name().empty() &&
+      !route_provider_->subscription().routeConfigUpdate()->configWarming()) {
     runOnDemandUpdateCallback(Envoy::Config::OnDemandDiscoveryStatus::Missing);
     return;
   }

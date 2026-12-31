@@ -324,6 +324,8 @@ public:
  * In RdsRouteConfigProviderImpl::onConfigUpdate(), before invoking the callback, a check is made to
  * verify if the callback is still available.
  */
+// Route discovery reports only Available and Missing: a VHDS fetch that times out or is rejected is
+// reported as Missing.
 using RouteConfigUpdatedCallback = std::function<void(Config::OnDemandDiscoveryStatus)>;
 using RouteConfigUpdatedCallbackSharedPtr = std::shared_ptr<RouteConfigUpdatedCallback>;
 

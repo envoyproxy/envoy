@@ -2617,8 +2617,8 @@ key:
 }
 
 // A removal that arrives while requests are still paused on the on-demand
-// scope (its table was requested but never delivered) resumes them; they
-// re-resolve the scope like a fresh request.
+// scope (its table was requested but never delivered) resumes them, reporting
+// the table as missing.
 TEST_F(ScopedRdsTest, OnDemandRouteConfigRemovalResumesPausedRequests) {
   setup();
   init_watcher_.expectReady();
@@ -2697,11 +2697,92 @@ TEST_F(ScopedRdsTest, OnDemandMissingRouteConfigIsRemembered) {
                                             Envoy::Config::OnDemandDiscoveryStatus::Missing,
                                             Envoy::Config::OnDemandDiscoveryStatus::Missing));
 
-  // The table is created later and pushed on the subscription that was kept.
-  pushRdsConfig({"foo_routes"}, "3");
+  // The table is created later and added on the subscription that was kept.
+  const auto route_config = TestUtility::parseYaml<envoy::config::route::v3::RouteConfiguration>(
+      "name: foo_routes\nvirtual_hosts:\n- name: test\n  domains: [\"*\"]\n");
+  const auto added = TestUtility::decodeResources({route_config});
+  EXPECT_OK(rds_subscription_by_name_["foo_routes"]->onConfigUpdate(added.refvec_, {}, "3"));
+  const auto table = [&]() {
+    return getScopedRdsProvider()->config<ScopedConfigImpl>()->getRouteConfig(
+        scope_key_builder_->computeScopeKey(
+            TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}));
+  };
+  ASSERT_NE(nullptr, table());
+  EXPECT_EQ("foo_routes", table()->name());
   results.clear();
   request("x-foo-key");
   EXPECT_THAT(results, testing::ElementsAre(Envoy::Config::OnDemandDiscoveryStatus::Available));
+
+  // Removing a table that arrived unloads it, guard or not.
+  EXPECT_OK(rds_subscription_by_name_["foo_routes"]->onConfigUpdate({}, removed, "4"));
+  server_factory_context_.dispatcher_.clearDeferredDeleteList();
+  EXPECT_EQ(0UL, active_scopes_.value());
+  EXPECT_THAT(table(), IsNull());
+}
+
+// Turning the guard off leaves the remembered answer in place: the subscription that was kept never
+// asks for the table again.
+TEST_F(ScopedRdsTest, OnDemandMissingRouteConfigIsAnsweredAfterTheGuardIsTurnedOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.srds_missing_route_config_cache", "true"}});
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  srdsUpdateWithYaml({"name: foo_scope\nroute_configuration_name: foo_routes\non_demand: true\n"
+                      "key:\n  fragments:\n    - string_key: x-foo-key\n"},
+                     "1");
+  ON_CALL(event_dispatcher_, post(_)).WillByDefault([](Event::PostCb cb) { cb(); });
+  std::vector<Envoy::Config::OnDemandDiscoveryStatus> results;
+  const auto request = [&]() {
+    getScopedRdsProvider()->onDemandRdsUpdate(
+        scope_key_builder_->computeScopeKey(
+            TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}),
+        event_dispatcher_,
+        [&results](Envoy::Config::OnDemandDiscoveryStatus status) { results.push_back(status); });
+  };
+
+  request();
+  Protobuf::RepeatedPtrField<std::string> removed;
+  *removed.Add() = "foo_routes";
+  EXPECT_OK(rds_subscription_by_name_["foo_routes"]->onConfigUpdate({}, removed, "2"));
+
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.srds_missing_route_config_cache", "false"}});
+  request();
+  EXPECT_THAT(results, testing::ElementsAre(Envoy::Config::OnDemandDiscoveryStatus::Missing,
+                                            Envoy::Config::OnDemandDiscoveryStatus::Missing));
+}
+
+// With the guard off, an eager scope sharing the table still holds the subscription after the
+// on-demand scope is unloaded.
+TEST_F(ScopedRdsTest, OnDemandMissingRouteConfigSharedWithEagerScope) {
+  setup();
+  // The eager scope's table never arrives, so initialization never completes.
+  context_init_manager_.initialize(init_watcher_);
+  srdsUpdateWithYaml({"name: eager_scope\nroute_configuration_name: foo_routes\n"
+                      "key:\n  fragments:\n    - string_key: x-bar-key\n",
+                      "name: foo_scope\nroute_configuration_name: foo_routes\non_demand: true\n"
+                      "key:\n  fragments:\n    - string_key: x-foo-key\n"},
+                     "1");
+  ON_CALL(event_dispatcher_, post(_)).WillByDefault([](Event::PostCb cb) { cb(); });
+  std::vector<Envoy::Config::OnDemandDiscoveryStatus> results;
+  const auto request = [&]() {
+    getScopedRdsProvider()->onDemandRdsUpdate(
+        scope_key_builder_->computeScopeKey(
+            TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}),
+        event_dispatcher_,
+        [&results](Envoy::Config::OnDemandDiscoveryStatus status) { results.push_back(status); });
+  };
+
+  request();
+  Protobuf::RepeatedPtrField<std::string> removed;
+  *removed.Add() = "foo_routes";
+  EXPECT_OK(rds_subscription_by_name_["foo_routes"]->onConfigUpdate({}, removed, "2"));
+  server_factory_context_.dispatcher_.clearDeferredDeleteList();
+  request();
+  EXPECT_THAT(results, testing::ElementsAre(Envoy::Config::OnDemandDiscoveryStatus::Missing,
+                                            Envoy::Config::OnDemandDiscoveryStatus::Missing));
 }
 
 // A scope updated (same name, different bytes) while a request is paused on it

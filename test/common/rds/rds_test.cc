@@ -604,6 +604,31 @@ TEST_F(RdsWarmingTest, UpdateIsPublishedOnlyAfterItIsWarmedUp) {
   EXPECT_EQ(1, configReloads());
 }
 
+// The subscription remembers a removal of its route configuration until a delta update adds it.
+TEST_F(RdsWarmingTest, RemovedByServerFollowsDeltaUpdates) {
+  config_traits_.warming_ = false;
+  createProvider();
+  auto* callbacks = server_factory_context_.cluster_manager_.subscription_factory_.callbacks_;
+  EXPECT_FALSE(subscription().removedByServer());
+
+  Protobuf::RepeatedPtrField<std::string> removed;
+  *removed.Add() = "other_route";
+  EXPECT_TRUE(callbacks->onConfigUpdate({}, removed, "1").ok());
+  EXPECT_FALSE(subscription().removedByServer());
+
+  *removed.Add() = "test_route";
+  EXPECT_TRUE(callbacks->onConfigUpdate({}, removed, "2").ok());
+  EXPECT_TRUE(subscription().removedByServer());
+
+  const auto decoded_resources =
+      TestUtility::decodeResources<envoy::config::route::v3::RouteConfiguration>(
+          TestUtility::parseYaml<envoy::service::discovery::v3::DiscoveryResponse>(
+              routeConfig("3", "foo")));
+  init_watcher_.expectReady();
+  EXPECT_TRUE(callbacks->onConfigUpdate(decoded_resources.refvec_, {}, "3").ok());
+  EXPECT_FALSE(subscription().removedByServer());
+}
+
 // A route configuration that has nothing to warm up is published synchronously, i.e. from within
 // onConfigUpdate().
 TEST_F(RdsWarmingTest, UpdateWithNothingToWarmUpIsPublishedSynchronously) {

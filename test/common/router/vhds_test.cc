@@ -1383,9 +1383,9 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseWildcardHostIsNotLatchedOrSubscribed) {
 
   // "my_route/*" would subscribe to every virtual host of the route configuration.
   EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(_)).Times(0);
-  testing::MockFunction<void(bool)> cb_fn;
+  testing::MockFunction<void(Envoy::Config::OnDemandDiscoveryStatus)> cb_fn;
   auto cb = std::make_shared<Http::RouteConfigUpdatedCallback>(cb_fn.AsStdFunction());
-  EXPECT_CALL(cb_fn, Call(false));
+  EXPECT_CALL(cb_fn, Call(Envoy::Config::OnDemandDiscoveryStatus::Missing));
   NiceMock<Event::MockDispatcher> worker_dispatcher;
   setup.receiver->requestVirtualHostsUpdate("*", worker_dispatcher, cb);
   ::testing::Mock::VerifyAndClearExpectations(&cb_fn);

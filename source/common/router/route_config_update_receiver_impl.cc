@@ -380,7 +380,7 @@ void RouteConfigUpdateReceiverImpl::requestVirtualHostsUpdate(
           // to every virtual host of the route configuration. Answer it as not found instead.
           thread_local_dispatcher.post([route_config_updated_cb] {
             if (auto callback = route_config_updated_cb.lock()) {
-              (*callback)(false);
+              (*callback)(Envoy::Config::OnDemandDiscoveryStatus::Missing);
             }
           });
           return;
