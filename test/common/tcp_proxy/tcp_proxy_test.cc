@@ -1840,6 +1840,38 @@ TEST_P(TcpProxyTest, IdleTimerDisabledOnUpstreamReset) {
   upstream_callbacks_->onEvent(Network::ConnectionEvent::RemoteClose);
 }
 
+// Tests that the idle timer survives a failed connect attempt and still fires after a successful
+// retry.
+TEST_P(TcpProxyTest, IdleTimerAppliesAfterConnectRetry) {
+  envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
+  config.mutable_idle_timeout()->set_seconds(1);
+  config.mutable_max_connect_attempts()->set_value(2);
+  bool timer_destroyed = false;
+  Event::MockTimer* idle_timer = new Event::MockTimer(&filter_callbacks_.connection_.dispatcher_);
+  idle_timer->timer_destroyed_ = &timer_destroyed;
+  EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(1000), _));
+  setup(2, config);
+
+  Event::MockTimer* retry_timer = new Event::MockTimer(&filter_callbacks_.connection_.dispatcher_);
+  EXPECT_CALL(*retry_timer, enableTimer(std::chrono::milliseconds(0), _));
+  raiseEventUpstreamConnectFailed(0, ConnectionPool::PoolFailureReason::RemoteConnectionFailure);
+  ASSERT_FALSE(timer_destroyed) << "failed connect attempt must not destroy the idle timer";
+
+  retry_timer->invokeCallback();
+  EXPECT_CALL(*idle_timer, enableTimer(std::chrono::milliseconds(1000), _));
+  raiseEventUpstreamConnected(1);
+  EXPECT_TRUE(idle_timer->enabled_);
+
+  EXPECT_CALL(filter_callbacks_.connection_, close(Network::ConnectionCloseType::NoFlush, _));
+  EXPECT_CALL(*upstream_connections_.at(1), close(Network::ConnectionCloseType::NoFlush, _));
+  EXPECT_CALL(*idle_timer, disableTimer());
+  idle_timer->invokeCallback();
+  EXPECT_EQ(1U, config_->stats().idle_timeout_.value());
+  EXPECT_TRUE(timer_destroyed);
+
+  EXPECT_CALL(*retry_timer, disableTimer());
+}
+
 // Tests that flushing data during an idle timeout doesn't cause problems.
 TEST_P(TcpProxyTest, IdleTimeoutWithOutstandingDataFlushed) {
   envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy config = defaultConfig();
