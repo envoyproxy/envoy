@@ -149,7 +149,7 @@ public:
     Event::SimulatedTimeSystem test_time;
     test_time.setSystemTime(std::chrono::microseconds(1583879145572237));
 
-    filter_ = std::make_unique<TestFilter>(
+    filter_ = std::make_shared<TestFilter>(
         config_, Dso::DsoManager<Dso::HttpFilterDsoImpl>::getDsoByPluginName(plugin_name), 0);
     filter_->setDecoderFilterCallbacks(decoder_callbacks_);
     filter_->setEncoderFilterCallbacks(encoder_callbacks_);
@@ -160,6 +160,15 @@ public:
     ON_CALL(*decoder_callbacks_.route_, metadata()).WillByDefault(testing::ReturnRef(metadata_));
   }
 
+  Event::PostCb queueDecoderPanic() {
+    Event::PostCb report;
+    EXPECT_CALL(decoder_callbacks_.dispatcher_, post(_)).WillOnce([&report](Event::PostCb cb) {
+      report = std::move(cb);
+    });
+    EXPECT_EQ(CAPIStatus::CAPIOK, filter_->sendPanicReply(filter_->testDecodingState(), "panic"));
+    return report;
+  }
+
   NiceMock<Server::Configuration::MockFactoryContext> context_;
   NiceMock<Server::Configuration::MockServerFactoryContext> server_factory_context_;
   NiceMock<ThreadLocal::MockInstance> tls_;
@@ -167,7 +176,7 @@ public:
   Upstream::MockClusterManager cluster_manager_;
   std::shared_ptr<FilterConfig> config_;
   std::shared_ptr<FilterConfigPerRoute> per_route_config_;
-  std::unique_ptr<TestFilter> filter_;
+  std::shared_ptr<TestFilter> filter_;
   NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
   NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
   envoy::config::core::v3::Metadata metadata_;
@@ -189,6 +198,52 @@ TEST_F(GolangHttpFilterTest, ScriptHeadersOnlyRequestHeadersOnly) {
   Http::TestRequestHeaderMapImpl request_headers{{":path", "/"}};
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers, true));
   EXPECT_EQ(0, stats_store_.counter("test.golang.errors").value());
+}
+
+TEST_F(GolangHttpFilterTest, DecoderPanicRepliesOnceWhileWaitingForData) {
+  setup(PASSTHROUGH, genSoPath(), PASSTHROUGH);
+  Http::TestRequestHeaderMapImpl headers{{":path", "/"}};
+  ASSERT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+
+  // A plugin still cannot send an ordinary local reply after it has returned Continue.
+  EXPECT_EQ(CAPIStatus::CAPINotInGo,
+            filter_->sendLocalReply(filter_->testDecodingState(), Http::Code::Forbidden, "",
+                                    nullptr, Grpc::Status::WellKnownGrpcStatus::Ok, ""));
+  auto report = queueDecoderPanic();
+  auto duplicate = queueDecoderPanic();
+  ASSERT_TRUE(report != nullptr);
+  ASSERT_TRUE(duplicate != nullptr);
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(Http::Code::InternalServerError,
+                                                 "error happened in filter\r\n", _, _, _));
+  report();
+  duplicate();
+}
+
+TEST_F(GolangHttpFilterTest, DecoderPanicDoesNotReplaceAnEarlyResponse) {
+  setup(PASSTHROUGH, genSoPath(), PASSTHROUGH);
+  Http::TestRequestHeaderMapImpl headers{{":path", "/"}};
+  ASSERT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+  auto report = queueDecoderPanic();
+  ASSERT_TRUE(report != nullptr);
+
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  Http::TestResponseHeaderMapImpl response{{":status", "200"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(response, false));
+  report();
+}
+
+TEST_F(GolangHttpFilterTest, DecoderPanicAfterDestroyIsIgnored) {
+  setup(PASSTHROUGH, genSoPath(), PASSTHROUGH);
+  Http::TestRequestHeaderMapImpl headers{{":path", "/"}};
+  ASSERT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+
+  auto report = queueDecoderPanic();
+  ASSERT_TRUE(report != nullptr);
+
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  filter_->onDestroy();
+  report();
+  filter_.reset();
 }
 
 // setHeader at wrong stage

@@ -531,6 +531,13 @@ Filter::sendLocalReply(ProcessorState& state, Http::Code response_code, std::str
 };
 
 CAPIStatus Filter::sendPanicReply(ProcessorState& state, absl::string_view details) {
+  if (hasDestroyed()) {
+    return CAPIStatus::CAPIFilterIsDestroy;
+  }
+  // CONTINUE needs a callback to resume. Keep the shim's deferred report in that case.
+  if ((config_->continueOnPanic() || &state == &encoding_state_) && !state.isProcessingInGo()) {
+    return CAPIStatus::CAPINotInGo;
+  }
   config_->stats().panic_error_.inc();
   if (config_->continueOnPanic()) {
     // A plugin that panics on every request no longer ends them, so this summary is sampled. The
@@ -541,12 +548,27 @@ CAPIStatus Filter::sendPanicReply(ProcessorState& state, absl::string_view detai
   }
   ENVOY_LOG(error, "[go_plugin_http][{}] {}", config_->pluginName(),
             absl::StrCat("filter paniced with error details: ", details));
-  // We choose not to pass along the details in the response because
-  // we don't want to leak the operational details of the service for security reasons.
-  // Operators should be able to view the details via the log message above
-  // and use the stats for o11y
-  return sendLocalReply(state, Http::Code::InternalServerError, "error happened in filter\r\n",
-                        nullptr, Grpc::Status::WellKnownGrpcStatus::Ok, "");
+  // A decoder goroutine can recover after returning Continue, with no further data to trigger
+  // a callback. Check the stream on the worker, where a response may already have started.
+  postToWorker([weak_ptr = weak_from_this(), &state] {
+    auto self = weak_ptr.lock();
+    if (self == nullptr || self->hasDestroyed()) {
+      return;
+    }
+    // Sending a decoder local reply resets its state to WaitingHeader. A second report must
+    // not send another reply, even if the first one has not reached the encoder yet.
+    if (&state == &self->decoding_state_ &&
+        (state.filterState() == FilterState::WaitingHeader ||
+         self->encoding_state_.filterState() != FilterState::WaitingHeader ||
+         self->streamInfo().responseCode().has_value())) {
+      return;
+    }
+    // Never expose panic details to the client.
+    self->sendLocalReplyInternal(state, Http::Code::InternalServerError,
+                                 "error happened in filter\r\n", nullptr,
+                                 Grpc::Status::WellKnownGrpcStatus::Ok, "");
+  });
+  return CAPIStatus::CAPIOK;
 }
 
 CAPIStatus Filter::continueStatus(ProcessorState& state, GolangStatus status) {

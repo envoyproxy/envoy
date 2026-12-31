@@ -130,14 +130,13 @@ CAPIStatus envoyGoFilterHttpSendLocalReply(void* s, int response_code, void* bod
 }
 
 CAPIStatus envoyGoFilterHttpSendPanicReply(void* s, void* details_data, int details_len) {
-  return envoyGoFilterProcessStateHandlerWrapper(
-      s,
-      [details_data, details_len](std::shared_ptr<Filter>& filter,
-                                  ProcessorState& state) -> CAPIStatus {
-        // Since this is only used for logs we don't need to deep copy.
-        auto details = stringViewFromGoPointer(details_data, details_len);
-        return filter->sendPanicReply(state, details);
-      });
+  // Recovery can run between callbacks. Let sendPanicReply decide when a report is valid.
+  auto state = static_cast<ProcessorState*>(reinterpret_cast<processState*>(s));
+  auto req = static_cast<HttpRequestInternal*>(state->req);
+  if (auto filter = req->weakFilter().lock()) {
+    return filter->sendPanicReply(*state, stringViewFromGoPointer(details_data, details_len));
+  }
+  return CAPIStatus::CAPIFilterIsGone;
 }
 
 CAPIStatus envoyGoFilterHttpAddData(void* s, void* data, int data_len, bool is_streaming) {

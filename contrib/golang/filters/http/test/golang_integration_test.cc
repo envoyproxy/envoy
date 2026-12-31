@@ -808,11 +808,9 @@ typed_config:
     cleanup();
   }
 
-  // A goroutine that calls Envoy after DecodeHeaders returned gets CAPINotInGo. The shim records
-  // that panic and reports it on the next call into Go, instead of calling DecodeData. With
-  // panic_policy CONTINUE, that delayed report must continue the stream too.
-  void testPanicContinueNotInGo() {
-    initializeBasicFilter(BASIC, "*", false, "CONTINUE");
+  // A goroutine that calls Envoy after DecodeHeaders returned gets CAPINotInGo.
+  void testPanicNotInGo(bool continue_on_panic) {
+    initializeBasicFilter(BASIC, "*", false, continue_on_panic ? "CONTINUE" : "");
 
     codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
     Http::TestRequestHeaderMapImpl request_headers{{":method", "POST"},
@@ -840,6 +838,18 @@ typed_config:
     ASSERT_TRUE(release_response->waitForEndStream());
     EXPECT_EQ("200", release_response->headers().getStatusValue());
     release_client->close();
+
+    if (!continue_on_panic) {
+      // Leave the request body open. No further callback should be needed to send the 500.
+      ASSERT_TRUE(response->waitForEndStream());
+      EXPECT_EQ("500", response->headers().getStatusValue());
+      EXPECT_EQ("ERROR HAPPENED IN FILTER\r\n", StringUtil::toUpper(response->body()));
+      EXPECT_EQ(1, test_server_->counter("http.config_test.golang.panic_error")->value());
+      EXPECT_EQ(0, test_server_->counter("http.config_test.golang.panic_continued")->value());
+      cleanup();
+      return;
+    }
+
     codec_client_->sendData(request_encoder, "hello", true);
 
     ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
@@ -2089,7 +2099,9 @@ TEST_P(GolangIntegrationTest, PanicContinue_BadAPI) {
   testPanicContinue("/test?badapi=decode-data", std::string(RewrittenRequestBody), "bye");
 }
 
-TEST_P(GolangIntegrationTest, PanicContinue_NotInGo) { testPanicContinueNotInGo(); }
+TEST_P(GolangIntegrationTest, PanicRecover_NotInGoWithoutData) { testPanicNotInGo(false); }
+
+TEST_P(GolangIntegrationTest, PanicContinue_NotInGo) { testPanicNotInGo(true); }
 
 TEST_P(GolangIntegrationTest, PanicContinue_TrailersOnly) { testPanicContinueTrailersOnly(); }
 
