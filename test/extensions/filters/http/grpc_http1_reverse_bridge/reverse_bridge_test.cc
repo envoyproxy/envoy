@@ -1243,6 +1243,36 @@ TEST_F(ReverseBridgeTest, WithholdGrpcFramesContentLengthTooLarge) {
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->encodeHeaders(headers, false));
 }
 
+// Tests that Envoy-generated local replies are passed through without being rejected by the
+// upstream content-type check.
+TEST_F(ReverseBridgeTest, LocalReplyPassedThrough) {
+  initialize();
+  decoder_callbacks_.is_grpc_request_ = true;
+
+  {
+    EXPECT_CALL(decoder_callbacks_, route())
+        .WillRepeatedly(testing::Return(OptRef<const Router::Route>{}));
+    EXPECT_CALL(decoder_callbacks_.downstream_callbacks_, clearRouteCache());
+    Http::TestRequestHeaderMapImpl headers({{"content-type", "application/grpc+proto"},
+                                            {":method", "POST"},
+                                            {":path", "/testing.ExampleService/SendData"}});
+    EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+  }
+
+  Http::StreamFilterBase::LocalReplyData local_reply_data{
+      Http::Code::ServiceUnavailable, Grpc::Status::WellKnownGrpcStatus::Unavailable,
+      "upstream_reset_before_response_started", false, "upstream connect error"};
+  EXPECT_EQ(Http::LocalErrorStatus::Continue, filter_->onLocalReply(local_reply_data));
+
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  Http::TestResponseHeaderMapImpl headers(
+      {{":status", "200"}, {"content-type", "application/grpc"}, {"grpc-status", "14"}});
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->encodeHeaders(headers, true));
+  EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().ContentType, "application/grpc"));
+  EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().GrpcStatus, "14"));
+  EXPECT_THAT(headers, ContainsHeader(Http::Headers::get().Status, "200"));
+}
+
 } // namespace
 } // namespace GrpcHttp1ReverseBridge
 } // namespace HttpFilters

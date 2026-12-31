@@ -242,6 +242,40 @@ TEST_P(ReverseBridgeIntegrationTest, EnabledRouteNonPostRequestNotBridged) {
   codec_client_->close();
 }
 
+// Verifies that an Envoy local reply on an enabled route (e.g. upstream disconnect) preserves its
+// original gRPC status instead of being overwritten with a content-type mismatch error.
+TEST_P(ReverseBridgeIntegrationTest, EnabledRouteUpstreamDisconnectLocalReply) {
+  upstream_protocol_ = Http::CodecType::HTTP1;
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  Http::TestRequestHeaderMapImpl request_headers({{":scheme", "http"},
+                                                  {":method", "POST"},
+                                                  {":authority", "foo"},
+                                                  {":path", "/testing.ExampleService/Print"},
+                                                  {"content-type", "application/grpc+proto"}});
+
+  auto response = codec_client_->makeRequestWithBody(request_headers, "abcdef");
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+
+  // Disconnect upstream so Envoy sends a local 503 reply formatted as gRPC.
+  ASSERT_TRUE(fake_upstream_connection_->close());
+  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_THAT(response->headers(),
+              ContainsHeader(Http::Headers::get().ContentType, "application/grpc"));
+  EXPECT_THAT(response->headers(), ContainsHeader(Http::Headers::get().GrpcStatus, "14"));
+
+  codec_client_->close();
+}
+
 // Verifies that we stream the response instead of buffering it, using an upstream-provided header
 // to get the overall message length.
 TEST_P(ReverseBridgeIntegrationTest, EnabledRouteStreamResponse) {
