@@ -199,13 +199,10 @@ protected:
 
   // Build the initial cluster with some endpoints.
   void initializeCluster(const std::vector<uint32_t> endpoint_ports,
-                         const bool ignore_health_on_host_removal,
-                         std::shared_ptr<MockHealthChecker> health_checker = nullptr) {
+                         const bool ignore_health_on_host_removal) {
     resetCluster(ignore_health_on_host_removal);
 
-    if (health_checker == nullptr) {
-      health_checker = std::make_shared<MockHealthChecker>();
-    }
+    auto health_checker = std::make_shared<MockHealthChecker>();
     EXPECT_CALL(*health_checker, start());
     EXPECT_CALL(*health_checker, addHostCheckCompleteCb(_)).Times(2);
     cluster_->setHealthChecker(health_checker);
@@ -5050,20 +5047,37 @@ TEST_F(EdsWithHealthCheckUpdateTest, ExplicitHealthCheckAddressSyncedWhileHappyE
   EXPECT_EQ(data.connection_.get(), connection);
 }
 
-TEST_F(EdsWithHealthCheckUpdateTest, AdditionalAddressIgnoredWhenHealthCheckerSkipsHappyEyeballs) {
-  class NonHappyEyeballsHealthChecker : public MockHealthChecker {
-  public:
-    bool supportsHappyEyeballs() const override { return false; }
-  };
-  initializeCluster({80, 81}, false, std::make_shared<NonHappyEyeballsHealthChecker>());
+TEST_F(EdsWithHealthCheckUpdateTest,
+       AdditionalAddressServingPortChangeWithHealthCheckPortOverride) {
+  addEndpoint(80);
+  addAdditionalAddress(0, "::1", 80);
+  cluster_load_assignment_.mutable_endpoints(0)
+      ->mutable_lb_endpoints(0)
+      ->mutable_endpoint()
+      ->mutable_health_check_config()
+      ->set_port_value(8000);
+  initializeCluster({81}, false);
   const HostSharedPtr initial_host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
 
-  addAdditionalAddress(0, "::1", 80);
+  cluster_load_assignment_.mutable_endpoints(0)
+      ->mutable_lb_endpoints(0)
+      ->mutable_endpoint()
+      ->mutable_additional_addresses(0)
+      ->mutable_address()
+      ->mutable_socket_address()
+      ->set_port_value(81);
   doOnConfigUpdateVerifyNoThrow(cluster_load_assignment_);
 
   auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
   ASSERT_EQ(hosts.size(), 2);
-  EXPECT_EQ(hosts[0], initial_host);
+  EXPECT_NE(hosts[0], initial_host);
+  EXPECT_THAT(hosts[0]->addressListOrNull(),
+              testing::Pointee(testing::ElementsAre(AddressStringIs("1.2.3.4:80"),
+                                                    AddressStringIs("[::1]:81"))));
+  EXPECT_THAT(hosts[0]->sortedHealthCheckAddressListOrNull(),
+              testing::Pointee(testing::ElementsAre(AddressStringIs("1.2.3.4:8000"),
+                                                    AddressStringIs("[::1]:8000"))));
+  EXPECT_FALSE(hosts[0]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
 }
 
 TEST_F(EdsWithHealthCheckUpdateTest, EndpointUpdateHealthCheckConfigWithDrainConnectionsOnRemoval) {

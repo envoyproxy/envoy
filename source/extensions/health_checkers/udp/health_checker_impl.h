@@ -41,9 +41,6 @@ public:
       Event::Dispatcher& dispatcher, Runtime::Loader& runtime, Random::RandomGenerator& random,
       HealthCheckEventLoggerPtr&& event_logger, HealthFlagCallbacks& health_flag_callbacks);
 
-  // Upstream::HealthChecker
-  bool supportsHappyEyeballs() const override { return false; }
-
 protected:
   virtual Network::SocketPtr
   createSocket(const Network::Address::InstanceConstSharedPtr& address) PURE;

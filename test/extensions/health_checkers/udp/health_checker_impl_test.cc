@@ -740,11 +740,6 @@ TEST(UdpHealthCheckerFactoryTest, RejectsInvalidHexPayload) {
       EnvoyException);
 }
 
-TEST_F(UdpHealthCheckerTest, DoesNotSupportHappyEyeballs) {
-  initialize();
-  EXPECT_FALSE(health_checker_->supportsHappyEyeballs());
-}
-
 TEST_F(UdpHealthCheckerTest, AcceptsMaximumPayloadSize) {
   initialize(std::string(MaxUdpPayloadSize, 'a'), std::string(MaxUdpPayloadSize, 'b'));
   EXPECT_NE(nullptr, health_checker_);

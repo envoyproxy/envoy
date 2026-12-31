@@ -356,11 +356,6 @@ TEST_F(DynamicModuleHealthCheckerTest, QueuedReportDroppedAfterHostRemoval) {
               testing::UnorderedElementsAre(testing::Pair("stale", "x")));
 }
 
-TEST_F(DynamicModuleHealthCheckerTest, DoesNotSupportHappyEyeballs) {
-  setup("inline");
-  EXPECT_FALSE(health_checker_->supportsHappyEyeballs());
-}
-
 } // namespace
 } // namespace DynamicModules
 } // namespace HealthCheckers

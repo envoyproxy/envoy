@@ -2776,8 +2776,6 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
   absl::flat_hash_set<std::string> new_hosts_for_current_priority(new_hosts.size());
   // Keep track of replaced hosts that should be removed immediately.
   absl::flat_hash_set<std::string> hosts_to_remove_immediately;
-  const bool health_check_supports_happy_eyeballs =
-      health_checker_ != nullptr && health_checker_->supportsHappyEyeballs();
   HostVector final_hosts;
   final_hosts.reserve(new_hosts.size() + current_priority_hosts.size());
   for (const HostSharedPtr& host : new_hosts) {
@@ -2799,20 +2797,26 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
     const bool health_check_address_changed =
         (health_checker_ != nullptr && existing_host_found &&
          *existing_host->healthCheckAddress() != *host->healthCheckAddress());
-    // The health check address list is immutable on HostImpl, so replace the host when it changes,
-    // e.g. when an additional address or an explicit health check address is added.
+    const bool address_list_changed =
+        existing_host_found && existing_host != host &&
+        !addressListsEqual(existing_host->addressListOrNull(), host->addressListOrNull());
+    // When address_list_changed and health_check_address_changed are both false, the health check
+    // address list can only change by toggling an explicit health check address equal to the
+    // primary address (switching the list between null and non-null).
     const bool health_check_address_list_changed =
-        (health_check_supports_happy_eyeballs && existing_host_found &&
-         !addressListsEqual(existing_host->sortedHealthCheckAddressListOrNull(),
-                            host->sortedHealthCheckAddressListOrNull()));
+        health_checker_ != nullptr && existing_host_found && existing_host != host &&
+        (existing_host->sortedHealthCheckAddressListOrNull() == nullptr) !=
+            (host->sortedHealthCheckAddressListOrNull() == nullptr);
     bool locality_changed = false;
     locality_changed =
         (existing_host_found && (!LocalityEqualTo()(host->locality(), existing_host->locality())));
     const bool active_health_check_flag_changed =
         (health_checker_ != nullptr && existing_host_found &&
          existing_host->disableActiveHealthCheck() != host->disableActiveHealthCheck());
-    if (locality_changed || active_health_check_flag_changed ||
-        (health_check_address_list_changed && !health_check_address_changed)) {
+    if ((locality_changed || active_health_check_flag_changed ||
+         ((address_list_changed || health_check_address_list_changed) &&
+          !health_check_address_changed)) &&
+        health_checker_ != nullptr && !info()->drainConnectionsOnHostRemoval()) {
       hosts_to_remove_immediately.emplace(host_address_string);
     }
     const bool endpoint_hostname_changed =
@@ -2821,7 +2825,7 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
         (existing_host_found && health_checker_ != nullptr &&
          host->hostnameForHealthChecks() != existing_host->hostnameForHealthChecks());
     const bool hostname_changed = endpoint_hostname_changed || health_check_hostname_changed;
-    const bool skip_inplace_host_update = health_check_address_changed ||
+    const bool skip_inplace_host_update = health_check_address_changed || address_list_changed ||
                                           health_check_address_list_changed || locality_changed ||
                                           active_health_check_flag_changed || hostname_changed;
 
