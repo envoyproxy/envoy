@@ -95,8 +95,8 @@ class WeightedClusterSpecifierPlugin
       public Logger::Loggable<Logger::Id::router>,
       public std::enable_shared_from_this<WeightedClusterSpecifierPlugin> {
 public:
-  // The parent_finalizer must be the route that is passed as the parent to route(). That route owns
-  // this plugin, and the entries returned by route() keep it alive.
+  // The route that owns this plugin passes itself here, and must also be the parent that is passed
+  // to route(). The entries returned by route() keep it alive.
   WeightedClusterSpecifierPlugin(const WeightedClusterProto& weighted_clusters,
                                  const MetadataMatchCriteria* parent_metadata_match,
                                  absl::string_view route_name,

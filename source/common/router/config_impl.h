@@ -995,7 +995,7 @@ protected:
   void finalizePathHeaderForRedirect(Http::RequestHeaderMap& headers,
                                      absl::string_view matched_path, bool keep_old_path) const;
 
-  // PrePathRewriteFinalizer
+  // Common logic for finalizeRequestHeaders() of this route and of its weighted cluster entries.
   void finalizeRequestHeadersBeforePathRewrite(Http::RequestHeaderMap& headers,
                                                const Formatter::Context& context,
                                                const StreamInfo::StreamInfo& stream_info,
