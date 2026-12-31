@@ -51,9 +51,8 @@ message Endpoint {
 
     // Optional alternative health check host address.
     //
-    // For HTTP, gRPC, TCP, UDP, and Thrift health checks, setting this restricts checks to this
-    // address and disables :ref:`Happy Eyeballs <arch_overview_happy_eyeballs>` over
-    // :ref:`additional_addresses
+    // When set, health checks connect only to this address and do not use
+    // :ref:`Happy Eyeballs <arch_overview_happy_eyeballs>` over :ref:`additional_addresses
     // <envoy_v3_api_field_config.endpoint.v3.Endpoint.additional_addresses>` or multiple
     // ``LOGICAL_DNS`` addresses. Redis and dynamic module health checks ignore this field.
     //
@@ -104,10 +103,10 @@ message Endpoint {
   // sorted by preference order of the addresses. This will only be supported
   // for STATIC and EDS clusters.
   //
-  // HTTP, gRPC, TCP, and Thrift active health checks use
-  // :ref:`Happy Eyeballs <arch_overview_happy_eyeballs>` over this list, unless an explicit health
-  // check :ref:`address <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.address>`
-  // is configured. If the health check :ref:`port_value
+  // Active health checks use :ref:`Happy Eyeballs <arch_overview_happy_eyeballs>` over this list,
+  // unless an explicit health check :ref:`address
+  // <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.address>` is configured
+  // (Redis health checks ignore ``health_check_config``). If the health check :ref:`port_value
   // <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.port_value>` is set, it
   // replaces the port of every IP address in the list. Fallback only happens while establishing
   // the connection (failed connect or 300ms stagger delay), not after a connection is established

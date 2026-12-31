@@ -184,8 +184,9 @@ checks also use Happy Eyeballs over the host's own addresses; UDP and dynamic mo
 use a single address). Fallback applies only during connection establishment (on connect failure or
 after the 300ms attempt stagger timer, so checks whose :ref:`timeout
 <envoy_v3_api_field_config.core.v3.HealthCheck.timeout>` is at most 300ms time out before trying a
-stalled next address). Failures after a connection is established (such as TLS handshake errors or
-unhealthy responses) do not fall back to other addresses, and with :ref:`reuse_connection
+stalled next address). TLS handshake failures can also trigger fallback, since the connection is not
+selected until its transport handshake completes. Failures after that point, such as unhealthy
+responses, do not fall back to other addresses, and with :ref:`reuse_connection
 <envoy_v3_api_field_config.core.v3.HealthCheck.reuse_connection>` enabled subsequent checks stay on
 the winning connection until it closes.
 
