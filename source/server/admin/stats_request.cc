@@ -167,10 +167,12 @@ void StatsRequest::startPhase() {
   // The stats of the previous phase have all been rendered, so none are held.
   ASSERT(expanded_scopes_.empty());
 
+#ifdef ENVOY_ADMIN_HTML
   // In this format the browser fetches the stats itself, so the page does not include them.
   if (params_.format_ == StatsFormat::ActiveHtml) {
     return;
   }
+#endif
 
   // Insert all the scopes in the alphabetically ordered map. As we iterate
   // through the map we'll erase the scopes and replace them with the stats held

@@ -1,6 +1,6 @@
 For C++ extensions, the stats APIs no longer give out owning pointers to stats, other than those of
-``Stats::IsolatedStoreImpl``. This has no effect on configuration or on the exported stats.
-Out-of-tree C++ code must be updated as follows:
+``Stats::IsolatedStoreImpl``. This does not change configuration. Out-of-tree C++ code must be
+updated as follows:
 
 * ``Stats::Store::counters()``, ``gauges()``, ``textReadouts()`` and ``histograms()`` are removed. Use
   ``forEachCounter()`` and the other ``forEach`` methods, or ``Stats::StatSnapshot`` or
