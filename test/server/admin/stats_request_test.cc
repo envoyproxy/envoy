@@ -370,30 +370,178 @@ TEST_F(StatsRequestTest, ReleasesHeldStatsOnCompletion) {
   }
 }
 
-// The stats of an evictable scope held while rendering one phase are released when the next phase
-// starts, rather than being held until the request completes.
-TEST_F(StatsRequestTest, ReleasesHeldStatsBetweenPhases) {
+// The stats of an evictable scope are released once they have all been rendered, rather than being
+// held until the request completes.
+TEST_F(StatsRequestTest, ReleasesHeldStatsOnceRendered) {
   Stats::ScopeSharedPtr scope = store_.rootScope()->createScope("scope", /*evictable=*/true);
-  scope->counterFromString("c");
-  Stats::TextReadout& text_readout = scope->textReadoutFromString("t");
-  const uint32_t text_refs = text_readout.use_count();
+  Stats::Counter& c1 = scope->counterFromString("c1");
+  Stats::Counter& c2 = scope->counterFromString("c2");
+  store_.rootScope()->counterFromString("zzz");
+  const uint32_t c1_refs = c1.use_count();
+  const uint32_t c2_refs = c2.use_count();
+
+  std::unique_ptr<StatsRequest> request =
+      makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::Counters);
+  request->setChunkSize(1);
+  Http::TestResponseHeaderMapImpl response_headers;
+  ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+  Buffer::OwnedImpl data;
+  ASSERT_TRUE(request->nextChunk(data));
+  EXPECT_EQ("scope.c1: 0\n", data.toString());
+  EXPECT_EQ(c1_refs + 1, c1.use_count());
+  EXPECT_EQ(c2_refs + 1, c2.use_count());
+
+  ASSERT_TRUE(request->nextChunk(data));
+  EXPECT_EQ("scope.c1: 0\nscope.c2: 0\n", data.toString());
+  EXPECT_EQ(c1_refs, c1.use_count());
+  EXPECT_EQ(c2_refs, c2.use_count());
+}
+
+// The request drops each scope once it has rendered the scope's last stat.
+TEST_F(StatsRequestTest, DropsScopesOnceRendered) {
+  Stats::ScopeSharedPtr a = store_.createScope("a");
+  Stats::ScopeSharedPtr b = store_.createScope("b");
+  Stats::ScopeSharedPtr empty = store_.createScope("empty");
+  a->counterFromString("c1");
+  a->counterFromString("c2");
+  b->counterFromString("c");
+  store_.rootScope()->counterFromString("zzz");
+  const std::weak_ptr<Stats::Scope> weak_a = a;
+  const std::weak_ptr<Stats::Scope> weak_b = b;
+  const std::weak_ptr<Stats::Scope> weak_empty = empty;
+
+  std::unique_ptr<StatsRequest> request =
+      makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::Counters);
+  request->setChunkSize(1);
+  Http::TestResponseHeaderMapImpl response_headers;
+  ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+  a.reset();
+  b.reset();
+  empty.reset();
+
+  Buffer::OwnedImpl data;
+  ASSERT_TRUE(request->nextChunk(data));
+  EXPECT_EQ("a.c1: 0\n", data.toString());
+  EXPECT_FALSE(weak_a.expired());
+  ASSERT_TRUE(request->nextChunk(data));
+  EXPECT_EQ("a.c1: 0\na.c2: 0\n", data.toString());
+  EXPECT_TRUE(weak_a.expired());
+  EXPECT_FALSE(weak_b.expired());
+  ASSERT_TRUE(request->nextChunk(data));
+  EXPECT_TRUE(weak_b.expired());
+  ASSERT_TRUE(request->nextChunk(data));
+  EXPECT_EQ("a.c1: 0\na.c2: 0\nb.c: 0\nzzz: 0\n", data.toString());
+  EXPECT_TRUE(weak_empty.expired());
+}
+
+// The stats of a nested scope sort among those of its parent, so the nested scope can be dropped
+// first even though the request visited the parent first.
+TEST_F(StatsRequestTest, DropsNestedScopeBeforeParent) {
+  Stats::ScopeSharedPtr parent = store_.createScope("a");
+  Stats::ScopeSharedPtr nested = parent->createScope("b");
+  parent->counterFromString("a");
+  parent->counterFromString("z");
+  nested->counterFromString("x");
+  store_.rootScope()->counterFromString("zzz");
+  const std::weak_ptr<Stats::Scope> weak_parent = parent;
+  const std::weak_ptr<Stats::Scope> weak_nested = nested;
+
+  std::unique_ptr<StatsRequest> request =
+      makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::Counters);
+  request->setChunkSize(1);
+  Http::TestResponseHeaderMapImpl response_headers;
+  ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+  parent.reset();
+  nested.reset();
+
+  Buffer::OwnedImpl data;
+  ASSERT_TRUE(request->nextChunk(data));
+  ASSERT_TRUE(request->nextChunk(data));
+  EXPECT_EQ("a.a: 0\na.b.x: 0\n", data.toString());
+  EXPECT_TRUE(weak_nested.expired());
+  EXPECT_FALSE(weak_parent.expired());
+  ASSERT_TRUE(request->nextChunk(data));
+  EXPECT_EQ("a.a: 0\na.b.x: 0\na.z: 0\n", data.toString());
+  EXPECT_TRUE(weak_parent.expired());
+}
+
+// A stat with the same name as a scope replaces the scope in the map. If the request held the last
+// reference to the scope, it must not drop it while iterating, as that holds the store's lock.
+TEST_F(StatsRequestTest, DropsReplacedScope) {
+  store_.rootScope()->counterFromString("foo");
+  Stats::ScopeSharedPtr scope = store_.createScope("foo");
+  const std::weak_ptr<Stats::Scope> weak_scope = scope;
+
+  std::unique_ptr<StatsRequest> request =
+      makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::Counters);
+  Http::TestResponseHeaderMapImpl response_headers;
+  ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+  scope.reset();
+  Buffer::OwnedImpl data;
+  while (request->nextChunk(data)) {
+  }
+  EXPECT_THAT(data.toString(), testing::HasSubstr("foo: 0\n"));
+  EXPECT_TRUE(weak_scope.expired());
+}
+
+// When rendering all types, the scopes are listed again for each phase. A scope deleted during an
+// earlier phase is not held for the later ones, and one created during it is included in them.
+TEST_F(StatsRequestTest, ListsScopesForEachPhase) {
+  auto make_scope = [this](const std::string& name) {
+    Stats::ScopeSharedPtr scope = store_.createScope(name);
+    scope->counterFromString("c");
+    scope->textReadoutFromString("t").set("text");
+    scope->histogramFromString("h", Stats::Histogram::Unit::Unspecified);
+    return scope;
+  };
+  Stats::ScopeSharedPtr deleted = make_scope("deleted");
+  Stats::ScopeSharedPtr kept = make_scope("kept");
+  const std::weak_ptr<Stats::Scope> weak_deleted = deleted;
 
   std::unique_ptr<StatsRequest> request =
       makeRequest(/*used_only=*/false, StatsFormat::Text, StatsType::All);
   request->setChunkSize(1);
   Http::TestResponseHeaderMapImpl response_headers;
   ASSERT_EQ(Http::Code::OK, request->start(response_headers));
-  Buffer::OwnedImpl data;
-  ASSERT_TRUE(request->nextChunk(data));
-  EXPECT_THAT(data.toString(), testing::HasSubstr("scope.t"));
-  EXPECT_EQ(text_refs + 1, text_readout.use_count());
+  deleted.reset();
 
-  // Render until the counter appears. More chunks remain, so the request is not complete.
-  while (data.toString().find("scope.c: 0") == std::string::npos) {
-    ASSERT_TRUE(request->nextChunk(data));
+  Buffer::OwnedImpl data;
+  EXPECT_FALSE(weak_deleted.expired());
+  ASSERT_TRUE(request->nextChunk(data));
+  EXPECT_EQ("deleted.t: \"text\"\n", data.toString());
+  EXPECT_TRUE(weak_deleted.expired());
+  Stats::ScopeSharedPtr created = make_scope("created");
+
+  while (request->nextChunk(data)) {
   }
-  EXPECT_EQ(text_refs, text_readout.use_count());
+  EXPECT_EQ("deleted.t: \"text\"\n"
+            "kept.t: \"text\"\n"
+            "created.c: 0\n"
+            "kept.c: 0\n"
+            "created.h: No recorded values\n"
+            "kept.h: No recorded values\n",
+            data.toString());
 }
+
+#ifdef ENVOY_ADMIN_HTML
+// The active HTML page fetches the stats from the browser, so it does not include any itself.
+TEST_F(StatsRequestTest, ActiveHtmlOmitsStats) {
+  Stats::ScopeSharedPtr scope = store_.createScope("scope");
+  scope->counterFromString("c");
+  scope->textReadoutFromString("t").set("text");
+  scope->histogramFromString("h", Stats::Histogram::Unit::Unspecified);
+  auto html_response = [this](StatsFormat format) {
+    StatsParams params;
+    params.format_ = format;
+    StatsRequest request(store_, params, endpoints_helper_.cm_, []() {
+      return Admin::UrlHandler{"/stats", "help", nullptr, false, false, {}};
+    });
+    return response(request);
+  };
+  EXPECT_THAT(html_response(StatsFormat::Html), testing::HasSubstr("scope.c"));
+  EXPECT_THAT(html_response(StatsFormat::ActiveHtml), testing::Not(testing::HasSubstr("scope.")));
+}
+#endif
 
 // Evictable stats of every type stay alive across chunks until rendered, and are released when the
 // request completes.

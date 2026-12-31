@@ -223,8 +223,9 @@ Code that uses stats from an evictable scope must do one of the following:
  * Hold a reference to it through a snapshot, if it is needed across dispatcher callbacks.
 
 `Scope::evictable()` tells readers which kind of scope they have. The admin `/stats` handler, which
-renders its response in chunks across several main-thread callbacks, holds every scope for the whole
-request, and holds references only to the stats of the evictable ones.
+renders its response in chunks across several main-thread callbacks, holds the scopes, and holds
+references only to the stats of the evictable ones. It lists the scopes again for each of its passes
+over the stats, and drops each scope once it has rendered the last of its stats for that pass.
 
 A stat that is evicted while a snapshot holds it stays in the set used to find stats by name. If the
 name is looked up again before the snapshot lets go, the lookup returns the same stat with its old

@@ -1,5 +1,8 @@
 #pragma once
 
+#include <list>
+#include <vector>
+
 #include "envoy/server/admin.h"
 
 #include "source/common/stats/store_snapshot.h"
@@ -16,8 +19,28 @@ namespace Server {
 // Captures context for a streaming request, implementing the AdminHandler interface.
 class StatsRequest : public Admin::Request {
   using ScopeVec = std::vector<Stats::ConstScopeSharedPtr>;
-  using StatOrScopes = absl::variant<ScopeVec, Stats::TextReadout*, Stats::Counter*, Stats::Gauge*,
-                                     Stats::Histogram*>;
+
+  // The scopes of one prefix whose stats have been added to `stat_map_`, which keep those stats
+  // alive. This is dropped as soon as the last of them is rendered.
+  struct ExpandedScopes {
+    ScopeVec scopes_;
+    // Holds the stats of the evictable scopes in `scopes_`, as evicting a stat removes it from a
+    // scope that is still held. Until these are dropped, a rendered stat that has since been
+    // evicted uses memory, and looking up its name again finds it with its old value rather than
+    // creating a new one.
+    Stats::ScopeSnapshot held_stats_;
+    // The number of entries in `stat_map_` that point to stats of these scopes.
+    uint64_t pending_stats_{0};
+  };
+  using ExpandedScopesList = std::list<ExpandedScopes>;
+
+  template <class StatType> struct StatEntry {
+    StatType* stat_;
+    ExpandedScopesList::iterator scopes_;
+  };
+  using StatOrScopes =
+      absl::variant<ScopeVec, StatEntry<Stats::TextReadout>, StatEntry<Stats::Counter>,
+                    StatEntry<Stats::Gauge>, StatEntry<Stats::Histogram>>;
 
   // Ordered to match the StatsOrScopes variant.
   enum class StatOrScopesIndex { Scopes, TextReadout, Counter, Gauge, Histogram };
@@ -69,7 +92,7 @@ public:
   // introduce flow-control so that we don't buffer the all the serialized stats
   // while waiting for a slow client.
   //
-  // Note that we do 3 passes through all the scopes_, so that we can emit
+  // Note that we do 3 passes through all the scopes, so that we can emit
   // text-readouts first, then the intermingled counters and gauges, and finally
   // the histograms.
   bool nextChunk(Buffer::Instance& response) override;
@@ -87,19 +110,24 @@ public:
 
   // Iterates over scope_vec and populates the metric types associated with the
   // current phase.
-  void populateStatsForCurrentPhase(const ScopeVec& scope_vec);
+  void populateStatsForCurrentPhase(ScopeVec&& scope_vec);
 
-  // Populates all the metrics of the templatized type from scope_vec. Here we
+  // Populates all the metrics of the templatized type from the scopes. Here we
   // exploit that Scope::iterate is a generic templatized function to avoid code
   // duplication.
-  template <class StatType> void populateStatsFromScopes(const ScopeVec& scope_vec);
+  template <class StatType> void populateStatsFromScopes(ExpandedScopesList::iterator scopes);
+
+  // Records that an entry of `stat_map_` no longer points to a stat of `scopes`, dropping the
+  // scopes if it was the last one.
+  void releaseStat(ExpandedScopesList::iterator scopes);
 
   void renderPerHostMetrics(Buffer::Instance& response);
 
   // Renders the templatized type, exploiting the fact that Render::generate is
   // generic to avoid code duplication.
   template <class StatType>
-  void renderStat(const std::string& name, Buffer::Instance& response, StatOrScopes& variant);
+  void renderStat(const std::string& name, Buffer::Instance& response,
+                  const StatEntry<StatType>& entry);
 
   // Sets the chunk size.
   void setChunkSize(uint64_t chunk_size) { chunk_size_ = chunk_size; }
@@ -108,15 +136,8 @@ private:
   StatsParams params_;
   std::unique_ptr<StatsRender> render_;
   Stats::Store& stats_;
-  // Holds every scope until the request completes, which keeps alive the stats that `stat_map_`
-  // points to, other than those in evictable scopes.
-  ScopeVec scopes_;
-  // Holds the stats that `stat_map_` points to from the evictable scopes expanded so far in the
-  // current phase, as evicting a stat removes it from a scope that is still held. The references
-  // are released together at the end of the phase. Until then, a rendered stat that has since been
-  // evicted uses memory, and looking up its name again finds it with its old value rather than
-  // creating a new one.
-  Stats::ScopeSnapshot held_stats_;
+  // The scopes whose stats `stat_map_` points to.
+  ExpandedScopesList expanded_scopes_;
   absl::btree_map<std::string, StatOrScopes> stat_map_;
   Phase phase_{Phase::TextReadouts};
   uint64_t phase_stat_count_{0};
