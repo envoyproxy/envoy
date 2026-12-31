@@ -218,6 +218,20 @@ public:
     return stream;
   }
 
+#ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
+  // Drives real WebTransport negotiation by delivering the peer SETTINGS a WebTransport-capable
+  // server sends. SupportsWebTransport() also needs H3 datagram support (the client session always
+  // offers it) and, on a client, extended CONNECT, which the peer's SETTINGS turn on. The
+  // WebTransport runtime feature must already be enabled, or the WebTransport setting is ignored.
+  void negotiateWebTransport() {
+    quic::SettingsFrame settings;
+    settings.values[quic::SETTINGS_H3_DATAGRAM] = 1;
+    settings.values[quic::SETTINGS_WEBTRANS_DRAFT00] = 1;
+    settings.values[quic::SETTINGS_ENABLE_CONNECT_PROTOCOL] = 1;
+    EXPECT_TRUE(envoy_quic_session_->OnSettingsFrame(settings, /*wire_order=*/{}));
+  }
+#endif
+
 protected:
   Event::SimulatedTimeSystemHelper time_system_;
   Api::ApiPtr api_;
@@ -272,6 +286,89 @@ TEST_P(EnvoyQuicClientSessionTest, WebTransportNegotiationGatedByRuntimeFlag) {
   TestScopedRuntime scoped_runtime;
   scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
   EXPECT_TRUE(envoy_quic_session_->WillNegotiateWebTransport());
+}
+
+TEST_P(EnvoyQuicClientSessionTest, ServerInitiatedBidirectionalStreamDroppedWithoutWebTransport) {
+  ASSERT_FALSE(envoy_quic_session_->WillNegotiateWebTransport());
+  // IETF stream 1 is server-initiated bidirectional; GetOrCreateStream() stands in for its first
+  // frame arriving.
+  constexpr quic::QuicStreamId stream_id = 1u;
+  EXPECT_EQ(nullptr, envoy_quic_session_->GetOrCreateStream(stream_id));
+  EXPECT_FALSE(quic::test::QuicSessionPeer::IsStreamCreated(envoy_quic_session_.get(), stream_id));
+  EXPECT_TRUE(quic_connection_->connected());
+}
+
+TEST_P(EnvoyQuicClientSessionTest, ServerInitiatedBidirectionalStreamAcceptedWithWebTransport) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
+
+  constexpr quic::QuicStreamId stream_id = 1u;
+  quic::QuicStream* stream = envoy_quic_session_->GetOrCreateStream(stream_id);
+  ASSERT_NE(nullptr, stream);
+  EXPECT_TRUE(quic::test::QuicSessionPeer::IsStreamCreated(envoy_quic_session_.get(), stream_id));
+  // A QUICHE WebTransport data stream, never an Envoy codec stream.
+  EXPECT_EQ(nullptr, dynamic_cast<EnvoyQuicClientStream*>(stream));
+
+  // The watermark callbacks must skip it.
+  http_connection_->onUnderlyingConnectionAboveWriteBufferHighWatermark();
+  http_connection_->onUnderlyingConnectionBelowWriteBufferLowWatermark();
+}
+
+TEST_P(EnvoyQuicClientSessionTest, ServerInitiatedBidirectionalStreamAcceptedAfterGoAway) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
+  negotiateWebTransport();
+  ASSERT_TRUE(envoy_quic_session_->SupportsWebTransport());
+
+  EXPECT_CALL(http_connection_callbacks_, onGoAway(Http::GoAwayErrorCode::NoError));
+  envoy_quic_session_->OnHttp3GoAway(4u);
+
+  // GOAWAY only limits new requests; the server may still open streams for a live session.
+  constexpr quic::QuicStreamId stream_id = 1u;
+  EXPECT_NE(nullptr, envoy_quic_session_->GetOrCreateStream(stream_id));
+  EXPECT_TRUE(quic::test::QuicSessionPeer::IsStreamCreated(envoy_quic_session_.get(), stream_id));
+}
+
+TEST_P(EnvoyQuicClientSessionTest, ServerInitiatedBidirectionalStreamRejectsHttpHeaders) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
+  negotiateWebTransport();
+  ASSERT_TRUE(envoy_quic_session_->SupportsWebTransport());
+
+  constexpr quic::QuicStreamId stream_id = 1u;
+  ASSERT_NE(nullptr, envoy_quic_session_->GetOrCreateStream(stream_id));
+
+  // Only a WEBTRANSPORT_STREAM frame may start this stream; HEADERS is a protocol violation.
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
+  EXPECT_CALL(*quic_connection_, SendConnectionClosePacket(
+                                     quic::IETF_QUIC_PROTOCOL_VIOLATION, _,
+                                     testing::HasSubstr("server-initiated bidirectional stream")));
+
+  quiche::HttpHeaderBlock response_headers;
+  response_headers[":status"] = "200";
+  envoy_quic_session_->OnStreamFrame(quic::QuicStreamFrame(
+      stream_id, /*fin=*/false, /*offset=*/0, spdyHeaderToHttp3StreamPayload(response_headers)));
+  EXPECT_FALSE(quic_connection_->connected());
+}
+
+TEST_P(EnvoyQuicClientSessionTest, ServerInitiatedBidirectionalStreamRejectsHttpBody) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.quic_support_web_transport", "true"}});
+  negotiateWebTransport();
+  ASSERT_TRUE(envoy_quic_session_->SupportsWebTransport());
+
+  constexpr quic::QuicStreamId stream_id = 1u;
+  ASSERT_NE(nullptr, envoy_quic_session_->GetOrCreateStream(stream_id));
+
+  // A DATA frame without headers is rejected before any body is surfaced.
+  EXPECT_CALL(network_connection_callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
+  EXPECT_CALL(*quic_connection_,
+              SendConnectionClosePacket(quic::QUIC_HTTP_INVALID_FRAME_SEQUENCE_ON_SPDY_STREAM, _,
+                                        "Unexpected DATA frame received."));
+
+  envoy_quic_session_->OnStreamFrame(quic::QuicStreamFrame(
+      stream_id, /*fin=*/false, /*offset=*/0, bodyToHttp3StreamPayload("not webtransport")));
+  EXPECT_FALSE(quic_connection_->connected());
 }
 #endif
 

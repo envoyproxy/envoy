@@ -91,7 +91,6 @@ envoy_cc_library(
     hdrs = ["stream_id_provider_impl.h"],
     deps = [
         "//envoy/stream_info:stream_id_provider_interface",
-        "//source/common/common:utility_lib",
     ],
 )
 

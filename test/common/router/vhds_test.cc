@@ -1378,6 +1378,27 @@ TEST_F(VhdsTest, WaitForWarmOnInitFalseWildcardWakesMatchedAndFallsThroughUnmatc
   EXPECT_OK(setup.callbacks->onConfigUpdate(missing_decoded.refvec_, {}, "2"));
 }
 
+TEST_F(VhdsTest, WaitForWarmOnInitFalseWildcardHostIsNotLatchedOrSubscribed) {
+  auto setup = makeWaitForWarmOnInitFalseReceiver();
+
+  // "my_route/*" would subscribe to every virtual host of the route configuration.
+  EXPECT_CALL(*setup.subscription, requestOnDemandUpdate(_)).Times(0);
+  testing::MockFunction<void(bool)> cb_fn;
+  auto cb = std::make_shared<Http::RouteConfigUpdatedCallback>(cb_fn.AsStdFunction());
+  EXPECT_CALL(cb_fn, Call(false));
+  NiceMock<Event::MockDispatcher> worker_dispatcher;
+  setup.receiver->requestVirtualHostsUpdate("*", worker_dispatcher, cb);
+  ::testing::Mock::VerifyAndClearExpectations(&cb_fn);
+
+  // The initial wildcard response neither answers it again nor subscribes to the glob.
+  EXPECT_CALL(cb_fn, Call(_)).Times(0);
+  const auto initial_added =
+      buildAddedResources({buildVirtualHost("vhost_exact", "exact.example.com")});
+  const auto initial_decoded =
+      TestUtility::decodeResources<envoy::config::route::v3::VirtualHost>(initial_added);
+  EXPECT_OK(setup.callbacks->onConfigUpdate(initial_decoded.refvec_, {}, "1"));
+}
+
 TEST_F(VhdsTest, WaitForWarmOnInitFalseEmptyInitialResponseFallsThroughToOnDemand) {
   auto setup = makeWaitForWarmOnInitFalseReceiver();
 

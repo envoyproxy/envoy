@@ -6,6 +6,7 @@
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/upstream/cluster_manager.h"
 #include "test/mocks/upstream/cluster_priority_set.h"
+#include "test/mocks/upstream/host.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/test_runtime.h"
 #include "test/test_common/thread_factory_for_test.h"
@@ -46,11 +47,18 @@ TEST(ShareProviderManagerTest, ShareProviderManagerTest) {
 
   const auto* mock_local_cluster = cm.active_clusters_.at("local_cluster").get();
 
-  EXPECT_CALL(*mock_local_cluster, prioritySet()).WillOnce(ReturnRef(priority_set));
+  // The share is computed from the hosts in the priority set. The membership_total gauge is never
+  // set here, so this also covers a stats matcher that drops it.
+  auto set_hosts = [&priority_set](size_t num) {
+    priority_set.getMockHostSet(0)->hosts_.assign(num,
+                                                  std::make_shared<NiceMock<Upstream::MockHost>>());
+  };
+
+  EXPECT_CALL(*mock_local_cluster, prioritySet()).WillRepeatedly(ReturnRef(priority_set));
   EXPECT_CALL(priority_set, addMemberUpdateCb(_));
 
-  // Set the membership total to 2.
-  mock_local_cluster->info_->endpoint_stats_.membership_total_.set(2);
+  // Set the number of hosts to 2.
+  set_hosts(2);
 
   ShareProviderManagerSharedPtr share_provider_manager =
       ShareProviderManager::singleton(dispatcher, cm, manager);
@@ -64,8 +72,8 @@ TEST(ShareProviderManagerTest, ShareProviderManagerTest) {
   EXPECT_EQ(2, provider->tokensPerFill(4));
   EXPECT_EQ(4, provider->tokensPerFill(8));
 
-  // Set the membership total to 4.
-  mock_local_cluster->info_->endpoint_stats_.membership_total_.set(4);
+  // Set the number of hosts to 4.
+  set_hosts(4);
   priority_set.runUpdateCallbacks(0, {}, {});
 
   EXPECT_EQ(1, provider->tokensPerFill(1)); // At least 1 token per fill.
@@ -73,8 +81,8 @@ TEST(ShareProviderManagerTest, ShareProviderManagerTest) {
   EXPECT_EQ(2, provider->tokensPerFill(8));
   EXPECT_EQ(4, provider->tokensPerFill(16));
 
-  // Set the membership total to 0.
-  mock_local_cluster->info_->endpoint_stats_.membership_total_.set(0);
+  // Set the number of hosts to 0.
+  set_hosts(0);
   priority_set.runUpdateCallbacks(0, {}, {});
 
   EXPECT_EQ(1, provider->tokensPerFill(1)); // At least 1 token per fill.
@@ -82,8 +90,8 @@ TEST(ShareProviderManagerTest, ShareProviderManagerTest) {
   EXPECT_EQ(4, provider->tokensPerFill(4));
   EXPECT_EQ(8, provider->tokensPerFill(8));
 
-  // Set the membership total to 1.
-  mock_local_cluster->info_->endpoint_stats_.membership_total_.set(1);
+  // Set the number of hosts to 1.
+  set_hosts(1);
   priority_set.runUpdateCallbacks(0, {}, {});
 
   EXPECT_EQ(1, provider->tokensPerFill(1)); // At least 1 token per fill.
@@ -98,8 +106,8 @@ TEST(ShareProviderManagerTest, ShareProviderManagerTest) {
   // have longer life cycle than the limiter.
   share_provider_manager.reset();
 
-  // Set the membership total to 4 again.
-  mock_local_cluster->info_->endpoint_stats_.membership_total_.set(4);
+  // Set the number of hosts to 4 again.
+  set_hosts(4);
   priority_set.runUpdateCallbacks(0, {}, {});
 
   // The provider should still work but the value should not change.

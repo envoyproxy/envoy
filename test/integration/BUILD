@@ -673,8 +673,13 @@ envoy_sh_test(
     data = [
         "test_utility.sh",
         "//test/config/integration:server_config_files",
+        "//test/config/integration/certs",
         "//tools/socket_passing",
     ],
+    env = select({
+        "//bazel:disable_http3": {},
+        "//conditions:default": {"ENVOY_HTTP3": "1"},
+    }),
     # Hot restart does not apply on Windows, skipping
     tags = ["skip_on_windows"],
 )
@@ -948,6 +953,7 @@ envoy_cc_test(
     deps = [
         ":http_protocol_integration_lib",
         ":socket_interface_swap_lib",
+        "//envoy/server:filter_config_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/http:header_map_lib",
         "//source/extensions/filters/http/buffer:config",
@@ -969,6 +975,7 @@ envoy_cc_test(
         "//test/mocks/upstream:retry_priority_factory_mocks",
         "//test/mocks/upstream:retry_priority_mocks",
         "//test/test_common:logging_lib",
+        "//test/test_common:registry_lib",
         "//test/test_common:status_utility_lib",
         "//test/test_common:utility_lib",
         "@abseil-cpp//absl/synchronization",
@@ -1879,6 +1886,7 @@ envoy_cc_test_library(
         "//source/common/listener_manager:connection_handler_lib",
         "//source/common/network:connection_balancer_lib",
         "//source/common/network:filter_lib",
+        "//source/common/network:hot_restart_drain_tracker_lib",
         "//source/common/network:listen_socket_lib",
         "//source/common/network:socket_option_factory_lib",
         "//source/common/network:udp_packet_writer_handler_lib",

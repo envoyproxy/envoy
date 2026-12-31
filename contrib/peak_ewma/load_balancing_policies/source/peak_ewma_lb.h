@@ -68,7 +68,8 @@ size_t maxSamplesPerHost(const Config& config);
  */
 class PeakEwmaHostDataAttacher {
 public:
-  PeakEwmaHostDataAttacher(const Upstream::PrioritySet& priority_set, size_t max_samples);
+  PeakEwmaHostDataAttacher(const Upstream::PrioritySet& priority_set, size_t max_samples,
+                           TimeSource& time_source);
 
   void initialize();
 
@@ -77,19 +78,20 @@ private:
 
   const Upstream::PrioritySet& priority_set_;
   const size_t max_samples_;
+  TimeSource& time_source_;
   ::Envoy::Common::CallbackHandlePtr priority_update_cb_;
 };
 
 /**
  * Peak EWMA Load Balancer Implementation.
  *
- * Uses host-attached atomic ring buffers for RTT sample storage. Worker threads
- * record RTT samples directly into host objects. Each worker's chooseHost() processes
- * these samples to update EWMA values. Load balancing uses Power of Two Choices
- * algorithm with latency-aware cost function.
+ * Uses host-attached atomic ring buffers for RTT sample storage. Envoy records an RTT sample
+ * into the host for each attempt of an upstream HTTP request that gets final response headers.
+ * Each worker's chooseHost() processes these samples to update EWMA values. Load balancing uses
+ * Power of Two Choices algorithm with latency-aware cost function.
  *
  * Architecture:
- * - HTTP filter records RTT samples in host-attached ring buffers (lock-free)
+ * - Upstream request results record RTT samples in host-attached ring buffers (lock-free)
  * - Aggregation happens lazily inline in chooseHost() when the interval elapses
  * - P2C selection uses current EWMA + active requests for cost calculation
  */

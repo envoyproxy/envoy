@@ -52,6 +52,7 @@ envoy_cc_library(
         "//source/common/network:address_lib",
         "//source/common/network:connection_balancer_lib",
         "//source/common/network:filter_matcher_lib",
+        "//source/common/network:hot_restart_drain_tracker_lib",
         "//source/common/network:listen_socket_lib",
         "//source/common/network:listener_lib",
         "//source/common/network:resolver_lib",

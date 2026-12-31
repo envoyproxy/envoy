@@ -370,6 +370,9 @@ void AsyncStreamImpl::streamError(Status::GrpcStatus grpc_status, const std::str
 
 void AsyncStreamImpl::notifyRemoteClose(Grpc::Status::GrpcStatus status,
                                         const std::string& message) {
+  // Unregister watermark callbacks before notifying the owner, which may destroy itself and its
+  // watermark callbacks inside onRemoteClose().
+  removeWatermarkCallbacks();
   if (!span_finished_) {
     current_span_->setTag(Tracing::Tags::get().GrpcStatusCode, std::to_string(status));
     if (status != Grpc::Status::WellKnownGrpcStatus::Ok) {
@@ -424,12 +427,7 @@ void AsyncStreamImpl::cleanup() {
   callbacks_.reset();
 
   // Unsubscribe the side stream watermark callbacks, if hasn't done so.
-  if (options_.sidestream_watermark_callbacks != nullptr) {
-    if (stream_ != nullptr) {
-      stream_->removeWatermarkCallbacks();
-    }
-    options_.sidestream_watermark_callbacks = nullptr;
-  }
+  removeWatermarkCallbacks();
 
   if (!http_reset_) {
     http_reset_ = true;
@@ -457,10 +455,7 @@ void AsyncStreamImpl::waitForRemoteCloseAndDelete() {
     // drop the reference to avoid use-after-free.
     callbacks_.reset();
 
-    if (options_.sidestream_watermark_callbacks != nullptr) {
-      stream_->removeWatermarkCallbacks();
-      options_.sidestream_watermark_callbacks = nullptr;
-    }
+    removeWatermarkCallbacks();
     remote_close_timer_ = dispatcher_->createTimer([this] {
       waiting_to_delete_on_remote_close_ = false;
       cleanup();
@@ -516,10 +511,7 @@ void AsyncRequestImpl::detach() {
   // and it's possible that become a dangling reference for long time async request.
   // This require further PR to resolve.
 
-  if (options_.sidestream_watermark_callbacks != nullptr) {
-    stream_->removeWatermarkCallbacks();
-    options_.sidestream_watermark_callbacks = nullptr;
-  }
+  removeWatermarkCallbacks();
   options_.parent_span_ = nullptr;
   options_.parent_context.stream_info = nullptr;
 

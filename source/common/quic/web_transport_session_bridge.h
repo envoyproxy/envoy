@@ -172,6 +172,14 @@ public:
   static void installBridge(Http::WebTransportSession& downstream_session,
                             Http::WebTransportSession& upstream_session);
 
+  /**
+   * Installs a visitor on an upstream session that has no downstream WebTransport session to bridge
+   * to (e.g. an HTTP/1 or HTTP/2 downstream). Every stream the server opens, including ones already
+   * queued, is accepted and refused with STOP_SENDING (and a reset, for bidirectional streams). A
+   * no-op if the session has no underlying WebTransport session.
+   */
+  static void installRejectingVisitor(Http::WebTransportSession& session);
+
   webtransport::Session* localSession() const {
     return is_downstream_ ? session_state_->downstreamSession() : session_state_->upstreamSession();
   }
@@ -181,6 +189,9 @@ public:
 
 private:
   void bridgeIncomingStream(webtransport::Stream* local_stream, webtransport::Stream* peer_stream);
+
+  // Whether both sessions are alive and this one has not closed, i.e. forwarding is safe.
+  bool canForward() const;
 
   // Clears this bridge's own side of the shared state, so the peer bridge stops forwarding to this
   // session. Called both when the session closes (OnSessionClosed) and when it is destroyed (the
