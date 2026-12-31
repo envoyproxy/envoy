@@ -285,6 +285,10 @@ RUNTIME_GUARD(envoy_reloadable_features_sanitize_html_stats_names);
 RUNTIME_GUARD(envoy_reloadable_features_sanitize_upstream_stream_duration_header);
 RUNTIME_GUARD(envoy_reloadable_features_scope_upstream_tls_session_cache_by_sni);
 RUNTIME_GUARD(envoy_reloadable_features_shadow_policy_inherit_dynamic_metadata);
+// Skip firing PrioritySetImpl member update callbacks when batchHostUpdate() performs no
+// per-priority host updates. Disable to restore unconditional end-of-batch callbacks (for
+// example, connection draining on unchanged EDS pushes with close_connections_on_host_set_change).
+RUNTIME_GUARD(envoy_reloadable_features_skip_empty_batch_host_update_callbacks);
 RUNTIME_GUARD(envoy_reloadable_features_skip_partition_original_dst_hosts);
 RUNTIME_GUARD(envoy_reloadable_features_spiffe_validator_disable_resumption_for_dynamic_trust);
 RUNTIME_GUARD(envoy_reloadable_features_spiffe_validator_reject_empty_trust_bundle);

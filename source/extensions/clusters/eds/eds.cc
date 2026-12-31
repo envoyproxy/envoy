@@ -465,7 +465,7 @@ void EdsClusterImpl::update(
   });
 
   const envoy::config::endpoint::v3::ClusterLoadAssignment* used_load_assignment;
-  if (!cla_leds_configs.empty() || eds_resources_cache_.has_value()) {
+  if (!cla_leds_configs.empty()) {
     cluster_load_assignment_ =
         ArenaWrappedProto<envoy::config::endpoint::v3::ClusterLoadAssignment>(
             cluster_load_assignment);
