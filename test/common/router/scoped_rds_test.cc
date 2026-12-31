@@ -18,17 +18,20 @@
 #include "source/common/config/api_version.h"
 #include "source/common/config/config_provider_impl.h"
 #include "source/common/config/null_grpc_mux_impl.h"
+#include "source/common/init/target_impl.h"
 #include "source/common/protobuf/message_validator_impl.h"
 #include "source/common/router/route_provider_manager.h"
 #include "source/common/router/scoped_rds.h"
 #include "source/common/router/static_route_provider_impl.h"
 
+#include "test/extensions/filters/http/common/empty_http_filter_config.h"
 #include "test/mocks/config/mocks.h"
 #include "test/mocks/matcher/mocks.h"
 #include "test/mocks/protobuf/mocks.h"
 #include "test/mocks/router/mocks.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stream_info/mocks.h"
+#include "test/test_common/registry.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
@@ -2752,6 +2755,126 @@ TEST_F(ScopedRdsTest, OnDemandMissingRouteConfigIsAnsweredAfterTheGuardIsTurnedO
   request();
   EXPECT_THAT(results, testing::ElementsAre(Envoy::Config::OnDemandDiscoveryStatus::Missing,
                                             Envoy::Config::OnDemandDiscoveryStatus::Missing));
+}
+
+// A route filter config that keeps the route table using it warming until markAllReady().
+class WarmingRouteFilterConfig : public Extensions::HttpFilters::Common::EmptyHttpFilterConfig {
+public:
+  struct EmptyRouteSpecificFilterConfig : public RouteSpecificFilterConfig {};
+
+  WarmingRouteFilterConfig() : EmptyHttpFilterConfig("srds.test.warming_filter") {}
+
+  absl::StatusOr<Http::FilterFactoryCb>
+  createFilter(const std::string&, Server::Configuration::FactoryContext&) override {
+    PANIC("not implemented");
+  }
+  ProtobufTypes::MessagePtr createEmptyRouteConfigProto() override {
+    return std::make_unique<Protobuf::Timestamp>();
+  }
+  ProtobufTypes::MessagePtr createEmptyConfigProto() override {
+    return std::make_unique<Protobuf::Timestamp>();
+  }
+  std::set<std::string> configTypes() override { return {"google.protobuf.Timestamp"}; }
+  absl::StatusOr<RouteSpecificFilterConfigConstSharedPtr>
+  createHttpFilterRouteConfig(const Protobuf::Message&,
+                              Server::Configuration::ServerFactoryContext&,
+                              Server::Configuration::ExtraFactoryContext& extra_context) override {
+    if (extra_context.init_manager.has_value()) {
+      targets_.push_back(std::make_unique<Init::TargetImpl>("srds_test_warming_filter", []() {}));
+      extra_context.init_manager->add(*targets_.back());
+    }
+    return std::make_shared<EmptyRouteSpecificFilterConfig>();
+  }
+
+  void markAllReady() {
+    for (auto& target : targets_) {
+      target->ready();
+    }
+  }
+
+private:
+  std::vector<std::unique_ptr<Init::TargetImpl>> targets_;
+};
+
+constexpr absl::string_view warming_route_config_tmpl = R"EOF(
+      name: {}
+      virtual_hosts:
+      - name: test
+        domains: ["*"]
+        typed_per_filter_config:
+          srds.test.warming_filter:
+            "@type": type.googleapis.com/google.protobuf.Timestamp
+            value: "1970-01-01T00:00:01Z"
+)EOF";
+
+// A table removed while it warms did arrive, so it is unloaded and the warm-up does not publish it.
+TEST_F(ScopedRdsTest, OnDemandRouteConfigRemovedWhileWarmingIsUnloaded) {
+  WarmingRouteFilterConfig warming_filter_factory;
+  Registry::InjectFactory<Server::Configuration::NamedHttpFilterConfigFactory> registered_factory(
+      warming_filter_factory);
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.srds_missing_route_config_cache", "true"}});
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  srdsUpdateWithYaml({"name: foo_scope\nroute_configuration_name: foo_routes\non_demand: true\n"
+                      "key:\n  fragments:\n    - string_key: x-foo-key\n"},
+                     "1");
+  ON_CALL(event_dispatcher_, post(_)).WillByDefault([](Event::PostCb cb) { cb(); });
+  std::vector<Envoy::Config::OnDemandDiscoveryStatus> results;
+  const auto scope_key = [&]() {
+    return scope_key_builder_->computeScopeKey(
+        TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
+  };
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      scope_key(), event_dispatcher_,
+      [&results](Envoy::Config::OnDemandDiscoveryStatus status) { results.push_back(status); });
+  pushRdsConfig({"foo_routes"}, "1", warming_route_config_tmpl);
+  EXPECT_TRUE(results.empty());
+
+  Protobuf::RepeatedPtrField<std::string> removed;
+  *removed.Add() = "foo_routes";
+  EXPECT_OK(rds_subscription_by_name_["foo_routes"]->onConfigUpdate({}, removed, "2"));
+  EXPECT_THAT(results, testing::ElementsAre(Envoy::Config::OnDemandDiscoveryStatus::Missing));
+  EXPECT_EQ(0UL, active_scopes_.value());
+
+  warming_filter_factory.markAllReady();
+  server_factory_context_.dispatcher_.clearDeferredDeleteList();
+  EXPECT_THAT(getScopedRdsProvider()->config<ScopedConfigImpl>()->getRouteConfig(scope_key()),
+              IsNull());
+}
+
+// A table still warming on a subscription another scope holds will be published, so a request waits
+// for it instead of being told it is missing.
+TEST_F(ScopedRdsTest, OnDemandRequestWaitsForWarmingRouteConfigDespiteRemoval) {
+  WarmingRouteFilterConfig warming_filter_factory;
+  Registry::InjectFactory<Server::Configuration::NamedHttpFilterConfigFactory> registered_factory(
+      warming_filter_factory);
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  srdsUpdateWithYaml({"name: eager_scope\nroute_configuration_name: foo_routes\n"
+                      "key:\n  fragments:\n    - string_key: x-bar-key\n",
+                      "name: foo_scope\nroute_configuration_name: foo_routes\non_demand: true\n"
+                      "key:\n  fragments:\n    - string_key: x-foo-key\n"},
+                     "1");
+  ON_CALL(event_dispatcher_, post(_)).WillByDefault([](Event::PostCb cb) { cb(); });
+  std::vector<Envoy::Config::OnDemandDiscoveryStatus> results;
+  pushRdsConfig({"foo_routes"}, "1", warming_route_config_tmpl);
+  Protobuf::RepeatedPtrField<std::string> removed;
+  *removed.Add() = "foo_routes";
+  EXPECT_OK(rds_subscription_by_name_["foo_routes"]->onConfigUpdate({}, removed, "2"));
+
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      scope_key_builder_->computeScopeKey(
+          TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}),
+      event_dispatcher_,
+      [&results](Envoy::Config::OnDemandDiscoveryStatus status) { results.push_back(status); });
+  EXPECT_TRUE(results.empty());
+
+  warming_filter_factory.markAllReady();
+  EXPECT_THAT(results, testing::ElementsAre(Envoy::Config::OnDemandDiscoveryStatus::Available));
 }
 
 // With the guard off, an eager scope sharing the table still holds the subscription after the

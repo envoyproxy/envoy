@@ -167,7 +167,9 @@ private:
     // Runs all the callback from worker thread to continue filter chain.
     void runOnDemandUpdateCallback(Envoy::Config::OnDemandDiscoveryStatus status);
 
-    // Whether a route table the server reports as missing is remembered.
+    // Whether an on-demand scope keeps the subscription to a route table that the server reports as
+    // missing before it ever arrived. A removal the subscription has seen answers requests either
+    // way.
     static bool cacheMissingRouteConfig();
 
     // Drops any queued callbacks without invoking them. Used when the owning
@@ -185,11 +187,13 @@ private:
     // If route provider has not been initialized, initialize it.
     void maybeInitRdsConfigProvider();
 
-    // Returns an on-demand scope whose route configuration the server removed
-    // to the state it had before the first request: the RDS provider (and with
-    // it the subscription, once no other scope shares it) is dropped and the
-    // scope's route configuration is cleared, so that the next matching request
-    // fetches it again. A no-op for eager scopes.
+    // Handles the server removing an on-demand scope's route configuration. The
+    // scope goes back to the state it had before the first request: the RDS
+    // provider (and with it the subscription, once no other scope shares it) is
+    // dropped and the scope's route configuration is cleared. A later request
+    // fetches it again, unless the subscription is still held, in which case it
+    // is told the table is missing. With cacheMissingRouteConfig(), a table that
+    // never arrived keeps the provider instead. A no-op for eager scopes.
     void onRouteConfigRemoved();
 
     // Initialize route provider and register for rds update.

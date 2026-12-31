@@ -620,12 +620,23 @@ TEST_F(RdsWarmingTest, RemovedByServerFollowsDeltaUpdates) {
   EXPECT_TRUE(callbacks->onConfigUpdate({}, removed, "2").ok());
   EXPECT_TRUE(subscription().removedByServer());
 
+  // A rejected add is not an answer.
+  const auto rejected = TestUtility::decodeResources<envoy::config::route::v3::RouteConfiguration>(
+      TestUtility::parseYaml<envoy::service::discovery::v3::DiscoveryResponse>(R"EOF(
+version_info: "3"
+resources:
+  - "@type": type.googleapis.com/envoy.config.route.v3.RouteConfiguration
+    name: other_route
+)EOF"));
+  EXPECT_FALSE(callbacks->onConfigUpdate(rejected.refvec_, {}, "3").ok());
+  EXPECT_TRUE(subscription().removedByServer());
+
   const auto decoded_resources =
       TestUtility::decodeResources<envoy::config::route::v3::RouteConfiguration>(
           TestUtility::parseYaml<envoy::service::discovery::v3::DiscoveryResponse>(
-              routeConfig("3", "foo")));
+              routeConfig("4", "foo")));
   init_watcher_.expectReady();
-  EXPECT_TRUE(callbacks->onConfigUpdate(decoded_resources.refvec_, {}, "3").ok());
+  EXPECT_TRUE(callbacks->onConfigUpdate(decoded_resources.refvec_, {}, "4").ok());
   EXPECT_FALSE(subscription().removedByServer());
 }
 

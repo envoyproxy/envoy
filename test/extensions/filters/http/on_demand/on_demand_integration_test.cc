@@ -447,13 +447,32 @@ key:
 INSTANTIATE_TEST_SUITE_P(IpVersionsAndGrpcTypes, OnDemandScopedRdsMissingRouteTableIntegrationTest,
                          DELTA_SOTW_GRPC_CLIENT_INTEGRATION_PARAMS);
 
-// A request waiting for a route table that does not exist gets a 404.
-TEST_P(OnDemandScopedRdsMissingRouteTableIntegrationTest, MissingRouteTableReplies404) {
+// An eager scope sharing the missing table holds the subscription, so the server is not asked again
+// and a later request is answered at once.
+TEST_P(OnDemandScopedRdsMissingRouteTableIntegrationTest, SharedMissingRouteTableReplies404) {
   initializeWithDeltaRds();
 
-  auto response = request();
+  // Added after startup, which would otherwise wait for the eager scope's table.
+  const std::string lazy_scope = R"EOF(
+name: foo_scope1
+route_configuration_name: foo_route1
+on_demand: true
+key:
+  fragments:
+    - string_key: foo
+)EOF";
+  const std::string eager_scope = R"EOF(
+name: foo_scope2
+route_configuration_name: foo_route1
+key:
+  fragments:
+    - string_key: bar
+)EOF";
+  sendSrdsResponse({lazy_scope, eager_scope}, {eager_scope}, {}, "2");
   answerRouteTableMissing();
+  test_server_->waitForCounter("http.config_test.rds.foo_route1.update_success", Ge(1));
 
+  auto response = request();
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_EQ("404", response->headers().getStatusValue());
   cleanupUpstreamAndDownstream();

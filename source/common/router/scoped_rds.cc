@@ -314,15 +314,17 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::onRouteConfigRem
   if (!on_demand_ || route_provider_ == nullptr) {
     return;
   }
-  ENVOY_LOG(debug, "Scope {}: on-demand route configuration removed, unloading", scope_name_);
   // A table that never arrived doesn't exist. Keeping the subscription, and so the interest in the
   // table, gets it pushed if it is created later. A table that is warming did arrive, so it is
   // unloaded like a published one, which keeps the warm-up from publishing it.
   if (cacheMissingRouteConfig() && routeConfig()->name().empty() &&
       !route_provider_->subscription().routeConfigUpdate()->configWarming()) {
+    ENVOY_LOG(debug, "Scope {}: on-demand route configuration missing, keeping the subscription",
+              scope_name_);
     runOnDemandUpdateCallback(Envoy::Config::OnDemandDiscoveryStatus::Missing);
     return;
   }
+  ENVOY_LOG(debug, "Scope {}: on-demand route configuration removed, unloading", scope_name_);
   // Requests paused on the scope are not stranded: they are told that the table is missing.
   std::vector<Http::RouteConfigUpdatedCallback> pending;
   pending.swap(on_demand_update_callbacks_);
@@ -790,7 +792,7 @@ void ScopedRdsConfigSubscription::onDemandRdsUpdate(
           return;
         }
         // On demand initialization inside main thread.
-        provider_iter->second->addOnDemandUpdateCallback(thread_local_updated_callback);
+        provider_iter->second->addOnDemandUpdateCallback(std::move(thread_local_updated_callback));
       });
 }
 
