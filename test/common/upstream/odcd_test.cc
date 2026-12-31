@@ -356,6 +356,27 @@ TEST_F(ODCDTest, TestKnownMissingClusterAnsweredImmediately) {
   EXPECT_EQ(callback_call_count_, 2);
 }
 
+TEST_F(ODCDTest, TestGlobClusterNameAnsweredMissingWithoutDiscovery) {
+  EXPECT_CALL(*odcds_, updateOnDemand(_)).Times(0);
+  for (const std::string name : {"ns/*", "/*"}) {
+    auto cb = createCallback(ClusterDiscoveryStatus::Missing);
+    auto handle = odcds_handle_->requestOnDemandClusterDiscovery(name, std::move(cb), timeout_);
+    // Nothing is left pending: a later expiry invokes nothing.
+    cluster_manager_->notifyExpiredDiscovery(name);
+  }
+  EXPECT_EQ(callback_call_count_, 2);
+}
+
+TEST_F(ODCDTest, TestGlobClusterNameRequestedWithPrefixGlobDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.restart_features.xds_prefix_glob_subscription", "false"}});
+
+  auto cb = createCallback();
+  EXPECT_CALL(*odcds_, updateOnDemand("ns/*"));
+  auto handle = odcds_handle_->requestOnDemandClusterDiscovery("ns/*", std::move(cb), timeout_);
+  EXPECT_EQ(callback_call_count_, 0);
+}
+
 // Check that a source that doesn't know the cluster to be missing is asked as before, and the
 // discovery answer still reaches the callback.
 TEST_F(ODCDTest, TestNotKnownMissingClusterStartsDiscovery) {
