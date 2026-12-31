@@ -1,6 +1,4 @@
-#include <algorithm>
 #include <atomic>
-#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
@@ -147,11 +145,9 @@ TEST_F(StoreSnapshotTest, ScopeSnapshotHoldsAcceptedStats) {
   EXPECT_THAT(TestUtil::histograms(store_), IsEmpty());
 }
 
-// Iterating a `RangeView` yields references, never owning pointers, and satisfies forward-iterator
-// requirements for standard algorithms such as `std::find_if`.
+// Iterating a `RangeView` yields references, never owning pointers.
 static_assert(
-    std::is_same_v<decltype(*std::declval<RangeView<Counter>::Iterator>()), const Counter&>);
-static_assert(std::forward_iterator<RangeView<Counter>::Iterator>);
+    std::is_same_v<decltype(*std::declval<RangeView<Counter>>().begin()), const Counter&>);
 
 // A `RangeView` presents the stats of a vector of references in place, taking no references of its
 // own.
@@ -168,25 +164,12 @@ TEST_F(StoreSnapshotTest, RangeViewPresentsStatsInPlace) {
   EXPECT_EQ(2, view.size());
   EXPECT_EQ(counters[0].get(), &view.front());
   EXPECT_EQ(counters[1].get(), &view[1]);
-  EXPECT_EQ(counters[0]->name(), view.begin()->name());
 
   std::vector<const Counter*> visited;
   for (const Counter& counter : view) {
     visited.push_back(&counter);
   }
   EXPECT_THAT(visited, ElementsAre(counters[0].get(), counters[1].get()));
-
-  const std::string target_name = counters[1]->name();
-  const auto found = std::find_if(view.begin(), view.end(), [&target_name](const Counter& c) {
-    return c.name() == target_name;
-  });
-  ASSERT_NE(view.end(), found);
-  EXPECT_EQ(counters[1].get(), &*found);
-
-  RangeView<Counter>::Iterator iter = view.begin();
-  EXPECT_EQ(counters[0].get(), &*iter++);
-  EXPECT_EQ(counters[1].get(), &*iter);
-  EXPECT_EQ(2, std::distance(view.begin(), view.end()));
 
   EXPECT_TRUE(RangeView<Counter>().empty());
   EXPECT_EQ(RangeView<Counter>().begin(), RangeView<Counter>().end());

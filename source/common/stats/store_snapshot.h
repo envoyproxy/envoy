@@ -2,7 +2,6 @@
 
 #include <cstddef>
 #include <functional>
-#include <iterator>
 #include <vector>
 
 #include "envoy/stats/histogram.h"
@@ -27,34 +26,16 @@ namespace Stats {
  */
 template <class StatType> class RangeView {
 public:
+  // Supports only what a range-based `for` loop needs.
   class Iterator {
   public:
-    // NOLINTNEXTLINE(readability-identifier-naming)
-    using iterator_category = std::forward_iterator_tag;
-    // NOLINTNEXTLINE(readability-identifier-naming)
-    using value_type = StatType;
-    // NOLINTNEXTLINE(readability-identifier-naming)
-    using difference_type = std::ptrdiff_t;
-    // NOLINTNEXTLINE(readability-identifier-naming)
-    using pointer = const StatType*;
-    // NOLINTNEXTLINE(readability-identifier-naming)
-    using reference = const StatType&;
-
-    Iterator() = default;
-
-    reference operator*() const {
-      ASSERT(stat_ != nullptr && *stat_ != nullptr);
+    const StatType& operator*() const {
+      ASSERT(*stat_ != nullptr);
       return **stat_;
     }
-    pointer operator->() const { return &**this; }
     Iterator& operator++() {
       ++stat_;
       return *this;
-    }
-    Iterator operator++(int) {
-      Iterator prev = *this;
-      ++stat_;
-      return prev;
     }
     bool operator==(const Iterator& other) const { return stat_ == other.stat_; }
 #if __cplusplus < 202002L
@@ -65,7 +46,7 @@ public:
     friend class RangeView;
     explicit Iterator(const RefcountPtr<StatType>* stat) : stat_(stat) {}
 
-    const RefcountPtr<StatType>* stat_{nullptr};
+    const RefcountPtr<StatType>* stat_;
   };
 
   /**
