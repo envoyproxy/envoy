@@ -195,6 +195,36 @@ Http::FilterDataStatus McpRouterFilter::decodeData(Buffer::Instance& data, bool 
       return Http::FilterDataStatus::StopIterationNoBuffer;
     }
 
+    // Body rewriting searches the raw JSON bytes for the decoded name/URI. If the target is not in
+    // the first data chunk (for example because the JSON has \uXXXX escapes, or because the target
+    // spans chunks), the body is left unchanged, so the content-length must not be adjusted either.
+    std::string rewrite_target;
+    switch (method_) {
+    case McpMethod::ToolsCall:
+      rewrite_target = tool_name_;
+      break;
+    case McpMethod::ResourcesRead:
+    case McpMethod::ResourcesSubscribe:
+    case McpMethod::ResourcesUnsubscribe:
+      rewrite_target = resource_uri_;
+      break;
+    case McpMethod::PromptsGet:
+      rewrite_target = prompt_name_;
+      break;
+    case McpMethod::CompletionComplete:
+      rewrite_target = completion_ref_type_ == "ref/prompt" ? prompt_name_ : resource_uri_;
+      break;
+    case McpMethod::ServerResponse:
+      if (!server_response_id_.empty()) {
+        rewrite_target = absl::StrCat("\"", server_response_id_, "\"");
+      }
+      break;
+    default:
+      break;
+    }
+    body_rewrite_target_in_first_chunk_ =
+        rewrite_target.empty() || data.search(rewrite_target.data(), rewrite_target.size(), 0) >= 0;
+
     // Initialize connections based on method type.
     switch (method_) {
     case McpMethod::Initialize:
@@ -2021,7 +2051,8 @@ McpRouterFilter::createUpstreamHeaders(const McpBackendConfig& backend,
     copyRequestHeaders(*request_headers_, *headers, backend.header_forwarding);
 
     // Adjust content-length when body rewriting changes size.
-    if (needs_body_rewrite_ && request_headers_->ContentLength()) {
+    if (needs_body_rewrite_ && body_rewrite_target_in_first_chunk_ &&
+        request_headers_->ContentLength()) {
       uint64_t original_length = 0;
       if (absl::SimpleAtoi(request_headers_->getContentLengthValue(), &original_length)) {
         int64_t size_delta = 0;
