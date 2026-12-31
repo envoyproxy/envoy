@@ -1661,22 +1661,30 @@ void Context::cancelOutstandingRedisCalls() {
   // for ~Context() to call this again for handlers onDestroy()/onCloseTCP() already canceled.
   for (auto& p : redis_call_request_) {
     auto& handler = p.second;
+    // Disable the timer and mark completing_ for every handler, regardless of which branch below
+    // applies: ~Context() may not run (and erase this entry) until well after this function
+    // returns (see onDestroy()/onCloseTCP()), so an already-armed timer left enabled could still
+    // fire in that window and reach finishRedisCall() through a guest-side context that's already
+    // gone.
+    handler.timer_->disableTimer();
+    handler.completing_ = true;
     if (handler.cancel_handle_ != nullptr) {
       auto* cancel_handle = handler.cancel_handle_;
       handler.cancel_handle_ = nullptr;
       cancel_handle->cancel(Tcp::ConnectionPool::CancelPolicy::Default);
     } else if (handler.conn_data_ != nullptr) {
-      // Disable the timer, mark completing_, and null conn_data_ (moving it to a local to still
-      // close it) *before* calling close(), so that if close() synchronously re-enters onEvent(),
-      // it sees conn_data_ already null and returns immediately instead of calling
-      // deferredFailure(), which would post a completion through this Context while it's mid-
-      // destruction.
-      handler.timer_->disableTimer();
-      handler.completing_ = true;
+      // Null conn_data_ (moving it to a local to still close it) *before* calling close(), so
+      // that if close() synchronously re-enters onEvent(), it sees conn_data_ already null and
+      // returns immediately instead of calling deferredFailure(), which would post a completion
+      // through this Context while it's mid-destruction.
       auto conn_data = std::move(handler.conn_data_);
       conn_data->connection().close(Network::ConnectionCloseType::NoFlush);
     }
   }
+  // Nothing above delivers a result back through finishRedisCall(), so no entry needs to survive
+  // this call; drop them all rather than leaving them for onRedisCallTimeout()/onUpstreamData()
+  // etc. to find (and act on) if something still manages to reach them afterward.
+  redis_call_request_.clear();
 }
 
 Network::FilterStatus convertNetworkFilterStatus(proxy_wasm::FilterStatus status) {
@@ -2216,6 +2224,13 @@ void Context::onHttpCallFailure(uint32_t token, Http::AsyncClient::FailureReason
 void Context::finishRedisCall(
     uint32_t call_id, envoy::source::extensions::common::wasm::RedisCallResult::Status status,
     std::string response) {
+  // Mirrors the guard in redisCall(): once onDestroy()/onCloseTCP() has run, the guest-side
+  // context is gone and cancelOutstandingRedisCalls() has already cleared redis_call_request_, so
+  // there is nothing left to look up or deliver to. Bail out instead of deferring through
+  // addAfterVmCallAction below, which would just re-enter here with the same result.
+  if (destroyed_ || tcp_connection_closed_) {
+    return;
+  }
   // TODO: convert this into a function in proxy-wasm-cpp-host and use here.
   if (proxy_wasm::current_context_ != nullptr) {
     // onPoolFailure() can call back into here synchronously from redisCall() itself (e.g.

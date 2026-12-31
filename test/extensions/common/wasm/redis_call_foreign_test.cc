@@ -966,12 +966,45 @@ TEST_F(RedisCallForeignTest, StreamOnDestroyCancelsCallBeforeDeferredSuccessRuns
   captured->onUpstreamData(reply, false);
 
   stream_context->onDestroy();
-  stream_context.reset();
 
-  // Flush the posted completion: it must see alive_ == false (set by onDestroy()) and no-op,
-  // rather than delivering through the already-destroyed stream context.
+  // Flush the posted completion with stream_context still alive (not yet destructed): this is
+  // exactly the onDestroy()-to-~Context() window the fix needs to survive. It must see alive_ ==
+  // false (set by onDestroy()) and no-op, rather than delivering through the guest-side context
+  // onDestroy()'s onDelete() already erased.
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
   EXPECT_EQ(delivery_count_, 0);
+
+  stream_context.reset();
+}
+
+TEST_F(RedisCallForeignTest, StreamOnDestroyDisarmsPendingTimerBeforeContextDestruction) {
+  // Companion to the test above, but for the cancel_handle_ (pre-connect) branch of
+  // cancelOutstandingRedisCalls(): that branch used to leave handler.timer_ armed and
+  // completing_ false, unlike the conn_data_ branch. If stream_context survives past onDestroy()
+  // (not yet destructed) and the timer fires in that window, it must not reach finishRedisCall()
+  // through the already guest-torn-down context.
+  auto plugin_handle = std::make_shared<PluginHandle>(std::make_shared<WasmHandle>(wasm_), plugin_);
+  auto stream_context = std::make_unique<Context>(wasm_.get(), context_->id(), plugin_handle);
+  stream_context->onCreate();
+
+  std::string result_buffer;
+  ASSERT_EQ(callRedis(kCluster, {"GET", "mykey"}, &result_buffer, /*timeout_millis=*/1000,
+                      stream_context.get()),
+            WasmResult::Ok);
+
+  // Still pre-connect: cancelOutstandingRedisCalls() below takes the cancel_handle_ branch.
+  EXPECT_CALL(thread_local_cluster_.tcp_conn_pool_.handles_.front(), cancel(_));
+  stream_context->onDestroy();
+
+  // With stream_context still alive (not yet destructed), advance past the original timeout and
+  // run the dispatcher: the timer must have been disabled by onDestroy()'s
+  // cancelOutstandingRedisCalls(), so onRedisCallTimeout() must not fire and nothing is
+  // delivered.
+  simTime().advanceTimeAndRun(std::chrono::milliseconds(1000), *dispatcher_,
+                              Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(delivery_count_, 0);
+
+  stream_context.reset();
 }
 
 TEST_F(RedisCallForeignTest, RedisCallAfterOnDestroyIsRejected) {
