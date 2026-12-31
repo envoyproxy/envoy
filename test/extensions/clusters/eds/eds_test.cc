@@ -265,6 +265,17 @@ protected:
     socket_address->set_port_value(port);
   }
 
+  void addAdditionalAddress(const uint32_t index, const std::string& address, const uint32_t port) {
+    auto* additional_address = cluster_load_assignment_.mutable_endpoints(index)
+                                   ->mutable_lb_endpoints(0)
+                                   ->mutable_endpoint()
+                                   ->add_additional_addresses()
+                                   ->mutable_address()
+                                   ->mutable_socket_address();
+    additional_address->set_address(address);
+    additional_address->set_port_value(port);
+  }
+
   void updateEndpointHealthCheckPortAtIndex(const uint32_t index, const uint32_t port) {
     cluster_load_assignment_.mutable_endpoints(index)
         ->mutable_lb_endpoints(0)
@@ -777,6 +788,60 @@ TEST_F(EdsTest, AllowNonIpAdditionalAddresses) {
   EXPECT_EQ(hosts[0]->addressListOrNull()->size(), 2);
   EXPECT_EQ((*hosts[0]->addressListOrNull())[0]->asString(), "[::1]:80");
   EXPECT_EQ((*hosts[0]->addressListOrNull())[1]->asString(), "envoy://internal_address/");
+}
+
+MATCHER_P(AddressStringIs, expected, "") { return arg->asString() == expected; }
+
+TEST_F(EdsTest, AdditionalAddressesUpdateReplacesHost) {
+  envoy::config::endpoint::v3::ClusterLoadAssignment cluster_load_assignment;
+  cluster_load_assignment.set_cluster_name("fare");
+  auto* endpoint = cluster_load_assignment.add_endpoints()->add_lb_endpoints()->mutable_endpoint();
+  endpoint->mutable_address()->mutable_socket_address()->set_address("1.2.3.4");
+  endpoint->mutable_address()->mutable_socket_address()->set_port_value(80);
+  initialize();
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+
+  const HostSharedPtr initial_host = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts()[0];
+  ASSERT_EQ(initial_host->addressListOrNull(), nullptr);
+
+  auto* additional =
+      endpoint->add_additional_addresses()->mutable_address()->mutable_socket_address();
+  additional->set_address("::1");
+  additional->set_port_value(80);
+  HostSharedPtr first_replacement;
+  for (int i = 0; i < 2; ++i) {
+    doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+    auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_EQ(hosts.size(), 1);
+    EXPECT_NE(hosts[0], initial_host);
+    if (first_replacement == nullptr) {
+      first_replacement = hosts[0];
+    } else {
+      EXPECT_EQ(hosts[0], first_replacement);
+    }
+    EXPECT_THAT(hosts[0]->addressListOrNull(),
+                testing::Pointee(testing::ElementsAre(AddressStringIs("1.2.3.4:80"),
+                                                      AddressStringIs("[::1]:80"))));
+  }
+
+  additional->set_port_value(81);
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  {
+    auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_EQ(hosts.size(), 1);
+    EXPECT_NE(hosts[0], first_replacement);
+    EXPECT_THAT(hosts[0]->addressListOrNull(),
+                testing::Pointee(testing::ElementsAre(AddressStringIs("1.2.3.4:80"),
+                                                      AddressStringIs("[::1]:81"))));
+  }
+
+  endpoint->clear_additional_addresses();
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment);
+  {
+    auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_EQ(hosts.size(), 1);
+    EXPECT_EQ(hosts[0]->addressListOrNull(), nullptr);
+  }
 }
 
 // Verify that failure to initialize the base class results in an error not a crash.
@@ -4886,6 +4951,69 @@ TEST_F(EdsWithHealthCheckUpdateTest, EndpointUpdateHealthCheckConfig) {
     EXPECT_FALSE(hosts[2]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
     EXPECT_FALSE(hosts[3]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
   }
+}
+
+TEST_F(EdsWithHealthCheckUpdateTest, AdditionalAddressesUpdateReplacesHostAndPreservesHealth) {
+  addEndpoint(80);
+  cluster_load_assignment_.mutable_endpoints(0)
+      ->mutable_lb_endpoints(0)
+      ->mutable_endpoint()
+      ->mutable_health_check_config()
+      ->set_port_value(8000);
+  initializeCluster({81}, false);
+
+  addAdditionalAddress(0, "::1", 80);
+  HostSharedPtr first_replacement;
+  for (int i = 0; i < 2; ++i) {
+    doOnConfigUpdateVerifyNoThrow(cluster_load_assignment_);
+    auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_EQ(hosts.size(), 2);
+    if (first_replacement == nullptr) {
+      first_replacement = hosts[0];
+    } else {
+      EXPECT_EQ(hosts[0], first_replacement);
+    }
+    EXPECT_EQ(hosts[0]->healthCheckAddress()->asString(), "1.2.3.4:8000");
+    EXPECT_THAT(hosts[0]->addressListOrNull(),
+                testing::Pointee(testing::ElementsAre(AddressStringIs("1.2.3.4:80"),
+                                                      AddressStringIs("[::1]:80"))));
+    EXPECT_FALSE(hosts[0]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+  }
+
+  cluster_load_assignment_.mutable_endpoints(0)
+      ->mutable_lb_endpoints(0)
+      ->mutable_endpoint()
+      ->mutable_additional_addresses(0)
+      ->mutable_address()
+      ->mutable_socket_address()
+      ->set_port_value(81);
+  doOnConfigUpdateVerifyNoThrow(cluster_load_assignment_);
+  {
+    auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+    ASSERT_EQ(hosts.size(), 2);
+    EXPECT_NE(hosts[0], first_replacement);
+    EXPECT_THAT(hosts[0]->addressListOrNull(),
+                testing::Pointee(testing::ElementsAre(AddressStringIs("1.2.3.4:80"),
+                                                      AddressStringIs("[::1]:81"))));
+    EXPECT_FALSE(hosts[0]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+  }
+}
+
+TEST_F(EdsWithHealthCheckUpdateTest, AdditionalAddressesAndHealthCheckPortChangeKeepsOldHost) {
+  initializeCluster({80, 81}, false);
+
+  addAdditionalAddress(0, "::1", 80);
+  updateEndpointHealthCheckPortAtIndex(0, 8000);
+  auto& hosts = cluster_->prioritySet().hostSetsPerPriority()[0]->hosts();
+  ASSERT_EQ(hosts.size(), 3);
+  EXPECT_EQ(8000, hosts[0]->healthCheckAddress()->ip()->port());
+  EXPECT_THAT(hosts[0]->addressListOrNull(),
+              testing::Pointee(testing::ElementsAre(AddressStringIs("1.2.3.4:80"),
+                                                    AddressStringIs("[::1]:80"))));
+  EXPECT_TRUE(hosts[0]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+  EXPECT_EQ(80, hosts[2]->healthCheckAddress()->ip()->port());
+  EXPECT_FALSE(hosts[2]->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC));
+  EXPECT_TRUE(hosts[2]->healthFlagGet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL));
 }
 
 TEST_F(EdsWithHealthCheckUpdateTest, EndpointUpdateHealthCheckConfigWithDrainConnectionsOnRemoval) {

@@ -550,6 +550,19 @@ createUpstreamLocalAddressSelector(
   return selector_or_error.value();
 }
 
+bool addressListsEqual(const HostDescription::SharedConstAddressVector& lhs,
+                       const HostDescription::SharedConstAddressVector& rhs) {
+  if (lhs == rhs) {
+    return true;
+  }
+  if (lhs == nullptr || rhs == nullptr) {
+    return false;
+  }
+  return std::equal(lhs->begin(), lhs->end(), rhs->begin(), rhs->end(),
+                    [](const Network::Address::InstanceConstSharedPtr& a,
+                       const Network::Address::InstanceConstSharedPtr& b) { return *a == *b; });
+}
+
 } // namespace
 
 // Allow disabling ALPN checks for transport sockets. See
@@ -2747,6 +2760,8 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
   // Keep track of hosts for which active health check flag is changed.
   absl::flat_hash_set<std::string> hosts_with_active_health_check_flag_changed(
       current_priority_hosts.size());
+  // Keep track of hosts whose additional addresses changed without a health check address change.
+  absl::flat_hash_set<std::string> hosts_with_address_list_changed;
   HostVector final_hosts;
   final_hosts.reserve(new_hosts.size() + current_priority_hosts.size());
   for (const HostSharedPtr& host : new_hosts) {
@@ -2768,6 +2783,13 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
     const bool health_check_address_changed =
         (health_checker_ != nullptr && existing_host_found &&
          *existing_host->healthCheckAddress() != *host->healthCheckAddress());
+    const bool address_list_changed =
+        existing_host_found && existing_host != host &&
+        !addressListsEqual(existing_host->addressListOrNull(), host->addressListOrNull());
+    if (address_list_changed && !health_check_address_changed && health_checker_ != nullptr &&
+        !info()->drainConnectionsOnHostRemoval()) {
+      hosts_with_address_list_changed.emplace(host_address_string);
+    }
     bool locality_changed = false;
     locality_changed =
         (existing_host_found && (!LocalityEqualTo()(host->locality(), existing_host->locality())));
@@ -2787,8 +2809,9 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
         (existing_host_found && health_checker_ != nullptr &&
          host->hostnameForHealthChecks() != existing_host->hostnameForHealthChecks());
     const bool hostname_changed = endpoint_hostname_changed || health_check_hostname_changed;
-    const bool skip_inplace_host_update = health_check_address_changed || locality_changed ||
-                                          active_health_check_flag_changed || hostname_changed;
+    const bool skip_inplace_host_update = health_check_address_changed || address_list_changed ||
+                                          locality_changed || active_health_check_flag_changed ||
+                                          hostname_changed;
 
     // When there is a match and we decided to do in-place update, we potentially update the
     // host's health check flag and metadata. Afterwards, the host is pushed back into the
@@ -2915,47 +2938,51 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
   const bool dont_remove_healthy_hosts =
       health_checker_ != nullptr && !info()->drainConnectionsOnHostRemoval();
   if (!current_priority_hosts.empty() && dont_remove_healthy_hosts) {
-    std::erase_if(current_priority_hosts, [&all_new_hosts, &new_hosts_for_current_priority,
-                                           &hosts_with_updated_locality_for_current_priority,
-                                           &hosts_with_active_health_check_flag_changed,
-                                           &final_hosts, &max_host_weight](const HostSharedPtr& p) {
-      const auto address_string = addressToString(p->address());
-      // This host has already been added as a new host in the
-      // new_hosts_for_current_priority. Return false here to make sure that host
-      // reference with older locality gets cleaned up from the priority.
-      if (hosts_with_updated_locality_for_current_priority.contains(address_string)) {
-        return false;
-      }
-      if (hosts_with_active_health_check_flag_changed.contains(address_string)) {
-        return false;
-      }
+    std::erase_if(current_priority_hosts,
+                  [&all_new_hosts, &new_hosts_for_current_priority,
+                   &hosts_with_updated_locality_for_current_priority,
+                   &hosts_with_active_health_check_flag_changed, &hosts_with_address_list_changed,
+                   &final_hosts, &max_host_weight](const HostSharedPtr& p) {
+                    const auto address_string = addressToString(p->address());
+                    // This host has already been added as a new host in the
+                    // new_hosts_for_current_priority. Return false here to make sure that host
+                    // reference with older locality gets cleaned up from the priority.
+                    if (hosts_with_updated_locality_for_current_priority.contains(address_string)) {
+                      return false;
+                    }
+                    if (hosts_with_active_health_check_flag_changed.contains(address_string)) {
+                      return false;
+                    }
+                    if (hosts_with_address_list_changed.contains(address_string)) {
+                      return false;
+                    }
 
-      if (all_new_hosts.contains(address_string) &&
-          !new_hosts_for_current_priority.contains(address_string)) {
-        // If the address is being completely deleted from this priority, but is
-        // referenced from another priority, then we assume that the other
-        // priority will perform an in-place update to re-use the existing Host.
-        // We should therefore not mark it as PENDING_DYNAMIC_REMOVAL, but
-        // instead remove it immediately from this priority.
-        // Example: health check address changed and priority also changed
-        return false;
-      }
+                    if (all_new_hosts.contains(address_string) &&
+                        !new_hosts_for_current_priority.contains(address_string)) {
+                      // If the address is being completely deleted from this priority, but is
+                      // referenced from another priority, then we assume that the other
+                      // priority will perform an in-place update to re-use the existing Host.
+                      // We should therefore not mark it as PENDING_DYNAMIC_REMOVAL, but
+                      // instead remove it immediately from this priority.
+                      // Example: health check address changed and priority also changed
+                      return false;
+                    }
 
-      // PENDING_DYNAMIC_REMOVAL doesn't apply for the host with disabled active
-      // health check, the host is removed immediately from this priority.
-      if ((!(p->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC) ||
-             p->healthFlagGet(Host::HealthFlag::FAILED_EDS_HEALTH))) &&
-          !p->disableActiveHealthCheck()) {
-        if (p->weight() > max_host_weight) {
-          max_host_weight = p->weight();
-        }
+                    // PENDING_DYNAMIC_REMOVAL doesn't apply for the host with disabled active
+                    // health check, the host is removed immediately from this priority.
+                    if ((!(p->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC) ||
+                           p->healthFlagGet(Host::HealthFlag::FAILED_EDS_HEALTH))) &&
+                        !p->disableActiveHealthCheck()) {
+                      if (p->weight() > max_host_weight) {
+                        max_host_weight = p->weight();
+                      }
 
-        final_hosts.push_back(p);
-        p->healthFlagSet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
-        return true;
-      }
-      return false;
-    });
+                      final_hosts.push_back(p);
+                      p->healthFlagSet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
+                      return true;
+                    }
+                    return false;
+                  });
   }
 
   // At this point we've accounted for all the new hosts as well the hosts that previously
