@@ -1,7 +1,6 @@
 #include <atomic>
 #include <memory>
 #include <string>
-#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -15,6 +14,7 @@
 #include "test/common/stats/stat_test_utility.h"
 #include "test/test_common/thread_factory_for_test.h"
 
+#include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/notification.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -224,12 +224,12 @@ TEST_F(StoreSnapshotTest, ThreadedSnapshotsDuringScopeChurn) {
   Counter& root = store_.rootScope()->counterFromString("root");
   const uint32_t root_refs = root.use_count();
   std::atomic<bool> done{false};
-  std::atomic<uint32_t> started{0};
+  absl::BlockingCounter started(kThreads);
   std::vector<Thread::ThreadPtr> threads;
   Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
   for (uint32_t i = 0; i < kThreads; ++i) {
     threads.push_back(thread_factory.createThread([this, &done, &started]() {
-      ++started;
+      started.DecrementCount();
       do {
         const StoreSnapshot snapshot(store_, /*include_text_readouts=*/true);
         for (const Counter& counter : snapshot.counters()) {
@@ -238,9 +238,7 @@ TEST_F(StoreSnapshotTest, ThreadedSnapshotsDuringScopeChurn) {
       } while (!done);
     }));
   }
-  while (started < kThreads) {
-    std::this_thread::yield();
-  }
+  started.Wait();
   for (uint32_t i = 0; i < kRounds; ++i) {
     makeStats(store_).reset();
   }
