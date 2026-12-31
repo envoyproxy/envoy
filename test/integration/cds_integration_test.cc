@@ -290,6 +290,31 @@ TEST_P(CdsDefaultResourcesIntegrationTest, NamedClustersSubscribedAndRoutable) {
   test_server_->waitForGauge("cluster_manager.active_clusters", Eq(1));
 }
 
+TEST_P(CdsDefaultResourcesIntegrationTest, GlobCollectionDeliversClustersUnderPrefix) {
+  setDefaultResources({ClusterName1}, {"foo/*"});
+  expected_initial_cds_resources_ = {ClusterName1, "foo/*"};
+  initialize();
+
+  envoy::config::cluster::v3::Cluster foo_cluster = cluster2_;
+  foo_cluster.set_name("foo/cluster_2");
+  envoy::config::cluster::v3::Cluster bar_cluster = cluster2_;
+  bar_cluster.set_name("bar/cluster_2");
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "55",
+                                      {ClusterName1, "foo/*"}, {}, {}));
+  sendClusterDiscoveryResponse({cluster1_, foo_cluster, bar_cluster}, {foo_cluster, bar_cluster},
+                               {}, "56");
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "56",
+                                      {ClusterName1, "foo/*"}, {}, {}));
+  // The CDS server cluster, cluster_1 and foo/cluster_2, but not bar/cluster_2.
+  test_server_->waitForGauge("cluster_manager.active_clusters", Eq(3));
+  EXPECT_EQ(0, test_server_->gauge("cluster_manager.warming_clusters")->value());
+  EXPECT_EQ(3, test_server_->gauge("cluster_manager.active_clusters")->value());
+
+  sendClusterDiscoveryResponse({}, {}, {"foo/cluster_2"}, "57");
+  test_server_->waitForCounter("cluster_manager.cluster_removed", Ge(1));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Eq(2));
+}
+
 TEST_P(CdsDefaultResourcesIntegrationTest, WildcardSubscribesToAllClusters) {
   setDefaultResources({}, {"*"});
   // A lone "*" goes out in the equivalent legacy form with no names.
