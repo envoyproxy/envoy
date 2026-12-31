@@ -86,6 +86,22 @@ following are the command line options that Envoy supports.
 
   Has no effect if hot restarting is not in use.
 
+.. option:: --terminate-drained-parent
+
+  *(optional)* In conjunction with :option:`--restart-epoch`, terminates the parent instance once
+  it reports that it has drained, instead of waiting for :option:`--parent-shutdown-time-s`.
+  Drain checks use the stats flush interval with a minimum of one second. The parent must report
+  ready on two consecutive checks, so the grace window scales with ``stats_flush_interval``.
+  Asynchronous work that outlives connections, such as gRPC/OTel access-log buffers, tracer exports,
+  shadow requests and ``ext_proc`` requests, is not tracked; the grace window does not guarantee
+  that this work completes. Raw UDP listeners require
+  ``envoy.reloadable_features.udp_hot_restart_session_handoff`` to be enabled; otherwise the parent
+  keeps the shutdown timeout. ``udp_proxy`` is currently the only raw UDP listener filter that
+  reports drain readiness. See :ref:`hot restart <arch_overview_hot_restart>` for which listeners
+  support this.
+
+  Has no effect if hot restarting is not in use.
+
 .. option:: --base-id-path <path_string>
 
   *(optional)* Writes the base ID to the given path. While this option is compatible with

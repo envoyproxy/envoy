@@ -109,6 +109,7 @@ TEST_F(OptionsImplTest, AllOptions) {
       "--file-flush-interval-msec 9000 "
       "--skip-hot-restart-on-no-parent "
       "--skip-hot-restart-parent-stats "
+      "--terminate-drained-parent "
       "--drain-time-s 60 --log-format [%v] --parent-shutdown-time-s 90 "
       "--log-path "
       "/foo/bar "
@@ -129,6 +130,7 @@ TEST_F(OptionsImplTest, AllOptions) {
   EXPECT_TRUE(options->logFormatSet());
   EXPECT_TRUE(options->skipHotRestartParentStats());
   EXPECT_TRUE(options->skipHotRestartOnNoParent());
+  EXPECT_TRUE(options->terminateDrainedParent());
   EXPECT_EQ("/foo/bar", options->logPath());
   EXPECT_EQ(false, options->enableFineGrainLogging());
   EXPECT_EQ("cluster", options->serviceClusterName());
@@ -602,6 +604,7 @@ TEST_F(OptionsImplTest, SkipHotRestartDefaults) {
   std::unique_ptr<OptionsImpl> options = createOptionsImpl({"envoy", "-c", "hello"});
   EXPECT_FALSE(options->skipHotRestartOnNoParent());
   EXPECT_FALSE(options->skipHotRestartParentStats());
+  EXPECT_FALSE(options->terminateDrainedParent());
 }
 
 TEST_F(OptionsImplTest, LogStacktraceSingleEntryDefault) {

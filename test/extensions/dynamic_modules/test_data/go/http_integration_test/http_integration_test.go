@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/json"
-	"runtime"
 
 	sdk "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go"
 	_ "github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/abi"
@@ -85,10 +84,6 @@ func (f *ConfigSchedulerConfigFactory) Create(handle shared.HttpFilterConfigHand
 type ConfigSchedulerFilterFactory struct {
 	shared.EmptyHttpFilterFactory
 	sharedStatus *atomic.Bool
-}
-
-func (f *ConfigSchedulerFilterFactory) OnDestroy() {
-	runtime.GC()
 }
 
 func (f *ConfigSchedulerFilterFactory) Create(handle shared.HttpFilterHandle) shared.HttpFilter {
@@ -860,9 +855,6 @@ func (p *HttpFilterSchedulerFilter) OnStreamComplete() {
 	for i, v := range p.eventIDs {
 		assertEq(int(v), i, "event id order")
 	}
-
-	// Force the GC to release the scheduler and related C resources.
-	runtime.GC()
 }
 
 // -----------------------------------------------------------------------------
@@ -969,11 +961,6 @@ func (p *FakeExternalCacheFilter) OnResponseHeaders(headers shared.HeaderMap, en
 		})
 	}()
 	return shared.HeadersStatusStop
-}
-
-func (p *FakeExternalCacheFilter) OnStreamComplete() {
-	// Force the GC to release the scheduler and related C resources.
-	runtime.GC()
 }
 
 // -----------------------------------------------------------------------------
@@ -1300,11 +1287,6 @@ func (p *StreamingTerminalFilter) OnBelowWriteBufferLowWatermark() {
 	if p.aboveW == p.belowW {
 		p.sendLargeResponseChunk()
 	}
-}
-
-func (p *StreamingTerminalFilter) OnStreamComplete() {
-	// Force the GC to release the scheduler and related C resources.
-	runtime.GC()
 }
 
 // -----------------------------------------------------------------------------

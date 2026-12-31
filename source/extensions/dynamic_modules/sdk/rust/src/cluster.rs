@@ -588,6 +588,8 @@ pub trait EnvoyCluster: Send + Sync {
   ///
   /// Returns the host pointers if all hosts were added successfully, or `None` if any host failed
   /// or `addresses` and `weights` have different lengths.
+  /// Also returns `None` if `priority` is above 0 and this is the local cluster, which
+  /// `local_cluster_name` names in the bootstrap.
   fn add_hosts_to_priority(
     &self,
     priority: u32,
@@ -605,6 +607,8 @@ pub trait EnvoyCluster: Send + Sync {
   ///
   /// Returns the host pointers on success, or `None` if any host failed or the per-host slice
   /// lengths are inconsistent.
+  /// Also returns `None` if `priority` is above 0 and this is the local cluster, which
+  /// `local_cluster_name` names in the bootstrap.
   fn add_hosts_with_locality_to_priority(
     &self,
     priority: u32,
@@ -621,6 +625,11 @@ pub trait EnvoyCluster: Send + Sync {
   /// available to upstream features such as automatic SNI and SAN validation. An empty hostname
   /// uses the same synthesized hostname as [`EnvoyCluster::add_hosts_with_locality_to_priority`].
   /// `hostnames` must have the same length as `addresses`.
+  ///
+  /// Returns the host pointers on success, or `None` if any host failed or the per-host slice
+  /// lengths are inconsistent.
+  /// Also returns `None` if `priority` is above 0 and this is the local cluster, which
+  /// `local_cluster_name` names in the bootstrap.
   fn add_hosts_with_hostnames_and_locality_to_priority(
     &self,
     priority: u32,
