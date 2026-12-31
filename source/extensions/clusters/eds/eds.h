@@ -74,8 +74,8 @@ private:
                               PriorityStateManager& priority_state_manager,
                               const HostLookupMap& all_hosts,
                               const absl::flat_hash_set<std::string>& all_new_hosts);
-  // Updates the priorities when graceful_host_removal is enabled. Returns whether any priority was
-  // rebuilt.
+  // Updates all the priorities, including the existing priorities that are not present in the
+  // configuration, when graceful_host_removal is enabled. Returns whether any priority was rebuilt.
   bool updatePrioritiesWithGracefulHostRemoval(
       bool weighted_priority_health, uint32_t overprovisioning_factor,
       PriorityStateManager& priority_state_manager, const HostLookupMap& all_hosts,
@@ -138,9 +138,8 @@ private:
   Config::SubscriptionPtr subscription_;
   const LocalInfo::LocalInfo& local_info_;
   std::vector<LocalityWeightsMap> locality_weights_map_;
-  // Tracks whether each priority's HostSet currently holds proportionally scaled locality weights
-  // (while locality_weights_map_ keeps the unscaled weights to restore once retained hosts drop).
-  std::vector<bool> locality_weights_scaled_;
+  // Unscaled locality weights currently retained for PENDING_DYNAMIC_REMOVAL hosts per priority.
+  std::vector<LocalityWeightsMap> retained_locality_weights_map_;
   Event::TimerPtr assignment_timeout_;
   Event::Dispatcher& main_thread_dispatcher_;
   // Created on first use by scheduleGracefulHostRemoval().
