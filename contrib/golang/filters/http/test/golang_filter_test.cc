@@ -86,6 +86,9 @@ public:
   ~GolangHttpFilterTest() override {
     if (filter_ != nullptr) {
       filter_->onDestroy();
+      // Release the filter before cleanUpForTest forces garbage collection. Otherwise
+      // Go can post request cleanup to the mock dispatcher from another thread.
+      filter_.reset();
     }
     Dso::DsoManager<Dso::HttpFilterDsoImpl>::cleanUpForTest();
   }

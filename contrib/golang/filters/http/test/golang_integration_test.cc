@@ -841,7 +841,11 @@ typed_config:
 
     if (!continue_on_panic) {
       // Leave the request body open. No further callback should be needed to send the 500.
-      ASSERT_TRUE(response->waitForEndStream());
+      const auto completed = response->waitForEndStream();
+      if (!completed) {
+        cleanup();
+      }
+      ASSERT_TRUE(completed);
       EXPECT_EQ("500", response->headers().getStatusValue());
       EXPECT_EQ("ERROR HAPPENED IN FILTER\r\n", StringUtil::toUpper(response->body()));
       EXPECT_EQ(1, test_server_->counter("http.config_test.golang.panic_error")->value());
