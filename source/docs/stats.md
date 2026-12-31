@@ -286,7 +286,8 @@ because freeing a parent histogram would otherwise post to that dispatcher.
 
 `IsolatedStoreImpl` has no per-thread caches and does not support eviction. The store holds its stats
 itself, rather than its scopes, so destroying a scope releases nothing. All of the stats are released
-when the store is destroyed.
+when the store is destroyed. A snapshot of an isolated store therefore never holds the last reference
+to a stat, so the store has no queue for releasing snapshots.
 
 ## Stat naming infrastructure and memory consumption
 

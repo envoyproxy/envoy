@@ -226,9 +226,10 @@ public:
                                     StatNameTagVector& stat_tags) PURE;
 
   /**
-   * Returns the store's registry for deferring off-main-thread snapshot stat releases. It is never
-   * null, and every call returns the same one, so that the store's snapshots share a per-iteration
-   * release budget. See `Stats::createSnapshotReleaseRegistry()`.
+   * Returns the store's registry for deferring off-main-thread snapshot stat releases. Every call
+   * returns the same one, so that the store's snapshots share a per-iteration release budget. See
+   * `Stats::createSnapshotReleaseRegistry()`. A store may return null only if it never drops its
+   * references to its stats while it is alive, as then a snapshot never holds the last reference.
    */
   virtual SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const PURE;
 

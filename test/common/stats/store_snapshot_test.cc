@@ -1072,25 +1072,47 @@ TEST_F(StoreSnapshotTest, ReleaseOnMainThreadChunkBoundariesAndCoalescing) {
   }
 }
 
-// Each store owns its own `SnapshotReleaseRegistry`, which all its snapshots share.
-TEST_F(StoreSnapshotTest, EachStoreOwnsAReleaseRegistry) {
+// Each store whose stats can be deleted owns its own `SnapshotReleaseRegistry`, which all its
+// snapshots share.
+TEST_F(StoreSnapshotTest, EachThreadLocalStoreOwnsAReleaseRegistry) {
   Allocator second_alloc(symbol_table_);
   ThreadLocalStoreImpl second_store(second_alloc);
-  IsolatedStoreImpl isolated_store(symbol_table_);
-  IsolatedStoreImpl second_isolated_store(symbol_table_);
-  const std::vector<Store*> stores{&store_, &second_store, &isolated_store, &second_isolated_store};
-  for (size_t i = 0; i < stores.size(); ++i) {
-    ASSERT_NE(nullptr, stores[i]->snapshotReleaseRegistry());
-    EXPECT_EQ(stores[i]->snapshotReleaseRegistry(), stores[i]->snapshotReleaseRegistry());
-    for (size_t j = 0; j < i; ++j) {
-      EXPECT_NE(stores[j]->snapshotReleaseRegistry(), stores[i]->snapshotReleaseRegistry());
-    }
-  }
+  ASSERT_NE(nullptr, store_.snapshotReleaseRegistry());
+  ASSERT_NE(nullptr, second_store.snapshotReleaseRegistry());
+  EXPECT_EQ(store_.snapshotReleaseRegistry(), store_.snapshotReleaseRegistry());
+  EXPECT_NE(store_.snapshotReleaseRegistry(), second_store.snapshotReleaseRegistry());
 }
 
-// A store that derives from `IsolatedStoreImpl`, but lists stats that can be deleted, shares one
-// per-iteration budget between snapshots released concurrently on different threads.
-TEST_F(StoreSnapshotTest, DerivedIsolatedStoreSharesBudgetAcrossConcurrentReleases) {
+// An isolated store needs no `SnapshotReleaseRegistry`: it keeps its stats even after their scope
+// is released, so releasing a snapshot of them never defers anything to the main thread.
+TEST_F(StoreSnapshotTest, IsolatedStoreReleasesWithoutARegistry) {
+  IsolatedStoreImpl store(symbol_table_);
+  EXPECT_EQ(nullptr, store.snapshotReleaseRegistry());
+  ScopeSharedPtr scope = store.createScope("scope");
+  Counter& counter = scope->counterFromString("c");
+  scope->gaugeFromString("g", Gauge::ImportMode::Accumulate);
+  scope->textReadoutFromString("t");
+  const uint32_t use_count = counter.use_count();
+
+  StatSnapshot<Counter> counters(store);
+  StatSnapshot<Counter> more_counters(store);
+  StatSnapshot<Gauge> gauges(store);
+  StatSnapshot<TextReadout> text_readouts(store);
+  EXPECT_EQ(use_count + 2, counter.use_count());
+  scope.reset();
+
+  NiceMock<Event::MockDispatcher> dispatcher;
+  EXPECT_CALL(dispatcher, post(_)).Times(0);
+  EXPECT_EQ(0, counters.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(0, more_counters.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(0, gauges.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(0, text_readouts.releaseOnMainThread(dispatcher));
+  EXPECT_EQ(use_count, counter.use_count());
+  EXPECT_EQ(1, store.counters().size());
+}
+
+// A store that returns no registry even though its stats can be deleted fails with a clear message.
+TEST_F(StoreSnapshotTest, DeletableStatsRequireAReleaseRegistry) {
   class DelegatingStore : public IsolatedStoreImpl {
   public:
     DelegatingStore(SymbolTable& symbol_table, const Store& delegate)
@@ -1098,67 +1120,19 @@ TEST_F(StoreSnapshotTest, DerivedIsolatedStoreSharesBudgetAcrossConcurrentReleas
     void forEachCounter(SizeFn f_size, StatFn<Counter> f_stat) const override {
       delegate_.forEachCounter(std::move(f_size), std::move(f_stat));
     }
-    void forEachGauge(SizeFn f_size, StatFn<Gauge> f_stat) const override {
-      delegate_.forEachGauge(std::move(f_size), std::move(f_stat));
-    }
 
   private:
     const Store& delegate_;
   };
 
-  class PollObserver : public Event::Evwatch::Observer {
-  public:
-    explicit PollObserver(std::function<size_t()> count_fn) : count_fn_(std::move(count_fn)) {}
-    void onPrepare(MonotonicTime, std::optional<MonotonicTime::duration>) override {}
-    void onCheck(MonotonicTime) override { counts_at_poll_.push_back(count_fn_()); }
-    const std::vector<size_t>& countsAtPoll() const { return counts_at_poll_; }
-
-  private:
-    std::function<size_t()> count_fn_;
-    std::vector<size_t> counts_at_poll_;
-  };
-
   DelegatingStore delegating_store(symbol_table_, store_);
   ScopeSharedPtr scope = store_.createScope("scope");
-  for (size_t i = 0; i < 3; ++i) {
-    scope->counterFromString(absl::StrCat("c", i));
-    scope->gaugeFromString(absl::StrCat("g", i), Gauge::ImportMode::Accumulate);
-  }
+  scope->counterFromString("c");
   StatSnapshot<Counter> counters(delegating_store);
-  StatSnapshot<Gauge> gauges(delegating_store);
   scope.reset();
 
-  PollObserver poll_observer([this]() {
-    size_t count = 0;
-    store_.forEachCounter(nullptr, [&count](Counter&) { ++count; });
-    store_.forEachGauge(nullptr, [&count](Gauge&) { ++count; });
-    return count;
-  });
-  Api::ApiPtr api = Api::createApiForTest();
-  Event::DispatcherPtr dispatcher = api->allocateDispatcher("test_main");
-  dispatcher->registerEvwatchObserver(poll_observer);
-
-  RoundBarrier barrier(2);
-  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
-  Thread::ThreadPtr counter_thread = thread_factory.createThread([&]() {
-    barrier.arriveAndWait();
-    EXPECT_EQ(3, counters.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
-  });
-  Thread::ThreadPtr gauge_thread = thread_factory.createThread([&]() {
-    barrier.arriveAndWait();
-    EXPECT_EQ(3, gauges.releaseOnMainThread(*dispatcher, /*chunk_size=*/2));
-  });
-  counter_thread->join();
-  gauge_thread->join();
-
-  dispatcher->run(Event::Dispatcher::RunType::Block);
-  dispatcher->unregisterEvwatchObserver(poll_observer);
-
-  // `run()` drains one chunk of 2 before the first poll, leaving 4 of the 6 stats, and then one
-  // chunk per iteration. With a budget per snapshot it would leave only 2.
-  EXPECT_THAT(poll_observer.countsAtPoll(), ElementsAre(4, 2));
-  EXPECT_THAT(counterNames(), IsEmpty());
-  EXPECT_THAT(TestUtil::gauges(store_), IsEmpty());
+  NiceMock<Event::MockDispatcher> dispatcher;
+  EXPECT_DEATH(counters.releaseOnMainThread(dispatcher), "must have a SnapshotReleaseRegistry");
 }
 
 } // namespace

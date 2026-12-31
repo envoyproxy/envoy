@@ -7,7 +7,6 @@
 
 #include "source/common/common/utility.h"
 #include "source/common/stats/histogram_impl.h"
-#include "source/common/stats/store_snapshot.h"
 #include "source/common/stats/utility.h"
 
 namespace Envoy {
@@ -66,8 +65,7 @@ IsolatedStoreImpl::IsolatedStoreImpl(SymbolTable& symbol_table)
         return text_readout;
       }),
       null_counter_(symbol_table), null_gauge_(symbol_table), null_histogram_(symbol_table),
-      null_text_readout_(symbol_table),
-      snapshot_release_registry_(createSnapshotReleaseRegistry()) {}
+      null_text_readout_(symbol_table) {}
 
 ScopeSharedPtr IsolatedStoreImpl::rootScope() {
   if (lazy_default_scope_ == nullptr) {

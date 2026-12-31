@@ -331,7 +331,8 @@ size_t StatSnapshot<StatType>::releaseOnMainThread(Event::Dispatcher& main_threa
   holds_.clear();
   const size_t num_posted = maybe_last.size();
   if (num_posted > 0) {
-    ASSERT(release_registry_ != nullptr);
+    RELEASE_ASSERT(release_registry_ != nullptr,
+                   "a store whose stats can be deleted must have a SnapshotReleaseRegistry");
     release_registry_->enqueue(main_thread_dispatcher, std::move(maybe_last), effective_chunk_size);
   }
   return num_posted;

@@ -86,9 +86,9 @@ public:
     }
   }
 
-  SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const override {
-    return snapshot_release_registry_;
-  }
+  // An isolated store holds a reference to each of its stats for its entire lifetime, so a snapshot
+  // never holds the last one, and there are no releases to defer.
+  SnapshotReleaseRegistrySharedPtr snapshotReleaseRegistry() const override { return nullptr; }
 
   void evictUnused() override {
     // Do nothing. Eviction is only supported on the thread local stores.
@@ -298,7 +298,6 @@ private:
   NullGaugeImpl null_gauge_;
   NullHistogramImpl null_histogram_;
   NullTextReadoutImpl null_text_readout_;
-  const SnapshotReleaseRegistrySharedPtr snapshot_release_registry_;
 
   // We construct the default-scope lazily to allow subclasses to override
   // makeScope(), making it easier to share infrastructure across subclasses
