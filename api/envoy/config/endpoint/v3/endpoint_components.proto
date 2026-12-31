@@ -51,6 +51,11 @@ message Endpoint {
 
     // Optional alternative health check host address.
     //
+    // When set, health checks connect only to this address and do not use
+    // :ref:`Happy Eyeballs <arch_overview_happy_eyeballs>` over :ref:`additional_addresses
+    // <envoy_v3_api_field_config.endpoint.v3.Endpoint.additional_addresses>` or multiple
+    // ``LOGICAL_DNS`` addresses.
+    //
     // .. attention::
     //
     //   The form of the health check host address is expected to be a direct IP address.
@@ -98,12 +103,15 @@ message Endpoint {
   // sorted by preference order of the addresses. This will only be supported
   // for STATIC and EDS clusters.
   //
-  // Active health checks (other than UDP health checks) use
+  // HTTP, gRPC, TCP, and Thrift active health checks use
   // :ref:`Happy Eyeballs <arch_overview_happy_eyeballs>` over this list, unless an explicit health
   // check :ref:`address <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.address>`
   // is configured. If the health check :ref:`port_value
   // <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.port_value>` is set, it
-  // replaces the port of every IP address in the list.
+  // replaces the port of every IP address in the list. Fallback only happens while establishing
+  // the connection (failed connect or 300ms stagger delay), not after a connection is established
+  // or on application-level health check failures. UDP and dynamic module health checks do not use
+  // this list.
   repeated AdditionalAddress additional_addresses = 4;
 
   // Optional alternative stat name for this endpoint. If not specified, the main address will be used

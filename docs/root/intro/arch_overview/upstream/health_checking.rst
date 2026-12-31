@@ -174,6 +174,21 @@ dynamic module checks, which do their own I/O.) HTTP, gRPC, TCP and Thrift check
 * another of the cluster's :ref:`transport sockets
   <envoy_v3_api_field_config.core.v3.HealthCheck.transport_socket_match_criteria>`
 
+When a host has more than one address (via :ref:`additional_addresses
+<envoy_v3_api_field_config.endpoint.v3.Endpoint.additional_addresses>` or a ``LOGICAL_DNS``
+cluster resolving to multiple addresses), HTTP, gRPC, TCP, and Thrift checks connect using
+:ref:`Happy Eyeballs <arch_overview_happy_eyeballs>` over all of the host's addresses unless an
+explicit health check :ref:`address
+<envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.address>` is configured (Redis
+checks also use Happy Eyeballs over the host's own addresses; UDP and dynamic module checks only
+use a single address). Fallback applies only during connection establishment (on connect failure or
+after the 300ms attempt stagger timer, so checks whose :ref:`timeout
+<envoy_v3_api_field_config.core.v3.HealthCheck.timeout>` is at most 300ms time out before trying a
+stalled next address). Failures after a connection is established (such as TLS handshake errors or
+unhealthy responses) do not fall back to other addresses, and with :ref:`reuse_connection
+<envoy_v3_api_field_config.core.v3.HealthCheck.reuse_connection>` enabled subsequent checks stay on
+the winning connection until it closes.
+
 .. _arch_overview_per_cluster_health_check_config:
 
 Each endpoint can also have a :ref:`health_check_config
@@ -182,7 +197,8 @@ Each endpoint can also have a :ref:`health_check_config
 * another :ref:`address <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.address>`
   or :ref:`port <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.port_value>`,
   for HTTP, gRPC, TCP, UDP and Thrift checks (Redis and dynamic module checks use the endpoint's
-  own address). The port, if it is set, is used instead of the port of either address.
+  own address). Setting ``address`` disables Happy Eyeballs fallback for that endpoint; setting
+  ``port_value`` replaces the port of the health check address (or every IP address in the list).
 * a :ref:`hostname <envoy_v3_api_field_config.endpoint.v3.Endpoint.HealthCheckConfig.hostname>`,
   for the host or authority of HTTP and gRPC checks. It is used instead of the health check's
   :ref:`host <envoy_v3_api_field_config.core.v3.HealthCheck.HttpHealthCheck.host>` or
