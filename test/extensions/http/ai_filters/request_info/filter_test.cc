@@ -81,7 +81,7 @@ public:
     bool completed = false;
     // Core hands the request the path and the binding for the filter to read.
     manager.startRequest(
-        std::move(doc), &writer_, /*payload_reader=*/nullptr, *dispatcher_, stream_info_,
+        std::move(doc), &writer_, *dispatcher_, stream_info_,
         [&status, &completed](absl::Status s) {
           status = std::move(s);
           completed = true;

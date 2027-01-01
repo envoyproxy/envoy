@@ -576,21 +576,21 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
   }
   decode_payload_reader_ =
       IngestionBufferManager::exportPayloadReader(std::move(decode_ingestion_buffer_manager_));
+  const uint64_t payload_bytes = decode_payload_reader_->length();
   auto on_complete = [this, has_trailers](absl::Status status) {
+    decode_payload_reader_.reset();
     if (decodeRejected()) {
       return;
     }
     if (!status.ok()) {
       ENVOY_LOG(error, "ai_protocol_manager: request pipeline failed: {}", status.message());
       if (isExternalBufferError(status) && decode_bridge_ != nullptr) {
-        decode_payload_reader_.reset();
         decode_bridge_->notifyUnrecoverableError();
       } else {
         payload_rejected_ = true;
         if (decode_bridge_ != nullptr) {
           decode_bridge_->detachFromFilterChain();
         }
-        decode_payload_reader_.reset();
         decoder_callbacks_->sendLocalReply(Http::Code::BadGateway, status.message(), nullptr,
                                            std::nullopt, "ai_protocol_manager_replay_error");
       }
@@ -612,7 +612,7 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
     const AiFilterContext context{.stream_info = decoder_callbacks_->streamInfo(),
                                   .request_headers = *request_headers_,
                                   .request_protocol = request_protocol_,
-                                  .request_payload_bytes = decode_payload_reader_->length(),
+                                  .request_payload_bytes = payload_bytes,
                                   .response_protocol = route_response_protocol_,
                                   .request_binding = request_binding_,
                                   .response_binding = route_response_binding_};
@@ -638,11 +638,11 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
     // TODO(penguingao): Avoid always passing downstream StreamInfo when constructing
     // FilterManager; when AI Protocol Manager is placed in an upstream filter chain, it should
     // behave differently.
+    request_json_.setPayloadReader(decode_payload_reader_);
     filter_manager_ = std::make_unique<FilterManager>(std::move(filters));
     filter_manager_->startRequest(
-        std::move(request_json_), decode_chain_writer_.get(), decode_payload_reader_.get(),
-        decoder_callbacks_->dispatcher(), decoder_callbacks_->streamInfo(), std::move(on_complete),
-        request_headers_,
+        std::move(request_json_), decode_chain_writer_.get(), decoder_callbacks_->dispatcher(),
+        decoder_callbacks_->streamInfo(), std::move(on_complete), request_headers_,
         [this](Http::Code code, std::string details) {
           if (decodeRejected()) {
             return;
@@ -664,8 +664,7 @@ void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
         std::make_shared<Coroutine::DispatcherExecutor>(decoder_callbacks_->dispatcher());
     auto completed = std::make_shared<bool>(false);
     Coroutine::DetachedHandle handle = Coroutine::launch(
-        streamPayload(*decode_payload_reader_, 0, decode_payload_reader_->length(),
-                      *decode_chain_writer_),
+        streamPayload(*decode_payload_reader_, 0, payload_bytes, *decode_chain_writer_),
         std::move(executor),
         [completed, on_complete = std::move(on_complete)](absl::Status status) mutable {
           *completed = true;

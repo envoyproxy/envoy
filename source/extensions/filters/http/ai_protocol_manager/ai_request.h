@@ -17,7 +17,7 @@ namespace HttpFilters {
 namespace AiProtocolManager {
 
 // AiRequest represents the structured request payload presented to an AiFilter.
-// It wraps a JsonWithExtBuf document as the request payload index.
+// It wraps a JsonWithExtBuf holding the request DOM and any backing PayloadReader.
 // AiRequest is non-copyable and non-movable to ensure strict single-ownership semantics;
 // ownership transfer across the filter pipeline is expressed via std::unique_ptr<AiRequest>.
 class AiRequest {
@@ -25,9 +25,9 @@ public:
   // Matches the client path for `protocol`. Supplied by the caller that holds the path and binding.
   using BindingMatcher = std::function<std::optional<LlmBindingMatch>(LLMProtocol protocol)>;
 
-  explicit AiRequest(JsonWithExtBuf request_index, LLMProtocol protocol = LLMProtocol::Unspecified,
+  explicit AiRequest(JsonWithExtBuf request, LLMProtocol protocol = LLMProtocol::Unspecified,
                      BindingMatcher binding_matcher = nullptr)
-      : request_index_(std::move(request_index)), protocol_(protocol),
+      : request_(std::move(request)), protocol_(protocol),
         binding_matcher_(std::move(binding_matcher)) {}
   ~AiRequest() = default;
 
@@ -37,16 +37,14 @@ public:
   AiRequest& operator=(AiRequest&&) = delete;
 
   // The payload DOM: the request's only mutable surface.
-  const nlohmann::json& json() const { return request_index_.json(); }
-  nlohmann::json& json() { return request_index_.json(); }
+  const nlohmann::json& json() const { return request_.json(); }
+  nlohmann::json& json() { return request_.json(); }
 
-  // TODO(penguingao): Rename `request_index` to `request` once the lifecycle of JsonWithExtBuf
-  // and PayloadReader are bound together.
-  // The whole index, external buffer references included; only serialization needs it.
-  const JsonWithExtBuf& request_index() const { return request_index_; }
+  // The request document, including external buffer references and its backing PayloadReader.
+  const JsonWithExtBuf& request() const { return request_; }
 
-  // Hands the index to the sink once the filters are done with the request.
-  JsonWithExtBuf takeRequestIndex() { return std::move(request_index_); }
+  // Hands the request document to the sink once the filters are done with the request.
+  JsonWithExtBuf takeRequest() { return std::move(request_); }
 
   // The payload's wire API, seeded with the declared one. A filter that identifies it sets it for
   // the filters after it.
@@ -76,14 +74,14 @@ public:
     if (!match.has_value()) {
       return std::nullopt;
     }
-    return readMatchedBinding(*match, request_index_.json());
+    return readMatchedBinding(*match, request_.json());
   }
 
   // TODO(penguingao): Implement field streaming (AiRequest::stream, FieldStreamingSpec,
   // and FieldStreamingSession).
 
 private:
-  JsonWithExtBuf request_index_;
+  JsonWithExtBuf request_;
   LLMProtocol protocol_;
   const BindingMatcher binding_matcher_;
   // Unset until the first match, and again after the protocol changes.

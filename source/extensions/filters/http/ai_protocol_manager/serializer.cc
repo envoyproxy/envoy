@@ -42,8 +42,8 @@ enum class SerializationMode {
 
 class SerializerImpl {
 public:
-  SerializerImpl(ChainWriter* out, PayloadReader* ref_source, SerializationMode mode)
-      : out_(out), ref_source_(ref_source), mode_(mode) {}
+  SerializerImpl(ChainWriter* out, PayloadReaderSharedPtr ref_source, SerializationMode mode)
+      : out_(out), ref_source_(std::move(ref_source)), mode_(mode) {}
 
   Coroutine::Task<absl::Status> serialize(const nlohmann::json& node, nlohmann::json& new_node) {
     CO_RETURN_IF_ERROR(co_await serializeNode(node, new_node));
@@ -193,7 +193,7 @@ private:
   }
 
   ChainWriter* out_{nullptr};
-  PayloadReader* ref_source_{nullptr};
+  PayloadReaderSharedPtr ref_source_;
   SerializationMode mode_{SerializationMode::Emit};
   Buffer::OwnedImpl small_buf_;
   uint64_t byte_counter_{0};
@@ -212,12 +212,12 @@ Serializer::calculateSerializedOffsets(const JsonWithExtBuf& doc) {
   co_return SerializedOffsets{std::move(new_doc), impl.totalBytes()};
 }
 
-Coroutine::Task<absl::StatusOr<JsonWithExtBuf>>
-Serializer::serialize(const JsonWithExtBuf& doc, ChainWriter* out, PayloadReader* ref_source) {
+Coroutine::Task<absl::StatusOr<JsonWithExtBuf>> Serializer::serialize(const JsonWithExtBuf& doc,
+                                                                      ChainWriter* out) {
   if (out == nullptr) {
     co_return absl::InvalidArgumentError("out must not be null for serialize");
   }
-  SerializerImpl impl(out, ref_source, SerializationMode::Emit);
+  SerializerImpl impl(out, doc.payloadReader(), SerializationMode::Emit);
   nlohmann::json new_json;
   CO_RETURN_IF_ERROR(co_await impl.serialize(doc.json(), new_json));
 

@@ -184,6 +184,9 @@ public:
   // and the refs' emptiness without ambiguity.
   void set_json(JsonWithExtBuf json, uint64_t payload_bytes = 0) {
     json_ = std::move(json);
+    if (json_.payloadReader() == nullptr && payload_reader_ != nullptr) {
+      json_.setPayloadReader(payload_reader_);
+    }
     json_payload_bytes_ = payload_bytes;
     is_json_ = true;
     has_data_ = true;
@@ -232,6 +235,9 @@ public:
   void set_payload_reader(PayloadReaderSharedPtr reader, uint64_t in_memory_bytes = 0) {
     payload_reader_ = std::move(reader);
     payload_in_memory_bytes_ = payload_reader_ != nullptr ? in_memory_bytes : 0;
+    if (is_json_) {
+      json_.setPayloadReader(payload_reader_);
+    }
   }
 
   // The frame's comment lines and field lines that this codec does not model, verbatim and in

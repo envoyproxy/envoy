@@ -1,7 +1,9 @@
 #include <cstdint>
 #include <vector>
 
+#include "source/common/buffer/buffer_impl.h"
 #include "source/extensions/filters/http/ai_protocol_manager/json_with_ext_buf.h"
+#include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
 
 #include "test/test_common/status_utility.h"
 
@@ -84,6 +86,30 @@ TEST(JsonWithExtBufTest, HoldsADocument) {
 
   doc.setJson(nlohmann::json::parse(R"({"model":"gpt-4"})"));
   EXPECT_EQ(doc.json()["model"], "gpt-4");
+}
+
+TEST(JsonWithExtBufTest, CloneDeepCopiesDomAndSharesPayloadReader) {
+  Buffer::OwnedImpl raw("0123456789abcdef");
+  PayloadReaderSharedPtr reader = PayloadReader::fromInMemory(raw);
+
+  JsonWithExtBuf original;
+  original.setJson(nlohmann::json{
+      {"model", "gpt-4"},
+      {"prompt", JsonWithExtBuf::makeExternalRef({/*offset=*/2, /*length=*/8})},
+  });
+  original.setPayloadReader(reader);
+
+  JsonWithExtBuf cloned = original.clone();
+  EXPECT_EQ(cloned.payloadReader(), original.payloadReader());
+  EXPECT_EQ(reader.use_count(), 3);
+
+  cloned.json()["model"] = "claude-3";
+  EXPECT_EQ(original.json()["model"], "gpt-4");
+  EXPECT_EQ(cloned.json()["model"], "claude-3");
+
+  const absl::StatusOr<ExternalRef> decoded = JsonWithExtBuf::externalRef(cloned.json()["prompt"]);
+  ASSERT_OK(decoded);
+  EXPECT_EQ(*decoded, (ExternalRef{/*offset=*/2, /*length=*/8}));
 }
 
 } // namespace
