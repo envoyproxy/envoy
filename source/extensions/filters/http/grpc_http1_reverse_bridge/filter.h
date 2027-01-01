@@ -37,6 +37,12 @@ public:
   Http::FilterDataStatus encodeData(Buffer::Instance& buffer, bool end_stream) override;
   Http::FilterTrailersStatus encodeTrailers(Http::ResponseTrailerMap& trailers) override;
 
+  // Http::StreamFilterBase
+  Http::LocalErrorStatus onLocalReply(const LocalReplyData&) override {
+    enabled_ = false;
+    return Http::LocalErrorStatus::Continue;
+  }
+
 private:
   // Prepend the grpc frame into the buffer
   void buildGrpcFrameHeader(Buffer::Instance& buffer, uint32_t message_length);
