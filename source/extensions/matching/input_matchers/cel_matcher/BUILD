@@ -27,8 +27,10 @@ envoy_cc_extension(
     hdrs = ["config.h"],
     deps = [
         ":cel_matcher_lib",
+        "//envoy/common:optref_lib",
         "//envoy/matcher:matcher_interface",
         "//envoy/registry",
         "//envoy/server:factory_context_interface",
+        "//source/extensions/filters/common/expr:evaluator_lib",
     ],
 )

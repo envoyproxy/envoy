@@ -601,6 +601,59 @@ TEST_F(CelMatcherTest, MixedFormatExpressions) {
   EXPECT_NE(result1.action(), nullptr);
 }
 
+TEST_F(CelMatcherTest, BootstrapCelConfigStringFunctions) {
+  // Without bootstrap cel_config, string functions are disabled by default.
+  EXPECT_THROW_WITH_REGEX(buildMatcherTree(RequestPathLowerAsciiCelExprString), EnvoyException,
+                          ".*failed to create an expression.*");
+
+  // With enable_string_functions set in bootstrap cel_config, lowerAscii() works.
+  factory_context_.bootstrap_.mutable_cel_config()->set_enable_string_functions(true);
+  {
+    auto matcher_tree = buildMatcherTree(RequestPathLowerAsciiCelExprString);
+    TestRequestHeaderMapImpl request_headers = default_headers_;
+    buildCustomHeader({{":path", "/FOO"}}, request_headers);
+    data_.onRequestHeaders(request_headers);
+    EXPECT_THAT(matcher_tree->match(data_), HasStringAction("match!!"));
+  }
+}
+
+TEST_F(CelMatcherTest, BootstrapCelConfigStringConcat) {
+  // Without bootstrap cel_config, string concatenation is disabled by default.
+  {
+    auto matcher_tree = buildMatcherTree(RequestPathConcatCelExprString);
+    TestRequestHeaderMapImpl request_headers = default_headers_;
+    buildCustomHeader({{":path", "/foo"}}, request_headers);
+    data_.onRequestHeaders(request_headers);
+    EXPECT_THAT(matcher_tree->match(data_), HasNoMatch());
+  }
+
+  // With the option set in bootstrap cel_config, string concatenation works.
+  factory_context_.bootstrap_.mutable_cel_config()->set_enable_string_concat(true);
+  {
+    auto matcher_tree = buildMatcherTree(RequestPathConcatCelExprString);
+    TestRequestHeaderMapImpl request_headers = default_headers_;
+    buildCustomHeader({{":path", "/foo"}}, request_headers);
+    Envoy::Http::Matching::HttpMatchingDataImpl data(stream_info_);
+    data.onRequestHeaders(request_headers);
+    EXPECT_THAT(matcher_tree->match(data), HasStringAction("match!!"));
+  }
+}
+
+TEST_F(CelMatcherTest, BootstrapCelConfigStringConversion) {
+  // Without bootstrap cel_config, string conversion is disabled by default.
+  EXPECT_THROW_WITH_REGEX(buildMatcherTree(StringConversionCelExprString), EnvoyException,
+                          ".*failed to create an expression.*");
+
+  // With enable_string_conversion set in bootstrap cel_config, string() works.
+  factory_context_.bootstrap_.mutable_cel_config()->set_enable_string_conversion(true);
+  {
+    auto matcher_tree = buildMatcherTree(StringConversionCelExprString);
+    TestRequestHeaderMapImpl request_headers = default_headers_;
+    data_.onRequestHeaders(request_headers);
+    EXPECT_THAT(matcher_tree->match(data_), HasStringAction("match!!"));
+  }
+}
+
 } // namespace CelMatcher
 } // namespace InputMatchers
 } // namespace Matching

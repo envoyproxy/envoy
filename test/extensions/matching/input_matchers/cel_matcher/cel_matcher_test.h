@@ -905,6 +905,108 @@ inline constexpr absl::string_view TypedDynamicMetadataCelString = R"pb(
   }
 )pb";
 
+// Compiled CEL expression string: request.path.lowerAscii() == '/foo'
+inline constexpr char RequestPathLowerAsciiCelExprString[] = R"pb(
+  expr {
+    id: 4
+    call_expr {
+      function: "_==_"
+      args {
+        id: 3
+        call_expr {
+          target {
+            id: 2
+            select_expr {
+              operand {
+                id: 1
+                ident_expr {
+                  name: "request"
+                }
+              }
+              field: "path"
+            }
+          }
+          function: "lowerAscii"
+        }
+      }
+      args {
+        id: 5
+        const_expr {
+          string_value: "/foo"
+        }
+      }
+    }
+  }
+)pb";
+
+// Compiled CEL expression string: request.path + '/bar' == '/foo/bar'
+inline constexpr char RequestPathConcatCelExprString[] = R"pb(
+  expr {
+    id: 5
+    call_expr {
+      function: "_==_"
+      args {
+        id: 3
+        call_expr {
+          function: "_+_"
+          args {
+            id: 2
+            select_expr {
+              operand {
+                id: 1
+                ident_expr {
+                  name: "request"
+                }
+              }
+              field: "path"
+            }
+          }
+          args {
+            id: 4
+            const_expr {
+              string_value: "/bar"
+            }
+          }
+        }
+      }
+      args {
+        id: 6
+        const_expr {
+          string_value: "/foo/bar"
+        }
+      }
+    }
+  }
+)pb";
+
+// Compiled CEL expression string: string(123) == '123'
+inline constexpr char StringConversionCelExprString[] = R"pb(
+  expr {
+    id: 3
+    call_expr {
+      function: "_==_"
+      args {
+        id: 2
+        call_expr {
+          function: "string"
+          args {
+            id: 1
+            const_expr {
+              int64_value: 123
+            }
+          }
+        }
+      }
+      args {
+        id: 4
+        const_expr {
+          string_value: "123"
+        }
+      }
+    }
+  }
+)pb";
+
 } // namespace CelMatcher
 } // namespace InputMatchers
 } // namespace Matching
