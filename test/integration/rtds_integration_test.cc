@@ -1,6 +1,7 @@
 #include <memory>
 #include <string>
 
+#include "envoy/config/overload/v3/overload.pb.h"
 #include "envoy/http/codes.h"
 #include "envoy/http/filter.h"
 #include "envoy/registry/registry.h"
@@ -12,6 +13,7 @@
 #include "test/common/grpc/grpc_client_integration.h"
 #include "test/config/v2_link_hacks.h"
 #include "test/extensions/filters/http/common/empty_http_filter_config.h"
+#include "test/integration/base_overload_integration_test.h"
 #include "test/integration/filters/test_filters.pb.h"
 #include "test/integration/http_integration.h"
 #include "test/test_common/network_utility.h"
@@ -259,6 +261,83 @@ public:
 
 INSTANTIATE_TEST_SUITE_P(IpVersionsClientTypeDelta, RtdsIntegrationTest,
                          DELTA_SOTW_GRPC_CLIENT_INTEGRATION_PARAMS);
+
+class RtdsOverloadIntegrationTest : public BaseOverloadIntegrationTest,
+                                    public RtdsIntegrationTest {};
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsClientTypeDelta, RtdsOverloadIntegrationTest,
+                         DELTA_SOTW_GRPC_CLIENT_INTEGRATION_PARAMS);
+
+TEST_P(RtdsOverloadIntegrationTest, UpdatesOverloadThreshold) {
+  defer_listener_finalization_ = true;
+  setupOverloadManagerConfig(
+      TestUtility::parseYaml<envoy::config::overload::v3::OverloadAction>(R"EOF(
+    name: envoy.overload_actions.stop_accepting_requests
+    triggers:
+    - name: envoy.resource_monitors.testonly.fake_resource_monitor
+      threshold:
+        value: 0.9
+        runtime_key: overload.test.threshold
+  )EOF"));
+  config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    *bootstrap.mutable_overload_manager() = overload_manager_config_;
+    addRuntimeFeatureListener(bootstrap, ipVersion());
+  });
+
+  initialize();
+  acceptXdsConnection();
+  ASSERT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Runtime, "", {"some_rtds_layer"},
+                                      {"some_rtds_layer"}, {}, true));
+
+  envoy::service::runtime::v3::Runtime runtime;
+  runtime.set_name("some_rtds_layer");
+  sendDiscoveryResponse<envoy::service::runtime::v3::Runtime>(Config::TestTypeUrl::get().Runtime,
+                                                              {runtime}, {runtime}, {}, "1");
+  ASSERT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Runtime, "1", {"some_rtds_layer"},
+                                      {}, {}));
+  test_server_->waitUntilListenersReady();
+  registerTestServerPorts({"http"});
+
+  updateResource(0.75);
+  test_server_->waitForGauge(
+      "overload.envoy.resource_monitors.testonly.fake_resource_monitor.pressure", Eq(75));
+  EXPECT_THAT(requestToRuntimeStatusFilter(), RuntimeStatusFilterResponds(418));
+
+  const auto expectOverloadState = [this](bool overloaded) {
+    test_server_->waitForGauge("overload.envoy.overload_actions.stop_accepting_requests.active",
+                               Eq(overloaded ? 1 : 0));
+    test_server_->waitForWorkerThreads();
+    EXPECT_THAT(requestToRuntimeStatusFilter(),
+                RuntimeStatusFilterResponds(overloaded ? 503 : 418));
+  };
+
+  (*runtime.mutable_layer()->mutable_fields())["overload.test.threshold"].set_number_value(0.75);
+  sendDiscoveryResponse<envoy::service::runtime::v3::Runtime>(Config::TestTypeUrl::get().Runtime,
+                                                              {runtime}, {runtime}, {}, "2");
+  expectOverloadState(true);
+  ASSERT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Runtime, "2", {"some_rtds_layer"},
+                                      {}, {}));
+
+  auto response = IntegrationUtil::makeSingleRequest(lookupPort("admin"), "POST",
+                                                     "/runtime_modify?overload.test.threshold=0.9",
+                                                     "", downstreamProtocol(), version_);
+  ASSERT_THAT(response, RuntimeStatusFilterResponds(200));
+  expectOverloadState(false);
+
+  response = IntegrationUtil::makeSingleRequest(lookupPort("admin"), "POST",
+                                                "/runtime_modify?overload.test.threshold=", "",
+                                                downstreamProtocol(), version_);
+  ASSERT_THAT(response, RuntimeStatusFilterResponds(200));
+  expectOverloadState(true);
+
+  (*runtime.mutable_layer()->mutable_fields())["overload.test.threshold"].set_string_value(
+      "invalid");
+  sendDiscoveryResponse<envoy::service::runtime::v3::Runtime>(Config::TestTypeUrl::get().Runtime,
+                                                              {runtime}, {runtime}, {}, "3");
+  expectOverloadState(false);
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Runtime, "3", {"some_rtds_layer"},
+                                      {}, {}));
+}
 
 #ifndef WIN32
 // TODO): The directory rotation via TestEnvironment::renameFile() fails on Windows. The
