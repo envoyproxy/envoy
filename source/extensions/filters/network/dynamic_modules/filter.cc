@@ -1,5 +1,6 @@
 #include "source/extensions/filters/network/dynamic_modules/filter.h"
 
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/stream_info/stream_id_provider_impl.h"
 
 namespace Envoy {
@@ -39,7 +40,8 @@ toAbiConnectionEvent(Network::ConnectionEvent event) {
 
 DynamicModuleNetworkFilter::DynamicModuleNetworkFilter(
     DynamicModuleNetworkFilterConfigSharedPtr config)
-    : config_(config) {}
+    : config_(config), use_connection_event_drain_(Runtime::runtimeFeatureEnabled(
+                           "envoy.reloadable_features.use_connection_event_drain")) {}
 
 DynamicModuleNetworkFilter::~DynamicModuleNetworkFilter() { destroy(); }
 
@@ -98,6 +100,7 @@ void DynamicModuleNetworkFilter::initializeReadFilterCallbacks(
   }
 
   worker_index_ = callbacks.connection().dispatcher().workerId().value_or(0);
+  drain_type_ = Network::listenerDrainType(callbacks.connection());
 
   // Delay the in-module filter initialization until read callbacks are set
   // to allow accessing worker index during filter creation.
@@ -129,6 +132,12 @@ Network::FilterStatus DynamicModuleNetworkFilter::onNewConnection() {
     return Network::FilterStatus::StopIteration;
   }
   new_connection_passed_to_module_ = true;
+  // A read filter ahead of this one can stop iteration on the new connection, so the drain may
+  // have been recorded before the module sees the connection. The posted event runs after this
+  // hook returns.
+  if (drain_event_.has_value()) {
+    postDrainStarted();
+  }
   auto status = config_->on_network_filter_new_connection_(thisAsVoidPtr(), in_module_filter_);
   return toEnvoyFilterStatus(status);
 }
@@ -265,6 +274,64 @@ void DynamicModuleNetworkFilter::onBelowWriteBufferLowWatermark() {
     return;
   }
   config_->on_network_filter_below_write_buffer_low_watermark_(thisAsVoidPtr(), in_module_filter_);
+}
+
+void DynamicModuleNetworkFilter::onDrain(Network::ConnectionDrainEvent drain_event) {
+  // With the runtime feature off, shouldDrainClose() polls the drain decision, which can still be
+  // false when the event arrives, since a listener drain notifies the workers before it starts the
+  // drain sequence, and a listener drain never reaches an FCDS filter chain's decision. So the
+  // event is dropped, as the HTTP connection manager drops it.
+  if (!use_connection_event_drain_ || drain_event_.has_value()) {
+    ENVOY_CONN_LOG(debug, "dynamic module network filter ignored a drain notification",
+                   connection());
+    return;
+  }
+  ENVOY_CONN_LOG(debug, "dynamic module network filter recorded a drain notification",
+                 connection());
+  drain_event_ = drain_event;
+  // Until the module has seen the new connection, onNewConnection() posts the event instead.
+  if (new_connection_passed_to_module_) {
+    postDrainStarted();
+  }
+}
+
+void DynamicModuleNetworkFilter::postDrainStarted() {
+  if (config_->on_network_filter_drain_started_ == nullptr) {
+    return;
+  }
+  connection().dispatcher().post([weak_filter = weak_from_this()]() {
+    DynamicModuleNetworkFilterSharedPtr filter = weak_filter.lock();
+    if (filter == nullptr || filter->in_module_filter_ == nullptr) {
+      return;
+    }
+    if (filter->connection().state() != Network::Connection::State::Open) {
+      ENVOY_CONN_LOG(debug, "dropped the drain started event of a connection that is not open",
+                     filter->connection());
+      return;
+    }
+    ENVOY_CONN_LOG(debug, "delivering the drain started event to the dynamic module",
+                   filter->connection());
+    HookScope hook_scope(*filter);
+    filter->config_->on_network_filter_drain_started_(filter->thisAsVoidPtr(),
+                                                      filter->in_module_filter_);
+  });
+}
+
+bool DynamicModuleNetworkFilter::shouldDrainClose() {
+  if (!use_connection_event_drain_) {
+    return config_->drain_decision_->drainClose(config_->drain_close_scope_);
+  }
+  return Network::shouldDrainClose(*config_->server_context_, drain_type_, drain_event_,
+                                   Network::ExchangeDrainCloseRampFactor);
+}
+
+std::chrono::milliseconds
+DynamicModuleNetworkFilter::proactiveDrainDelay(std::chrono::milliseconds grace_period) {
+  if (!drain_event_.has_value()) {
+    return std::chrono::milliseconds(0);
+  }
+  return Network::proactiveDrainDelay(*config_->server_context_, *drain_event_, grace_period,
+                                      Network::ProactiveDrainWindowStartFactor);
 }
 
 bool DynamicModuleNetworkFilter::enableWriteBufferDrainedEvents() {

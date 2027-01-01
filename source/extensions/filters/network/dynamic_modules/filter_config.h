@@ -7,6 +7,8 @@
 #include "envoy/access_log/access_log.h"
 #include "envoy/common/random_generator.h"
 #include "envoy/event/dispatcher.h"
+#include "envoy/network/drain_decision.h"
+#include "envoy/server/factory_context.h"
 #include "envoy/server/overload/load_shed_point.h"
 #include "envoy/stats/scope.h"
 #include "envoy/upstream/cluster_manager.h"
@@ -44,6 +46,8 @@ using OnNetworkFilterBelowWriteBufferLowWatermarkType =
 using OnNetworkFilterWriteBufferDrainedType =
     decltype(&envoy_dynamic_module_on_network_filter_write_buffer_drained);
 using OnNetworkFilterTimerFiredType = decltype(&envoy_dynamic_module_on_network_filter_timer_fired);
+using OnNetworkFilterDrainStartedType =
+    decltype(&envoy_dynamic_module_on_network_filter_drain_started);
 
 // The default custom stat namespace which prepends all user-defined metrics.
 // Note that the prefix is removed from the final output of ``/stats`` endpoints.
@@ -121,6 +125,8 @@ public:
   OnNetworkFilterWriteBufferDrainedType on_network_filter_write_buffer_drained_ = nullptr;
   // Optional: only modules that create timers need it.
   OnNetworkFilterTimerFiredType on_network_filter_timer_fired_ = nullptr;
+  // Optional, since only modules that act on a connection drain need it.
+  OnNetworkFilterDrainStartedType on_network_filter_drain_started_ = nullptr;
 
   Envoy::Upstream::ClusterManager& cluster_manager_;
 
@@ -145,6 +151,12 @@ public:
   bool flush_access_log_on_start_ = false;
   // Generates the stream ID that the filters give a connection. The factory always sets it.
   OptRef<Random::RandomGenerator> random_generator_;
+  // What the filters decide a drain close from, as the HTTP connection manager does. The factory
+  // always sets them. The drain decision belongs to the filter chain, which is freed only after the
+  // deferred deletion of its connections and so outlives every filter that reads it.
+  OptRef<Server::Configuration::ServerFactoryContext> server_context_;
+  OptRef<const Network::DrainDecision> drain_decision_;
+  Network::DrainDirection drain_close_scope_ = Network::DrainDirection::All;
 
   // ----------------------------- Metrics Support -----------------------------
   // The shared registry holding all module-defined metrics.

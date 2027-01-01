@@ -165,6 +165,109 @@ TEST_P(DynamicModulesNetworkIntegrationTest, OwnedReadBufferSlices) {
   tcp_client->close();
 }
 
+// The drain API is only in the Rust SDK. The filter counts the drain started event and closes the
+// connection at the next read once should_drain_close says so. Under the immediate strategy that
+// is the first read after the drain, both for a connection open when the drain starts and for one
+// accepted after it, which the listener notifies as it accepts it.
+TEST_P(DynamicModulesNetworkIntegrationTest, DrainStartedAndShouldDrainClose) {
+  drain_strategy_ = Server::DrainStrategy::Immediate;
+  drain_time_ = std::chrono::seconds(100);
+  initializeFilter("drain_close", "network_integration_test",
+                   "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/rust");
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(tcp_client->connected());
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+  // Before the drain the filter passes reads on.
+  ASSERT_TRUE(tcp_client->write("hello", false));
+  ASSERT_TRUE(fake_upstream_connection->waitForData(5));
+  EXPECT_EQ(0, test_server_->counter("dynamicmodulescustom.drain_started_total")->value());
+
+  startServerDrain();
+  test_server_->waitForCounter("dynamicmodulescustom.drain_started_total", testing::Eq(1));
+  ASSERT_TRUE(tcp_client->write("world", false));
+  // Both peers enable half close, so the filter's close reaches each of them as a half close.
+  tcp_client->waitForHalfClose();
+  ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
+  ASSERT_TRUE(fake_upstream_connection->close());
+  tcp_client->close();
+  EXPECT_EQ(1, test_server_->counter("dynamicmodulescustom.drain_close_total")->value());
+
+  IntegrationTcpClientPtr late_client = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(late_client->connected());
+  FakeRawConnectionPtr late_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(late_upstream_connection));
+  test_server_->waitForCounter("dynamicmodulescustom.drain_started_total", testing::Eq(2));
+  ASSERT_TRUE(late_client->write("hello", false));
+  late_client->waitForHalfClose();
+  ASSERT_TRUE(late_upstream_connection->waitForHalfClose());
+  ASSERT_TRUE(late_upstream_connection->close());
+  late_client->close();
+  EXPECT_EQ(2, test_server_->counter("dynamicmodulescustom.drain_close_total")->value());
+}
+
+// With the connection drain runtime feature off, no drain started event arrives, since the drain
+// manager can turn true only after it, and should_drain_close follows the drain manager, which the
+// drain sequence started.
+TEST_P(DynamicModulesNetworkIntegrationTest, ShouldDrainCloseWithTheRuntimeFeatureOff) {
+  config_helper_.addRuntimeOverride("envoy.reloadable_features.use_connection_event_drain",
+                                    "false");
+  drain_strategy_ = Server::DrainStrategy::Immediate;
+  drain_time_ = std::chrono::seconds(100);
+  initializeFilter("drain_close", "network_integration_test",
+                   "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/rust");
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(tcp_client->connected());
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+  ASSERT_TRUE(tcp_client->write("hello", false));
+  ASSERT_TRUE(fake_upstream_connection->waitForData(5));
+
+  startServerDrain();
+  ASSERT_TRUE(tcp_client->write("world", false));
+  tcp_client->waitForHalfClose();
+  ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
+  ASSERT_TRUE(fake_upstream_connection->close());
+  tcp_client->close();
+  EXPECT_EQ(1, test_server_->counter("dynamicmodulescustom.drain_close_total")->value());
+  EXPECT_EQ(0, test_server_->counter("dynamicmodulescustom.drain_started_total")->value());
+}
+
+// Under the gradual strategy an idle connection reads nothing that could close it, so the filter
+// arms a timer for the proactive drain delay from the drain started event and closes it when the
+// timer fires. With a 3 second drain time and the filter's 500 ms grace period, the delay ends in
+// the window from 2000 to 2500 ms after the drain started, so the connection closes before the
+// drain ends. The random value is pinned to the top of the 500 ms span, so the delay is 2499 ms
+// less the time between the start of the drain and the event. The test checks only that the delay
+// is set and at most 2499 ms, since that time varies, and the unit tests pin the exact window.
+TEST_P(DynamicModulesNetworkIntegrationTest, ProactiveDrainClosesAnIdleConnection) {
+  drain_strategy_ = Server::DrainStrategy::Gradual;
+  drain_time_ = std::chrono::seconds(3);
+  setDeterministicValue(499);
+  initializeFilter("drain_close", "network_integration_test",
+                   "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/rust");
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(tcp_client->connected());
+  FakeRawConnectionPtr fake_upstream_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(fake_upstream_connection));
+
+  startServerDrain();
+  test_server_->waitForCounter("dynamicmodulescustom.drain_started_total", testing::Eq(1));
+  tcp_client->waitForHalfClose();
+  ASSERT_TRUE(fake_upstream_connection->waitForHalfClose());
+  ASSERT_TRUE(fake_upstream_connection->close());
+  tcp_client->close();
+  EXPECT_EQ(1, test_server_->counter("dynamicmodulescustom.proactive_drain_close_total")->value());
+  EXPECT_EQ(0, test_server_->counter("dynamicmodulescustom.drain_close_total")->value());
+  const uint64_t delay_ms =
+      test_server_->gauge("dynamicmodulescustom.proactive_drain_delay_ms")->value();
+  EXPECT_GT(delay_ms, 0);
+  EXPECT_LE(delay_ms, 2499);
+}
+
 TEST_P(DynamicModulesNetworkIntegrationTest, PassThrough) {
   initializeCFilter("passthrough");
 

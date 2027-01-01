@@ -45,6 +45,7 @@ fn new_network_filter_config_fn<EC: EnvoyNetworkFilterConfig, ENF: EnvoyNetworkF
     "timer" => Some(Box::new(TimerFilterConfig::new(envoy_filter_config))),
     "config_timer" => Some(Box::new(ConfigTimerFilterConfig::new(envoy_filter_config))),
     "owned_slices" => Some(Box::new(OwnedSlicesFilterConfig::new(envoy_filter_config))),
+    "drain_close" => Some(Box::new(DrainCloseFilterConfig::new(envoy_filter_config))),
     _ => panic!("unknown filter name: {name}"),
   }
 }
@@ -820,6 +821,96 @@ impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for LoadShedPointFilter {
     }
     envoy_filter.close(abi::envoy_dynamic_module_type_network_connection_close_type::NoFlush);
     abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
+  }
+}
+
+// =============================================================================
+// Drain Close Test Filter
+// =============================================================================
+
+// Counts the drain started event and closes the connection with a drain_close reason in two ways.
+// At the next read once Envoy's drain decision says so, as a module that frames its own protocol
+// would at the end of a request. And from a timer armed for the proactive drain delay, which the
+// filter records in a gauge. The filter frames no exchanges, so its connection is idle whenever
+// the timer fires.
+struct DrainCloseFilterConfig {
+  drain_started_total: EnvoyCounterId,
+  drain_close_total: EnvoyCounterId,
+  proactive_drain_close_total: EnvoyCounterId,
+  proactive_drain_delay_ms: EnvoyGaugeId,
+}
+
+impl DrainCloseFilterConfig {
+  fn new<EC: EnvoyNetworkFilterConfig>(config: &mut EC) -> Self {
+    Self {
+      drain_started_total: config.define_counter("drain_started_total").unwrap(),
+      drain_close_total: config.define_counter("drain_close_total").unwrap(),
+      proactive_drain_close_total: config
+        .define_counter("proactive_drain_close_total")
+        .unwrap(),
+      proactive_drain_delay_ms: config.define_gauge("proactive_drain_delay_ms").unwrap(),
+    }
+  }
+}
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilterConfig<ENF> for DrainCloseFilterConfig {
+  fn new_network_filter(&self, _envoy: &mut ENF) -> Box<dyn NetworkFilter<ENF>> {
+    Box::new(DrainCloseFilter {
+      drain_started_total: self.drain_started_total,
+      drain_close_total: self.drain_close_total,
+      proactive_drain_close_total: self.proactive_drain_close_total,
+      proactive_drain_delay_ms: self.proactive_drain_delay_ms,
+      proactive_drain_timer: std::cell::RefCell::new(None),
+    })
+  }
+}
+
+struct DrainCloseFilter {
+  drain_started_total: EnvoyCounterId,
+  drain_close_total: EnvoyCounterId,
+  proactive_drain_close_total: EnvoyCounterId,
+  proactive_drain_delay_ms: EnvoyGaugeId,
+  proactive_drain_timer: std::cell::RefCell<Option<Box<dyn EnvoyNetworkFilterTimer>>>,
+}
+
+// The time the filter keeps before the end of the drain window to close gracefully.
+const DRAIN_CLOSE_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_millis(500);
+
+impl<ENF: EnvoyNetworkFilter> NetworkFilter<ENF> for DrainCloseFilter {
+  fn on_read(
+    &self,
+    envoy_filter: &mut ENF,
+    _data_length: usize,
+    _end_stream: bool,
+  ) -> abi::envoy_dynamic_module_type_on_network_filter_data_status {
+    if !envoy_filter.should_drain_close() {
+      return abi::envoy_dynamic_module_type_on_network_filter_data_status::Continue;
+    }
+    let _ = envoy_filter.increment_counter(self.drain_close_total, 1);
+    envoy_filter.close_with_details(
+      abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite,
+      "drain_close",
+    );
+    abi::envoy_dynamic_module_type_on_network_filter_data_status::StopIteration
+  }
+
+  fn on_drain_started(&self, envoy_filter: &mut ENF) {
+    let _ = envoy_filter.increment_counter(self.drain_started_total, 1);
+    let Some(delay) = envoy_filter.get_proactive_drain_delay(DRAIN_CLOSE_GRACE_PERIOD) else {
+      return;
+    };
+    let _ = envoy_filter.set_gauge(self.proactive_drain_delay_ms, delay.as_millis() as u64);
+    let timer = envoy_filter.new_timer().expect("timer should be created");
+    timer.enable(delay);
+    *self.proactive_drain_timer.borrow_mut() = Some(timer);
+  }
+
+  fn on_timer_fired(&self, envoy_filter: &mut ENF, _timer: &dyn EnvoyNetworkFilterTimer) {
+    let _ = envoy_filter.increment_counter(self.proactive_drain_close_total, 1);
+    envoy_filter.close_with_details(
+      abi::envoy_dynamic_module_type_network_connection_close_type::FlushWrite,
+      "drain_close",
+    );
   }
 }
 

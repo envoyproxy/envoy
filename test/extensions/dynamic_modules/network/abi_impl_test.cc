@@ -25,6 +25,7 @@
 #include "test/mocks/http/stream_reset_handler.h"
 #include "test/mocks/network/mocks.h"
 #include "test/mocks/server/overload_manager.h"
+#include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/ssl/mocks.h"
 #include "test/mocks/stream_info/mocks.h"
 #include "test/mocks/upstream/cluster_info.h"
@@ -32,6 +33,7 @@
 #include "test/mocks/upstream/host.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 
 #include "absl/synchronization/mutex.h"
 #include "gmock/gmock.h"
@@ -4300,6 +4302,423 @@ TEST_F(DynamicModuleNetworkFilterAbiCallbackTest, GetAttributeXdsListenerValues)
   EXPECT_TRUE(envoy_dynamic_module_callback_network_filter_get_attribute_string(
       filterPtr(), envoy_dynamic_module_type_attribute_id_XdsFilterChainName, &string_result));
   EXPECT_EQ(0, string_result.length);
+}
+
+// =============================================================================
+// Tests for the drain started event and should_drain_close.
+// =============================================================================
+
+namespace {
+
+// The hooks the module saw, in order, and what should_drain_close answered inside them.
+std::vector<std::string> g_drain_hooks;
+std::vector<bool> g_should_drain_close_in_hook;
+
+envoy_dynamic_module_type_on_network_filter_data_status
+testOnNewConnectionRecorded(envoy_dynamic_module_type_network_filter_envoy_ptr,
+                            envoy_dynamic_module_type_network_filter_module_ptr) {
+  g_drain_hooks.push_back("new_connection");
+  return envoy_dynamic_module_type_on_network_filter_data_status_Continue;
+}
+
+void testOnDrainStarted(envoy_dynamic_module_type_network_filter_envoy_ptr filter_envoy_ptr,
+                        envoy_dynamic_module_type_network_filter_module_ptr) {
+  g_drain_hooks.push_back("drain_started");
+  g_should_drain_close_in_hook.push_back(
+      envoy_dynamic_module_callback_network_filter_should_drain_close(filter_envoy_ptr));
+}
+
+// The destroy hook gets no filter pointer, so a module that kept it from an earlier hook uses it.
+envoy_dynamic_module_type_network_filter_envoy_ptr g_kept_filter_envoy_ptr = nullptr;
+uint64_t g_proactive_drain_delay_in_destroy = 0;
+
+void testOnDestroyAsksShouldDrainClose(envoy_dynamic_module_type_network_filter_module_ptr) {
+  g_drain_hooks.push_back("destroy");
+  g_should_drain_close_in_hook.push_back(
+      envoy_dynamic_module_callback_network_filter_should_drain_close(g_kept_filter_envoy_ptr));
+  g_proactive_drain_delay_in_destroy =
+      envoy_dynamic_module_callback_network_filter_get_proactive_drain_delay_ms(
+          g_kept_filter_envoy_ptr, 0);
+}
+
+envoy_dynamic_module_type_network_filter_module_ptr
+testOnFilterNewFails(envoy_dynamic_module_type_network_filter_config_module_ptr,
+                     envoy_dynamic_module_type_network_filter_envoy_ptr) {
+  return nullptr;
+}
+
+} // namespace
+
+class DynamicModuleNetworkFilterDrainTest : public Event::TestUsingSimulatedTime,
+                                            public testing::Test {
+public:
+  void SetUp() override {
+    g_drain_hooks.clear();
+    g_should_drain_close_in_hook.clear();
+    g_kept_filter_envoy_ptr = nullptr;
+    auto dynamic_module = newDynamicModule(testSharedObjectPath("network_no_op", "c"), false);
+    ASSERT_OK(dynamic_module);
+    auto filter_config_or_status = newDynamicModuleNetworkFilterConfig(
+        "test_filter", "", DefaultMetricsNamespace, std::move(dynamic_module.value()),
+        cluster_manager_, *stats_.rootScope(), main_thread_dispatcher_);
+    ASSERT_OK(filter_config_or_status);
+    filter_config_ = filter_config_or_status.value();
+    filter_config_->on_network_filter_new_connection_ = testOnNewConnectionRecorded;
+    filter_config_->on_network_filter_drain_started_ = testOnDrainStarted;
+    filter_config_->server_context_ = server_context_;
+    filter_config_->drain_decision_ = drain_decision_;
+    filter_config_->drain_close_scope_ = Network::DrainDirection::InboundOnly;
+
+    ON_CALL(server_context_.options_, drainTime())
+        .WillByDefault(testing::Return(std::chrono::seconds(100)));
+    ON_CALL(read_callbacks_, connection()).WillByDefault(testing::ReturnRef(connection_));
+    ON_CALL(connection_, dispatcher()).WillByDefault(testing::ReturnRef(worker_thread_dispatcher_));
+  }
+
+  // Creates the filter and registers it with the connection, as a filter chain does. The runtime
+  // feature is read here, so a test overrides it first.
+  void createFilter() {
+    filter_ = std::make_shared<DynamicModuleNetworkFilter>(filter_config_);
+    filter_->initializeReadFilterCallbacks(read_callbacks_);
+  }
+
+  void* filterPtr() { return static_cast<void*>(filter_.get()); }
+
+  bool shouldDrainClose() {
+    return envoy_dynamic_module_callback_network_filter_should_drain_close(filterPtr());
+  }
+
+  uint64_t proactiveDrainDelayMs(uint64_t grace_period_ms) {
+    return envoy_dynamic_module_callback_network_filter_get_proactive_drain_delay_ms(
+        filterPtr(), grace_period_ms);
+  }
+
+  Network::ConnectionDrainEvent drainEvent(Server::DrainStrategy strategy) {
+    return {simTime().monotonicTime(), strategy};
+  }
+
+  // Captures the next post to the worker's dispatcher instead of running it.
+  void expectPost(Event::PostCb& captured) {
+    EXPECT_CALL(worker_thread_dispatcher_, post(_)).WillOnce([&captured](Event::PostCb cb) {
+      captured = std::move(cb);
+    });
+  }
+
+  Stats::IsolatedStoreImpl stats_;
+  NiceMock<Upstream::MockClusterManager> cluster_manager_;
+  NiceMock<Event::MockDispatcher> main_thread_dispatcher_;
+  NiceMock<Server::Configuration::MockServerFactoryContext> server_context_;
+  NiceMock<Network::MockDrainDecision> drain_decision_;
+  DynamicModuleNetworkFilterConfigSharedPtr filter_config_;
+  NiceMock<Network::MockReadFilterCallbacks> read_callbacks_;
+  NiceMock<Network::MockConnection> connection_;
+  NiceMock<Event::MockDispatcher> worker_thread_dispatcher_{"worker_0"};
+  std::shared_ptr<DynamicModuleNetworkFilter> filter_;
+};
+
+// The drain reaches the module from a posted callback, not inside the notification, and only once
+// however often the connection is notified.
+TEST_F(DynamicModuleNetworkFilterDrainTest, DrainStartedIsPostedOnce) {
+  createFilter();
+  filter_->onNewConnection();
+
+  Event::PostCb posted;
+  expectPost(posted);
+  connection_.raiseConnectionDrain(drainEvent(Server::DrainStrategy::Immediate));
+  EXPECT_EQ(std::vector<std::string>{"new_connection"}, g_drain_hooks);
+  ASSERT_TRUE(posted);
+
+  // A later drain neither posts again nor replaces the first one.
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Gradual));
+  testing::Mock::VerifyAndClearExpectations(&worker_thread_dispatcher_);
+
+  posted();
+  EXPECT_EQ((std::vector<std::string>{"new_connection", "drain_started"}), g_drain_hooks);
+  // The hook sees the immediate drain it was posted for.
+  EXPECT_EQ(std::vector<bool>{true}, g_should_drain_close_in_hook);
+}
+
+// The first drain decides. A gradual drain recorded first stays gradual when an immediate one
+// follows, so the decision at the start of its window is false.
+TEST_F(DynamicModuleNetworkFilterDrainTest, FirstDrainWins) {
+  createFilter();
+  ON_CALL(server_context_.api_.random_, random()).WillByDefault(testing::Return(0));
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Gradual));
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Immediate));
+  EXPECT_FALSE(shouldDrainClose());
+}
+
+// The connection replays an earlier drain inline when the filter registers, before the module has
+// seen the connection. The event waits for onNewConnection and runs after the module's new
+// connection hook.
+TEST_F(DynamicModuleNetworkFilterDrainTest, DrainDuringRegistrationWaitsForNewConnection) {
+  const Network::ConnectionDrainEvent event = drainEvent(Server::DrainStrategy::Immediate);
+  ON_CALL(connection_, addConnectionCallbacks(_))
+      .WillByDefault([this, event](Network::ConnectionCallbacks& callbacks) {
+        connection_.callbacks_.push_back(&callbacks);
+        callbacks.onDrain(event);
+      });
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).Times(0);
+  createFilter();
+  testing::Mock::VerifyAndClearExpectations(&worker_thread_dispatcher_);
+  EXPECT_TRUE(g_drain_hooks.empty());
+
+  Event::PostCb posted;
+  expectPost(posted);
+  filter_->onNewConnection();
+  ASSERT_TRUE(posted);
+  EXPECT_EQ(std::vector<std::string>{"new_connection"}, g_drain_hooks);
+  posted();
+  EXPECT_EQ((std::vector<std::string>{"new_connection", "drain_started"}), g_drain_hooks);
+}
+
+// A filter destroyed before the posted event runs is not called.
+TEST_F(DynamicModuleNetworkFilterDrainTest, NoDrainStartedAfterTheFilterIsGone) {
+  createFilter();
+  filter_->onNewConnection();
+  Event::PostCb posted;
+  expectPost(posted);
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Immediate));
+  filter_.reset();
+  posted();
+  EXPECT_EQ(std::vector<std::string>{"new_connection"}, g_drain_hooks);
+}
+
+// A connection that is closing or closed by the time the event runs does not raise it.
+TEST_F(DynamicModuleNetworkFilterDrainTest, NoDrainStartedOnAClosingConnection) {
+  for (const auto state :
+       {Network::Connection::State::Closing, Network::Connection::State::Closed}) {
+    g_drain_hooks.clear();
+    connection_.state_ = Network::Connection::State::Open;
+    createFilter();
+    filter_->onNewConnection();
+    Event::PostCb posted;
+    expectPost(posted);
+    filter_->onDrain(drainEvent(Server::DrainStrategy::Immediate));
+    connection_.state_ = state;
+    posted();
+    EXPECT_EQ(std::vector<std::string>{"new_connection"}, g_drain_hooks);
+    testing::Mock::VerifyAndClearExpectations(&worker_thread_dispatcher_);
+  }
+}
+
+// A module that exports no hook gets nothing scheduled, whether the drain comes before or after
+// the new connection, and still gets the drain decision.
+TEST_F(DynamicModuleNetworkFilterDrainTest, NoPostWithoutTheHook) {
+  filter_config_->on_network_filter_drain_started_ = nullptr;
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).Times(0);
+  createFilter();
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Immediate));
+  filter_->onNewConnection();
+  EXPECT_TRUE(shouldDrainClose());
+
+  createFilter();
+  filter_->onNewConnection();
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Immediate));
+  EXPECT_TRUE(shouldDrainClose());
+}
+
+// A filter whose module returned no in-module filter closes its connection on new connection and
+// never schedules the event.
+TEST_F(DynamicModuleNetworkFilterDrainTest, NoPostWithoutAnInModuleFilter) {
+  filter_config_->on_network_filter_new_ = testOnFilterNewFails;
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).Times(0);
+  createFilter();
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Immediate));
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter_->onNewConnection());
+  EXPECT_TRUE(g_drain_hooks.empty());
+}
+
+TEST_F(DynamicModuleNetworkFilterDrainTest, ShouldDrainCloseWithoutADrain) {
+  createFilter();
+  EXPECT_CALL(drain_decision_, drainClose(_)).Times(0);
+  EXPECT_FALSE(shouldDrainClose());
+}
+
+// An immediate drain closes at once, without a random number.
+TEST_F(DynamicModuleNetworkFilterDrainTest, ShouldDrainCloseImmediately) {
+  createFilter();
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Immediate));
+  EXPECT_CALL(server_context_.api_.random_, random()).Times(0);
+  EXPECT_TRUE(shouldDrainClose());
+}
+
+// A gradual drain ramps over the first half of the drain time, as the HTTP connection manager's
+// does. It never closes at the start and always closes from 50 of the 100 seconds on. Within the
+// ramp each call draws a random number, which decides it modulo the 50 second ramp against the
+// elapsed whole seconds.
+TEST_F(DynamicModuleNetworkFilterDrainTest, ShouldDrainCloseRampsOverHalfAGradualDrain) {
+  createFilter();
+  const MonotonicTime start = simTime().monotonicTime();
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Gradual));
+  EXPECT_CALL(server_context_.api_.random_, random()).WillOnce(testing::Return(0));
+  EXPECT_FALSE(shouldDrainClose());
+
+  // Draws of 74 and 75 are 24 and 25 within the ramp. Over the whole drain time they would both
+  // keep the connection open.
+  simTime().setMonotonicTime(start + std::chrono::seconds(25));
+  EXPECT_CALL(server_context_.api_.random_, random())
+      .WillOnce(testing::Return(74))
+      .WillOnce(testing::Return(75));
+  EXPECT_TRUE(shouldDrainClose());
+  EXPECT_FALSE(shouldDrainClose());
+
+  // 25.9 seconds count as 25, so a draw of 75 still keeps the connection open.
+  simTime().setMonotonicTime(start + std::chrono::milliseconds(25900));
+  EXPECT_CALL(server_context_.api_.random_, random()).WillOnce(testing::Return(75));
+  EXPECT_FALSE(shouldDrainClose());
+
+  simTime().setMonotonicTime(start + std::chrono::seconds(50));
+  EXPECT_CALL(server_context_.api_.random_, random()).Times(0);
+  EXPECT_TRUE(shouldDrainClose());
+}
+
+// With a 100 second drain time and a 1 second grace period, the delay ends in the window from
+// 66.666 to 99 seconds after the drain started. A draw of 0 gives its start and a draw of one less
+// than its 32334 ms span gives its end, both less the time elapsed since the drain started.
+TEST_F(DynamicModuleNetworkFilterDrainTest, ProactiveDrainDelaySpansTheEndOfTheWindow) {
+  createFilter();
+  const MonotonicTime start = simTime().monotonicTime();
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Gradual));
+  EXPECT_CALL(server_context_.api_.random_, random())
+      .WillOnce(testing::Return(0))
+      .WillOnce(testing::Return(32333))
+      .WillOnce(testing::Return(32334));
+  EXPECT_EQ(66666, proactiveDrainDelayMs(1000));
+  EXPECT_EQ(98999, proactiveDrainDelayMs(1000));
+  EXPECT_EQ(66666, proactiveDrainDelayMs(1000));
+
+  simTime().setMonotonicTime(start + std::chrono::seconds(10));
+  EXPECT_CALL(server_context_.api_.random_, random()).WillOnce(testing::Return(0));
+  EXPECT_EQ(56666, proactiveDrainDelayMs(1000));
+}
+
+// The delay is the same under the immediate strategy, since an idle connection reads nothing that
+// would let should_drain_close close it.
+TEST_F(DynamicModuleNetworkFilterDrainTest, ProactiveDrainDelayUnderAnImmediateDrain) {
+  createFilter();
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Immediate));
+  EXPECT_CALL(server_context_.api_.random_, random()).WillOnce(testing::Return(0));
+  EXPECT_EQ(66666, proactiveDrainDelayMs(1000));
+}
+
+// No delay without a drain, once the window has opened, or when the grace period leaves no window.
+TEST_F(DynamicModuleNetworkFilterDrainTest, NoProactiveDrainDelay) {
+  createFilter();
+  EXPECT_CALL(server_context_.api_.random_, random()).Times(0);
+  EXPECT_EQ(0, proactiveDrainDelayMs(1000));
+
+  const MonotonicTime start = simTime().monotonicTime();
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Gradual));
+  // The window starts at 66.666 seconds, so a grace period of 33.334 seconds or more closes it.
+  EXPECT_EQ(0, proactiveDrainDelayMs(33334));
+  EXPECT_EQ(0, proactiveDrainDelayMs(std::numeric_limits<uint64_t>::max()));
+
+  simTime().setMonotonicTime(start + std::chrono::milliseconds(66666));
+  EXPECT_EQ(0, proactiveDrainDelayMs(1000));
+}
+
+// A filter whose read callbacks are gone, and a filter in its destroy hook, give no delay.
+TEST_F(DynamicModuleNetworkFilterDrainTest, NoProactiveDrainDelayOutsideTheConnection) {
+  // A drain recorded before the callbacks go away would otherwise give a delay.
+  createFilter();
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Gradual));
+  filter_->setCallbacksForTest(nullptr);
+  EXPECT_EQ(0, proactiveDrainDelayMs(0));
+  filter_.reset();
+
+  filter_config_->on_network_filter_destroy_ = testOnDestroyAsksShouldDrainClose;
+  createFilter();
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Gradual));
+  EXPECT_EQ(66666, proactiveDrainDelayMs(0));
+  g_kept_filter_envoy_ptr = filterPtr();
+  g_proactive_drain_delay_in_destroy = 1;
+  filter_.reset();
+  EXPECT_EQ(0, g_proactive_drain_delay_in_destroy);
+}
+
+// A failing health check drains the connection of a DEFAULT listener without a drain notification,
+// and not that of a MODIFY_ONLY listener, whose drain type the filter reads from the connection.
+TEST_F(DynamicModuleNetworkFilterDrainTest, ShouldDrainCloseOnAFailedHealthCheck) {
+  ON_CALL(server_context_, healthCheckFailed()).WillByDefault(testing::Return(true));
+  createFilter();
+  EXPECT_TRUE(shouldDrainClose());
+
+  auto listener_info = std::make_shared<NiceMock<Network::MockListenerInfo>>();
+  ON_CALL(*listener_info, drainType())
+      .WillByDefault(testing::Return(envoy::config::listener::v3::Listener::MODIFY_ONLY));
+  connection_.stream_info_.downstream_connection_info_provider_->setListenerInfo(listener_info);
+  createFilter();
+  EXPECT_FALSE(shouldDrainClose());
+}
+
+// With the runtime feature off, the drain is dropped, as the HTTP connection manager drops it. No
+// event is posted and no proactive delay is given, and the decision comes from the drain decision
+// of the filter chain in the configured scope.
+TEST_F(DynamicModuleNetworkFilterDrainTest, ShouldDrainCloseWithTheRuntimeFeatureOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.use_connection_event_drain", "false"}});
+  createFilter();
+  filter_->onNewConnection();
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).Times(0);
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Immediate));
+  EXPECT_EQ(0, proactiveDrainDelayMs(1000));
+  EXPECT_CALL(drain_decision_, drainClose(Network::DrainDirection::InboundOnly))
+      .WillOnce(testing::Return(false))
+      .WillOnce(testing::Return(true));
+  EXPECT_FALSE(shouldDrainClose());
+  EXPECT_TRUE(shouldDrainClose());
+}
+
+// The filter reads the runtime feature when it is created. One created with it on keeps posting the
+// event and deciding from it after the feature is turned off.
+TEST_F(DynamicModuleNetworkFilterDrainTest, RuntimeFeatureOnIsLatched) {
+  createFilter();
+  filter_->onNewConnection();
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.use_connection_event_drain", "false"}});
+  Event::PostCb posted;
+  expectPost(posted);
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Immediate));
+  ASSERT_TRUE(posted);
+  posted();
+  EXPECT_EQ((std::vector<std::string>{"new_connection", "drain_started"}), g_drain_hooks);
+  EXPECT_CALL(drain_decision_, drainClose(_)).Times(0);
+  EXPECT_TRUE(shouldDrainClose());
+}
+
+// One created with the feature off keeps dropping the drain and asking the drain decision after
+// the feature is turned on.
+TEST_F(DynamicModuleNetworkFilterDrainTest, RuntimeFeatureOffIsLatched) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.use_connection_event_drain", "false"}});
+  createFilter();
+  filter_->onNewConnection();
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.use_connection_event_drain", "true"}});
+  EXPECT_CALL(worker_thread_dispatcher_, post(_)).Times(0);
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Immediate));
+  EXPECT_CALL(drain_decision_, drainClose(Network::DrainDirection::InboundOnly))
+      .WillOnce(testing::Return(false));
+  EXPECT_FALSE(shouldDrainClose());
+}
+
+// A filter whose read callbacks are gone, and a filter in its destroy hook, answer false.
+TEST_F(DynamicModuleNetworkFilterDrainTest, ShouldDrainCloseOutsideTheConnection) {
+  // A drain recorded before the callbacks go away would otherwise close the connection.
+  createFilter();
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Immediate));
+  filter_->setCallbacksForTest(nullptr);
+  EXPECT_FALSE(shouldDrainClose());
+  filter_.reset();
+
+  filter_config_->on_network_filter_destroy_ = testOnDestroyAsksShouldDrainClose;
+  createFilter();
+  filter_->onDrain(drainEvent(Server::DrainStrategy::Immediate));
+  EXPECT_TRUE(shouldDrainClose());
+  g_kept_filter_envoy_ptr = filterPtr();
+  filter_.reset();
+  EXPECT_EQ(std::vector<std::string>{"destroy"}, g_drain_hooks);
+  EXPECT_EQ(std::vector<bool>{false}, g_should_drain_close_in_hook);
 }
 
 } // namespace NetworkFilters

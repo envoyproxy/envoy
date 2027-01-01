@@ -2,6 +2,7 @@
 
 #include "source/common/stats/custom_stat_namespaces_impl.h"
 #include "source/extensions/filters/network/dynamic_modules/factory.h"
+#include "source/extensions/filters/network/dynamic_modules/filter.h"
 
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/event/mocks.h"
@@ -303,6 +304,62 @@ TEST_F(DynamicModuleNetworkFilterFactoryTest, LegacyBehaviorWithRuntimeGuard) {
 
   // Verify the custom namespace was registered.
   EXPECT_TRUE(custom_stat_namespaces.registered("custom_namespace"));
+}
+
+class DynamicModuleNetworkFilterFactoryDrainTest : public DynamicModuleNetworkFilterFactoryTest {
+public:
+  // Builds a filter through the factory, as a listener does, and gives it a connection.
+  std::shared_ptr<Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilter>
+  createFilter() {
+    envoy::extensions::filters::network::dynamic_modules::v3::DynamicModuleNetworkFilter config;
+    config.mutable_dynamic_module_config()->set_name("network_no_op");
+    config.set_filter_name("test_filter");
+    auto result = factory_.createFilterFactoryFromProto(config, context_);
+    EXPECT_OK(result);
+    Network::FilterSharedPtr filter;
+    NiceMock<Network::MockFilterManager> filter_manager;
+    EXPECT_CALL(filter_manager, addFilter(testing::_)).WillOnce(testing::SaveArg<0>(&filter));
+    result.value()(filter_manager);
+    ON_CALL(read_callbacks_.connection_, dispatcher())
+        .WillByDefault(testing::ReturnRef(worker_dispatcher_));
+    auto dm_filter = std::dynamic_pointer_cast<
+        Extensions::DynamicModules::NetworkFilters::DynamicModuleNetworkFilter>(filter);
+    dm_filter->initializeReadFilterCallbacks(read_callbacks_);
+    return dm_filter;
+  }
+
+  NiceMock<Event::MockDispatcher> worker_dispatcher_{"worker_0"};
+  NiceMock<Network::MockReadFilterCallbacks> read_callbacks_;
+};
+
+// With the connection drain feature off, the filter asks the drain decision of the factory
+// context, in the scope its listener's direction gives.
+TEST_F(DynamicModuleNetworkFilterFactoryDrainTest, LegacyDrainDecisionFollowsTheDirection) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.use_connection_event_drain", "false"}});
+
+  ON_CALL(context_, direction()).WillByDefault(testing::Return(envoy::config::core::v3::INBOUND));
+  auto inbound = createFilter();
+  EXPECT_CALL(context_.drain_manager_, drainClose(Network::DrainDirection::InboundOnly))
+      .WillOnce(testing::Return(true));
+  EXPECT_TRUE(inbound->shouldDrainClose());
+
+  ON_CALL(context_, direction()).WillByDefault(testing::Return(envoy::config::core::v3::OUTBOUND));
+  auto outbound = createFilter();
+  EXPECT_CALL(context_.drain_manager_, drainClose(Network::DrainDirection::All))
+      .WillOnce(testing::Return(false));
+  EXPECT_FALSE(outbound->shouldDrainClose());
+}
+
+// With the connection drain feature on, the default, the filter decides from the server context,
+// whose failed health check drains a DEFAULT listener's connection without a drain notification.
+TEST_F(DynamicModuleNetworkFilterFactoryDrainTest, ConnectionDrainDecisionUsesTheServerContext) {
+  auto filter = createFilter();
+  EXPECT_CALL(context_.drain_manager_, drainClose(testing::_)).Times(0);
+  EXPECT_FALSE(filter->shouldDrainClose());
+  ON_CALL(context_.server_factory_context_, healthCheckFailed())
+      .WillByDefault(testing::Return(true));
+  EXPECT_TRUE(filter->shouldDrainClose());
 }
 
 } // namespace Configuration
