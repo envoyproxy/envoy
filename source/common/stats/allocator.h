@@ -1,12 +1,16 @@
 #pragma once
 
+#include <atomic>
+#include <thread>
 #include <vector>
 
+#include "envoy/event/dispatcher.h"
 #include "envoy/stats/sink.h"
 #include "envoy/stats/stats.h"
 
 #include "source/common/common/thread.h"
 #include "source/common/common/thread_synchronizer.h"
+#include "source/common/stats/deferred_metric_deleter.h"
 #include "source/common/stats/metric_impl.h"
 
 #include "absl/container/flat_hash_set.h"
@@ -116,6 +120,56 @@ public:
   void markGaugeForDeletion(const GaugeSharedPtr& gauge);
   void markTextReadoutForDeletion(const TextReadoutSharedPtr& text_readout);
 
+  /**
+   * Starts deferring the deletion of stats released on other threads to `main_thread_dispatcher`;
+   * see `deferDeletion()`. Must be called on the thread that runs `main_thread_dispatcher`.
+   * `ThreadLocalStoreImpl` calls this on the main thread when it initializes stats threading.
+   */
+  void initializeThreading(Event::Dispatcher& main_thread_dispatcher);
+
+  /**
+   * Stops deferring deletions and deletes the stats still waiting for the main thread. Must be
+   * called on the main thread, before the dispatcher passed to `initializeThreading()` is
+   * destroyed. Stats released afterwards are deleted by the releasing thread.
+   */
+  void shutdownThreading();
+
+  /**
+   * Called with a stat whose last reference was just released. Code outside the scopes can hold
+   * the last reference to a stat, as when eviction drops the scope's reference, and release it on
+   * any thread. On any thread other than the one that called `initializeThreading()`, while
+   * deferral is active, this queues the stat for deletion on the main thread. The stat may be
+   * deleted before this returns, so the caller must not touch it once this returns true.
+   * @param metric the stat to delete, which may wrap the stat whose reference was released.
+   * @return true if `metric` will be deleted on the main thread, or false if the caller must
+   *         delete it.
+   */
+  bool deferDeletion(Metric& metric);
+
+  /**
+   * @return whether stats are waiting to be deleted on the main thread, exposed for testing.
+   */
+  bool hasDeferredDeletionsForTest() const { return !deferred_deleter_.empty(); }
+
+#ifndef NDEBUG
+  /**
+   * While enabled, debug builds assert that stats from this allocator are destroyed on the main
+   * thread. Release builds compile the check out. Main-thread code such as a stats sink can then
+   * read stats by reference, without holding a reference count, but only within the main-thread
+   * callback that found them, and only if that callback frees no stats: the deferred deleter and
+   * scope cleanup completions free stats in later main-thread callbacks, so a stat found in an
+   * earlier callback may since have been released and queued for deletion.
+   * `ThreadLocalStoreImpl` enables this while stats threading is active. An allocator used without
+   * stats threading, such as the one owned by `IsolatedStoreImpl`, leaves it disabled.
+   */
+  void setRequireMainThreadDeletion(bool require) {
+    require_main_thread_deletion_.store(require, std::memory_order_relaxed);
+  }
+  bool requireMainThreadDeletion() const {
+    return require_main_thread_deletion_.load(std::memory_order_relaxed);
+  }
+#endif
+
 protected:
   virtual Counter* makeCounterInternal(StatName name, StatName tag_extracted_name,
                                        StatNameTagSpan stat_name_tags);
@@ -147,6 +201,19 @@ private:
   SymbolTable& symbol_table_;
 
   Thread::ThreadSynchronizer sync_;
+
+#ifndef NDEBUG
+  // Atomic because the main thread sets it while other threads may be destroying stats.
+  std::atomic<bool> require_main_thread_deletion_{false};
+#endif
+
+  // The thread that called initializeThreading(), which runs the main thread dispatcher.
+  std::atomic<std::thread::id> main_thread_id_{std::thread::id()};
+
+  // Deletes on the main thread the stats released on other threads; see deferDeletion(). Declared
+  // after the members that the destructors of the stats it deletes use, and before the retained
+  // stats below, whose release while the allocator is destroyed calls deferDeletion().
+  DeferredMetricDeleter deferred_deleter_;
 
   // Retain storage for deleted stats; these are no longer in maps because
   // the matcher-pattern was established after they were created. Since the

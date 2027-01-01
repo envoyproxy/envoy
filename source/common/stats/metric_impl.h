@@ -114,6 +114,11 @@ public:
   bool noTagExtraction() const override { return false; }
   void markAsNoTagExtraction() override {}
 
+  // Allocator-backed stats and parent histograms, the metrics that evictable scopes hold, override
+  // these; other metrics are never held by an evictable scope.
+  bool evictable() const override { return false; }
+  void markEvictable() override {}
+
 protected:
   void clear(SymbolTable& symbol_table) { helper_.clear(symbol_table); }
 

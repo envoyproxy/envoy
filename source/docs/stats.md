@@ -44,6 +44,23 @@ This implementation is complicated so here is a rough overview of the threading 
  * Scopes are entirely owned by the caller. The store only keeps weak pointers.
  * When a scope is destroyed, a cache flush operation is posted on all threads to flush any
    cached data owned by the destroyed scope.
+ * While threading is active, stats are destroyed on the main thread. The stats of a destroyed
+   scope are released by the completion callback of its cache flush, which runs on the main thread
+   once every thread has flushed its cache. Debug builds assert this in the stat destructors.
+   Stores that never initialize threading, such as `IsolatedStoreImpl`, are exempt.
+ * Code outside the scopes can hold stat references too. If such code holds the last reference to
+   a stat and releases it on another thread, the allocator queues the stat for deletion on the main
+   thread. Only eviction is expected to leave such references behind, so debug builds assert when
+   the last reference to a stat that no evictable scope has held is released on another thread.
+   Code that holds stat references beyond the life of their scopes, such as a bootstrap dynamic
+   module stats iterator, should release them on the main thread, or off it with
+   `Stats::releaseOnMainThreadIfLast()`, which drops every reference that is not the last one to
+   its stat right away and posts only the others to the main thread.
+ * Main-thread code, such as a stats sink during a flush, can read stats by reference without
+   holding a reference count, but only within the main-thread callback that found them, and only
+   if that callback frees no stats. The deferred deleter and scope cleanup completions free stats
+   in later main-thread callbacks, so code that keeps a stat across callbacks must hold a
+   reference to it.
  * Scopes use a unique incrementing ID for the cache key. This ensures that if a new scope is
    created at the same address as a recently deleted scope, cache references will not accidentally
    reference the old scope which may be about to be cache flushed.

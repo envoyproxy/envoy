@@ -4,11 +4,13 @@
 
 #include "envoy/stats/sink.h"
 
+#include "source/common/common/thread.h"
 #include "source/common/stats/allocator.h"
 
 #include "test/common/stats/stat_test_utility.h"
 #include "test/test_common/logging.h"
 #include "test/test_common/thread_factory_for_test.h"
+#include "test/test_common/utility.h"
 
 #include "absl/synchronization/notification.h"
 #include "gmock/gmock-matchers.h"
@@ -263,6 +265,93 @@ TEST_F(AllocatorTest, RefCountCrossThreadFinalRelease) {
     // must now yield a fresh counter.
     EXPECT_EQ(0, alloc_.makeCounter(counter_name, StatName(), {})->value());
   }
+}
+
+// While main-thread deletion is required, debug builds assert when the last reference to a stat
+// is released on another thread.
+TEST_F(AllocatorTest, RequireMainThreadDeletion) {
+  const StatName counter_name = makeStat("counter.name");
+  Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
+#ifndef NDEBUG
+  EXPECT_FALSE(alloc_.requireMainThreadDeletion());
+  alloc_.setRequireMainThreadDeletion(true);
+  EXPECT_TRUE(alloc_.requireMainThreadDeletion());
+#endif
+
+  CounterSharedPtr counter = alloc_.makeCounter(counter_name, StatName(), {});
+#if TEST_THREAD_SUPPORTED
+  // Elsewhere the thread assertions are compiled out.
+  EXPECT_DEBUG_DEATH(thread_factory.createThread([&counter]() { counter.reset(); })->join(),
+                     "isMainThread");
+#endif
+  counter.reset(); // Releasing the stat on the main or test thread is allowed.
+
+#ifndef NDEBUG
+  alloc_.setRequireMainThreadDeletion(false);
+#endif
+  counter = alloc_.makeCounter(counter_name, StatName(), {});
+  thread_factory.createThread([&counter]() { counter.reset(); })->join();
+  EXPECT_EQ(nullptr, alloc_.findCounter(counter_name));
+}
+
+// Stats are deleted inline only on the thread that initialized threading, which runs the main
+// thread dispatcher. Another thread defers, even one that `Thread::MainThread` considers the main
+// or test thread, such as the process's first thread when Envoy runs its main thread on another
+// one, as Envoy Mobile does.
+TEST_F(AllocatorTest, DefersDeletionOffThreadThatInitializedThreading) {
+  Api::ApiPtr api = Api::createApiForTest();
+  Event::DispatcherPtr main_thread_dispatcher = api->allocateDispatcher("main_thread");
+  Thread::threadFactoryForTest()
+      .createThread([&]() { alloc_.initializeThreading(*main_thread_dispatcher); })
+      ->join();
+
+  const StatName counter_name = makeStat("counter");
+  CounterSharedPtr counter = alloc_.makeCounter(counter_name, StatName(), {});
+  counter.reset();
+  EXPECT_EQ(nullptr, alloc_.findCounter(counter_name));
+  EXPECT_TRUE(alloc_.hasDeferredDeletionsForTest());
+
+  alloc_.shutdownThreading();
+  EXPECT_FALSE(alloc_.hasDeferredDeletionsForTest());
+}
+
+// The allocator holds the stats marked for deletion until it is destroyed. Releasing one then
+// consults the deferred deleter, which must still be alive. MSAN builds, which check for use after
+// destruction, catch a deleter destroyed first.
+TEST_F(AllocatorTest, DestroyWithStatMarkedForDeletion) {
+  auto alloc = std::make_unique<Allocator>(symbol_table_);
+  CounterSharedPtr counter = alloc->makeCounter(makeStat("counter"), StatName(), {});
+  alloc->markCounterForDeletion(counter);
+  counter.reset();
+  alloc.reset();
+}
+
+// A reference that is not the last one to a stat can be dropped without taking the allocator's
+// lock or freeing the stat; the last one is left alone.
+TEST_F(AllocatorTest, ResetIfNotLast) {
+  const StatName counter_name = makeStat("counter");
+  CounterSharedPtr counter = alloc_.makeCounter(counter_name, StatName(), {});
+  CounterSharedPtr counter_copy = counter;
+  EXPECT_TRUE(counter_copy.resetIfNotLast());
+  EXPECT_EQ(nullptr, counter_copy);
+  EXPECT_EQ(1, counter->use_count());
+  EXPECT_FALSE(counter.resetIfNotLast());
+  EXPECT_EQ(1, counter->use_count());
+  EXPECT_EQ(counter.get(), alloc_.findCounter(counter_name).get());
+
+  GaugeSharedPtr gauge =
+      alloc_.makeGauge(makeStat("gauge"), StatName(), {}, Gauge::ImportMode::Accumulate);
+  GaugeSharedPtr gauge_copy = gauge;
+  EXPECT_TRUE(gauge_copy.resetIfNotLast());
+  EXPECT_FALSE(gauge.resetIfNotLast());
+  EXPECT_EQ(1, gauge->use_count());
+
+  TextReadoutSharedPtr text_readout =
+      alloc_.makeTextReadout(makeStat("text_readout"), StatName(), {});
+  TextReadoutSharedPtr text_readout_copy = text_readout;
+  EXPECT_TRUE(text_readout_copy.resetIfNotLast());
+  EXPECT_FALSE(text_readout.resetIfNotLast());
+  EXPECT_EQ(1, text_readout->use_count());
 }
 
 TEST_F(AllocatorTest, HiddenGauge) {

@@ -124,11 +124,14 @@ public:
   bool used() const override;
   void markUnused() override;
   bool hidden() const override;
+  bool evictable() const override { return evictable_; }
+  void markEvictable() override { evictable_ = true; }
 
   // RefcountInterface
   void incRefCount() override;
   bool decRefCount() override;
   uint32_t use_count() const override { return ref_count_.load(std::memory_order_relaxed); }
+  bool decRefCountIfNotLast() override { return tryDecRefCountFastPath(ref_count_); }
 
   // Indicates that the ThreadLocalStore is shutting down, so no need to clear its histogram_set_.
   void setShuttingDown(bool shutting_down) { shutting_down_ = shutting_down; }
@@ -151,6 +154,7 @@ private:
   std::list<TlsHistogramSharedPtr> tls_histograms_ ABSL_GUARDED_BY(merge_lock_);
   bool merged_{false};
   std::atomic<bool> shutting_down_{false};
+  std::atomic<bool> evictable_{false};
   std::atomic<uint32_t> ref_count_{0};
   const uint64_t id_; // Index into TlsCache::histogram_cache_.
 };
@@ -241,6 +245,11 @@ public:
 
   bool decHistogramRefCount(ParentHistogramImpl& histogram, std::atomic<uint32_t>& ref_count);
   void releaseHistogramCrossThread(uint64_t histogram_id);
+  // Whether debug builds assert that stats are destroyed on the main thread; see
+  // `Allocator::setRequireMainThreadDeletion()`.
+#ifndef NDEBUG
+  bool requireMainThreadDeletion() const { return alloc_.requireMainThreadDeletion(); }
+#endif
 
   const TagProducer& tagProducer() const { return *tag_producer_; }
   void extractAndAppendTags(StatName name, StatNamePool& pool, StatNameTagVector& tags) override;
@@ -488,6 +497,12 @@ private:
     const CentralCacheEntrySharedPtr& centralCacheLockHeld() const
         ABSL_EXCLUSIVE_LOCKS_REQUIRED(parent_.lock_) {
       return central_cache_;
+    }
+
+    // Moves the central cache out of this scope, which is being destroyed.
+    CentralCacheEntrySharedPtr releaseCentralCacheLockHeld()
+        ABSL_EXCLUSIVE_LOCKS_REQUIRED(parent_.lock_) {
+      return std::move(central_cache_);
     }
 
     CentralCacheEntrySharedPtr&
