@@ -647,6 +647,12 @@ public:
   virtual Status dispatch(Buffer::Instance& data) PURE;
 
   /**
+   * Dispatch the end of incoming connection data after all buffered input has been dispatched.
+   * Most codecs represent end-of-stream within dispatched data and do not need this callback.
+   */
+  virtual void dispatchEndStream() {}
+
+  /**
    * Indicate "go away" to the remote. No new streams can be created beyond this point.
    */
   virtual void goAway() PURE;

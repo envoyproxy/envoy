@@ -30,6 +30,67 @@ using testing::StrEq;
 namespace Envoy {
 namespace Http {
 
+TEST_F(HttpConnectionManagerImplTest, EndStreamAfterDataIsDispatchedToHttp1Codec) {
+  setup(SetupOpts().setTracing(false));
+
+  InSequence sequence;
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([](Buffer::Instance& data) -> Http::Status {
+    data.drain(data.length());
+    return Http::okStatus();
+  });
+  EXPECT_CALL(*codec_, dispatchEndStream());
+
+  Buffer::OwnedImpl fake_input("abcd");
+  conn_manager_->onData(fake_input, true);
+}
+
+TEST_F(HttpConnectionManagerImplTest, ConnectRequestDoesNotEnableHalfCloseWithRuntimeDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.http1_connect_downstream_half_close", "false"}});
+  setup(SetupOpts().setTracing(false));
+
+  EXPECT_CALL(filter_factory_, createUpgradeFilterChain("CONNECT", _, _)).WillOnce(Return(true));
+  EXPECT_CALL(filter_callbacks_.connection_, enableHalfClose(_)).Times(0);
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
+    RequestDecoder* decoder = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host:80"}, {":method", "CONNECT"}}};
+    decoder->decodeHeaders(std::move(headers), false);
+
+    data.drain(data.length());
+    return Http::okStatus();
+  });
+
+  Buffer::OwnedImpl fake_input("abcd");
+  conn_manager_->onData(fake_input, false);
+
+  expectOnDestroy();
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+}
+
+TEST_F(HttpConnectionManagerImplTest, ConnectRequestEnablesHalfClose) {
+  setup(SetupOpts().setTracing(false));
+
+  EXPECT_CALL(filter_factory_, createUpgradeFilterChain("CONNECT", _, _)).WillOnce(Return(true));
+  EXPECT_CALL(filter_callbacks_.connection_, enableHalfClose(true));
+  EXPECT_CALL(*codec_, dispatch(_)).WillOnce([&](Buffer::Instance& data) -> Http::Status {
+    RequestDecoder* decoder = &conn_manager_->newStream(response_encoder_);
+    RequestHeaderMapPtr headers{
+        new TestRequestHeaderMapImpl{{":authority", "host:80"}, {":method", "CONNECT"}}};
+    decoder->decodeHeaders(std::move(headers), false);
+
+    data.drain(data.length());
+    return Http::okStatus();
+  });
+
+  Buffer::OwnedImpl fake_input("abcd");
+  conn_manager_->onData(fake_input, false);
+
+  expectOnDestroy();
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+}
+
 TEST_F(HttpConnectionManagerImplTest, HeaderOnlyRequestAndResponse) {
   setup(SetupOpts().setTracing(false));
 
