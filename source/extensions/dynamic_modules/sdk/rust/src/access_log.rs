@@ -846,7 +846,9 @@ impl LogContext {
 
   /// Get the upstream remote address (backend) as an IP address buffer and port.
   ///
-  /// Returns `None` if the address is not available or is not an IP address.
+  /// This is the remote address the upstream connection reached, which can differ from the
+  /// selected host's address. Returns `None` if none was recorded, as after a failed connect, or
+  /// the address is not an IP address.
   pub fn upstream_remote_address(&self) -> Option<(EnvoyBuffer<'_>, u32)> {
     self.get_address(abi::envoy_dynamic_module_callback_access_logger_get_upstream_remote_address)
   }
@@ -1212,11 +1214,11 @@ impl LogContext {
     )
   }
 
-  /// Get a value from the filter state.
+  /// Get a value from the filter state. A bytes value, such as one an HTTP filter set with
+  /// `set_filter_state_bytes`, is returned as stored, and any other object as its serialized
+  /// string.
   ///
-  /// Note: This is not currently supported and always returns `None`.
-  /// Filter state serialization requires allocation which is incompatible
-  /// with the zero-copy ABI design.
+  /// Returns `None` if the key is absent or its object cannot be serialized.
   pub fn get_filter_state(&self, key: &str) -> Option<EnvoyBuffer<'_>> {
     let key_buf = abi::envoy_dynamic_module_type_module_buffer {
       ptr: key.as_ptr() as *const _,
@@ -1309,20 +1311,16 @@ impl LogContext {
     }
   }
 
-  /// Get the trace ID.
+  /// Get the trace ID of the active span.
   ///
-  /// Note: This is not currently supported and always returns `None`.
-  /// The tracing span interface does not expose trace IDs in a way that
-  /// allows zero-copy access.
+  /// Returns `None` if the log has no active span or its trace ID is empty.
   pub fn get_trace_id(&self) -> Option<EnvoyBuffer<'_>> {
     self.get_envoy_buffer(abi::envoy_dynamic_module_callback_access_logger_get_trace_id)
   }
 
-  /// Get the span ID.
+  /// Get the span ID of the active span.
   ///
-  /// Note: This is not currently supported and always returns `None`.
-  /// The tracing span interface does not expose span IDs in a way that
-  /// allows zero-copy access.
+  /// Returns `None` if the log has no active span or its span ID is empty.
   pub fn get_span_id(&self) -> Option<EnvoyBuffer<'_>> {
     self.get_envoy_buffer(abi::envoy_dynamic_module_callback_access_logger_get_span_id)
   }

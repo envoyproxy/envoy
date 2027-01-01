@@ -1,4 +1,5 @@
 #include "source/common/network/address_impl.h"
+#include "source/common/router/string_accessor_impl.h"
 #include "source/common/stream_info/filter_state_impl.h"
 #include "source/extensions/access_loggers/dynamic_modules/access_log.h"
 #include "source/extensions/dynamic_modules/abi/abi.h"
@@ -8,6 +9,7 @@
 #include "test/mocks/router/mocks.h"
 #include "test/mocks/ssl/mocks.h"
 #include "test/mocks/stream_info/mocks.h"
+#include "test/mocks/tracing/mocks.h"
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/mocks/upstream/host.h"
 #include "test/test_common/utility.h"
@@ -1015,13 +1017,25 @@ TEST_F(DynamicModuleAccessLogAbiTest, FilterStateFieldFalseCases) {
   }
 }
 
-TEST_F(DynamicModuleAccessLogAbiTest, GetFilterStateAlwaysFalse) {
+TEST_F(DynamicModuleAccessLogAbiTest, GetFilterState) {
+  stream_info_.filterState()->setData("bytes", std::make_shared<Router::StringAccessorImpl>("v1"),
+                                      StreamInfo::FilterState::FilterChain);
+  stream_info_.filterState()->setData("object", std::make_shared<FieldObject>("192.0.2.9"),
+                                      StreamInfo::FilterState::FilterChain);
   Formatter::Context log_context(nullptr, nullptr, nullptr);
   void* env_ptr = createThreadLocalLogger(log_context, stream_info_);
 
-  envoy_dynamic_module_type_module_buffer key = {"k", 1};
-  envoy_dynamic_module_type_envoy_buffer result;
-  EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state(env_ptr, key, &result));
+  // The key is a prefix of a longer string, so a read that ignores its length finds no value.
+  envoy_dynamic_module_type_envoy_buffer result = {nullptr, 0};
+  EXPECT_TRUE(envoy_dynamic_module_callback_access_logger_get_filter_state(
+      env_ptr, {"bytes.extra", 5}, &result));
+  EXPECT_EQ("v1", absl::string_view(result.ptr, result.length));
+
+  // An absent key, or an object with no serialized form, reads false.
+  EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state(env_ptr, {"missing", 7},
+                                                                            &result));
+  EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_filter_state(env_ptr, {"object", 6},
+                                                                            &result));
 }
 
 // =============================================================================
@@ -1147,11 +1161,16 @@ TEST_F(DynamicModuleAccessLogAbiTest, GetUpstreamAddresses) {
       new Network::Address::Ipv4Instance("192.168.1.2", 20000)};
   auto remote_addr = Network::Address::InstanceConstSharedPtr{
       new Network::Address::Ipv4Instance("192.168.1.1", 80)};
+  // The host's primary address differs from the address the connection reached, as it does when
+  // happy eyeballs connects to another address of the host.
+  auto host_addr = Network::Address::InstanceConstSharedPtr{
+      new Network::Address::Ipv4Instance("192.168.1.9", 8080)};
 
   auto upstream_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  ON_CALL(*upstream_host, address()).WillByDefault(testing::Return(remote_addr));
+  ON_CALL(*upstream_host, address()).WillByDefault(testing::Return(host_addr));
 
   stream_info_.upstream_info_->setUpstreamLocalAddress(local_addr);
+  stream_info_.upstream_info_->setUpstreamRemoteAddress(remote_addr);
   stream_info_.upstream_info_->setUpstreamHost(upstream_host);
 
   Formatter::Context log_context(nullptr, nullptr, nullptr);
@@ -1175,9 +1194,26 @@ TEST_F(DynamicModuleAccessLogAbiTest, GetUpstreamRemoteAddressNonIp) {
   auto non_ip =
       Network::Address::InstanceConstSharedPtr(new Network::Address::EnvoyInternalInstance(
           "internal-upstream", "", &Network::SocketInterfaceSingleton::get()));
+  stream_info_.upstream_info_->setUpstreamRemoteAddress(non_ip);
+
+  Formatter::Context log_context(nullptr, nullptr, nullptr);
+  void* env_ptr = createThreadLocalLogger(log_context, stream_info_);
+
+  envoy_dynamic_module_type_envoy_buffer addr;
+  uint32_t port;
+  EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_upstream_remote_address(
+      env_ptr, &addr, &port));
+}
+
+// A host was selected but no upstream connection was established, as after a connect failure, so
+// there is no upstream remote address to return.
+TEST_F(DynamicModuleAccessLogAbiTest, GetUpstreamRemoteAddressNoConnection) {
+  auto host_addr = Network::Address::InstanceConstSharedPtr{
+      new Network::Address::Ipv4Instance("192.168.1.9", 8080)};
   auto upstream_host = std::make_shared<NiceMock<Upstream::MockHostDescription>>();
-  ON_CALL(*upstream_host, address()).WillByDefault(testing::Return(non_ip));
+  ON_CALL(*upstream_host, address()).WillByDefault(testing::Return(host_addr));
   stream_info_.upstream_info_->setUpstreamHost(upstream_host);
+  stream_info_.upstream_info_->setUpstreamRemoteAddress(nullptr);
 
   Formatter::Context log_context(nullptr, nullptr, nullptr);
   void* env_ptr = createThreadLocalLogger(log_context, stream_info_);
@@ -2399,12 +2435,20 @@ TEST_F(DynamicModuleAccessLogAbiTest, GetUpstreamConnectionPoolReadyDurationNoUp
 }
 
 // =============================================================================
-// Tracing Tests (Unsupported functionality check)
+// Tracing Tests
 // =============================================================================
 
-TEST_F(DynamicModuleAccessLogAbiTest, TracingUnsupported) {
-  Formatter::Context log_context(nullptr, nullptr, nullptr);
+// Outside the module's log callback there is no log context, so a read of the trace and span IDs
+// returns false without calling the span. access_log_test.cc reads them inside the callback.
+TEST_F(DynamicModuleAccessLogAbiTest, GetTraceAndSpanIdOutsideLogEvent) {
+  NiceMock<Tracing::MockSpan> span;
+  EXPECT_CALL(span, getTraceId()).Times(0);
+  EXPECT_CALL(span, getSpanId()).Times(0);
+  Formatter::Context log_context(nullptr, nullptr, nullptr, {}, AccessLog::AccessLogType::NotSet,
+                                 &span);
   void* env_ptr = createThreadLocalLogger(log_context, stream_info_);
+  logger_->log_context_ = nullptr;
+  logger_->stream_info_ = nullptr;
 
   envoy_dynamic_module_type_envoy_buffer result;
   EXPECT_FALSE(envoy_dynamic_module_callback_access_logger_get_trace_id(env_ptr, &result));

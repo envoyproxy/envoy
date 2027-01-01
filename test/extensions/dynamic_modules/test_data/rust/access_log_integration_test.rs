@@ -205,7 +205,7 @@ impl AccessLogger for TestAccessLogger {
     let _dm_number = ctx.get_dynamic_metadata_number("test_filter", "handshake_state");
     let _dm_bool = ctx.get_dynamic_metadata_bool("test_filter", "tls_enabled");
 
-    // Test tracing (stubs that always return None).
+    // Test tracing.
     let _trace_id = ctx.get_trace_id();
     let _span_id = ctx.get_span_id();
 

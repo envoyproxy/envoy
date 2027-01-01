@@ -33,6 +33,7 @@ envoy_cc_library(
     deps = [
         ":access_log_config_lib",
         "//envoy/access_log:access_log_interface",
+        "//envoy/router:string_accessor_interface",
         "//source/common/http:header_utility_lib",
         "//source/common/http:utility_lib",
         "//source/extensions/access_loggers/common:access_log_base",

@@ -1,3 +1,5 @@
+#include "envoy/router/string_accessor.h"
+
 #include "source/common/http/header_utility.h"
 #include "source/common/http/utility.h"
 #include "source/common/stats/utility.h"
@@ -19,10 +21,57 @@ namespace Stats = Envoy::Stats;
 namespace Tracing = Envoy::Tracing;
 
 using Envoy::Extensions::AccessLoggers::DynamicModules::DynamicModuleAccessLogConfig;
+using Envoy::Extensions::AccessLoggers::DynamicModules::LogEventScratch;
 using Envoy::Extensions::AccessLoggers::DynamicModules::ThreadLocalLogger;
 using Envoy::Extensions::DynamicModules::ContextAccessor;
 using Envoy::Extensions::DynamicModules::HeadersMapOptConstRef;
 using Envoy::Extensions::DynamicModules::MetricRegistry;
+
+// The scratch of the current log event, made on its first use.
+LogEventScratch& logEventScratch(ThreadLocalLogger& logger) {
+  if (logger.log_event_scratch_ == nullptr) {
+    logger.log_event_scratch_ = std::make_unique<LogEventScratch>();
+  }
+  return *logger.log_event_scratch_;
+}
+
+// Reads one ID of the active span into the log event's scratch on the first read of the event, so
+// every buffer returned during the event stays valid until the log callback returns. The span
+// returns its IDs by value, so they cannot be borrowed from it. An empty ID, as an untraced
+// request's span returns, is not kept, so it makes no scratch.
+bool getActiveSpanId(envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
+                     std::optional<std::string> LogEventScratch::* slot,
+                     std::string (Tracing::Span::*getter)() const,
+                     envoy_dynamic_module_type_envoy_buffer* result) {
+  if (result == nullptr) {
+    return false;
+  }
+  *result = {nullptr, 0};
+  auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
+  // Outside a log event there is no span to read.
+  if (logger->log_context_ == nullptr) {
+    return false;
+  }
+  if (logger->log_event_scratch_ != nullptr) {
+    const std::optional<std::string>& kept = logger->log_event_scratch_.get()->*slot;
+    if (kept.has_value()) {
+      *result = {kept->data(), kept->size()};
+      return true;
+    }
+  }
+  const auto span = logger->log_context_->activeSpan();
+  if (!span.has_value()) {
+    return false;
+  }
+  std::string id = (span.ref().*getter)();
+  if (id.empty()) {
+    return false;
+  }
+  std::optional<std::string>& kept = logEventScratch(*logger).*slot;
+  kept = std::move(id);
+  *result = {kept->data(), kept->size()};
+  return true;
+}
 
 } // namespace
 
@@ -200,11 +249,11 @@ bool envoy_dynamic_module_callback_access_logger_get_upstream_remote_address(
     envoy_dynamic_module_type_envoy_buffer* address_out, uint32_t* port_out) {
   auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
   const auto upstream = logger->stream_info_->upstreamInfo();
-  if (!upstream.has_value() || !upstream->upstreamHost() || !upstream->upstreamHost()->address()) {
+  if (!upstream.has_value() || !upstream->upstreamRemoteAddress()) {
     return false;
   }
 
-  const auto& address = upstream->upstreamHost()->address();
+  const auto& address = upstream->upstreamRemoteAddress();
   if (address->type() != Network::Address::Type::Ip) {
     return false;
   }
@@ -736,12 +785,32 @@ bool envoy_dynamic_module_callback_access_logger_get_dynamic_metadata_bool(
 bool envoy_dynamic_module_callback_access_logger_get_filter_state(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_module_buffer key, envoy_dynamic_module_type_envoy_buffer* result) {
-  // Note: FilterState access is not currently supported. FilterState serialization requires
-  // allocation, but the ABI uses zero-copy pointers.
-  UNREFERENCED_PARAMETER(logger_envoy_ptr);
-  UNREFERENCED_PARAMETER(key);
-  UNREFERENCED_PARAMETER(result);
-  return false;
+  auto* logger = static_cast<ThreadLocalLogger*>(logger_envoy_ptr);
+  // Outside a log event there is no stream to read.
+  if (result == nullptr || logger->stream_info_ == nullptr) {
+    return false;
+  }
+  const auto* object = logger->stream_info_->filterState().getDataReadOnlyGeneric(
+      absl::string_view(key.ptr, key.length));
+  if (object == nullptr) {
+    return false;
+  }
+  // A bytes value is returned as stored, without a copy.
+  if (const auto* bytes = dynamic_cast<const Envoy::Router::StringAccessor*>(object);
+      bytes != nullptr) {
+    const absl::string_view value = bytes->asString();
+    *result = {value.data(), value.size()};
+    return true;
+  }
+  // Any other object is returned as its serialized string, copied into the log event's scratch.
+  auto serialized = object->serializeAsString();
+  if (!serialized.has_value()) {
+    return false;
+  }
+  const std::string& value =
+      logEventScratch(*logger).filter_state_values_.emplace_back(std::move(*serialized));
+  *result = {value.data(), value.size()};
+  return true;
 }
 
 bool envoy_dynamic_module_callback_access_logger_get_local_reply_body(
@@ -791,21 +860,15 @@ bool envoy_dynamic_module_callback_access_logger_get_filter_state_field_int(
 bool envoy_dynamic_module_callback_access_logger_get_trace_id(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result) {
-  // Note: Tracing span access is not currently supported. The Span interface doesn't expose
-  // trace/span IDs in a way that allows zero-copy access.
-  UNREFERENCED_PARAMETER(logger_envoy_ptr);
-  UNREFERENCED_PARAMETER(result);
-  return false;
+  return getActiveSpanId(logger_envoy_ptr, &LogEventScratch::trace_id_, &Tracing::Span::getTraceId,
+                         result);
 }
 
 bool envoy_dynamic_module_callback_access_logger_get_span_id(
     envoy_dynamic_module_type_access_logger_envoy_ptr logger_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* result) {
-  // Note: Tracing span access is not currently supported. The Span interface doesn't expose
-  // trace/span IDs in a way that allows zero-copy access.
-  UNREFERENCED_PARAMETER(logger_envoy_ptr);
-  UNREFERENCED_PARAMETER(result);
-  return false;
+  return getActiveSpanId(logger_envoy_ptr, &LogEventScratch::span_id_, &Tracing::Span::getSpanId,
+                         result);
 }
 
 bool envoy_dynamic_module_callback_access_logger_is_trace_sampled(
