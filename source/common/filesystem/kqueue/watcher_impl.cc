@@ -31,6 +31,9 @@ WatcherImpl::WatcherImpl(Event::Dispatcher& dispatcher, Filesystem::Instance& fi
           Event::FileTriggerType::Edge, Event::FileReadyType::Read)) {}
 
 WatcherImpl::~WatcherImpl() {
+  // Destroy the file event before closing the kqueue fd so libevent unregisters it while the fd
+  // is still owned by this watcher and cannot be reused by another thread.
+  kqueue_event_.reset();
   close(queue_);
   watches_.clear();
 }
