@@ -238,11 +238,14 @@ envoy_cc_library(
     deps = [
         ":cert_compression_lib",
         ":context_lib",
+        "//source/common/protobuf:utility_lib",
         "//source/common/runtime:runtime_features_lib",
         "//source/common/tls/ocsp:ocsp_lib",
         "@abseil-cpp//absl/algorithm:container",
+        "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/types:span",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/transport_sockets/tls/cert_selectors/default_selector/v3:pkg_cc_proto",
         "@envoy_api//envoy/type/matcher/v3:pkg_cc_proto",
     ],
     alwayslink = 1,  # has factory registration

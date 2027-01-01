@@ -4,6 +4,7 @@ builtin:
 - envoy.upstreams.tcp.tcp_protocol_options
 - envoy.transport_sockets.quic
 - envoy.transport_sockets.tls
+- envoy.tls.certificate_selectors.default
 - envoy.upstreams.http.http_protocol_options
 - envoy.upstreams.http.generic
 - envoy.route.early_data_policy.default
