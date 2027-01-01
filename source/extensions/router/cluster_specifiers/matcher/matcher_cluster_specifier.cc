@@ -11,10 +11,11 @@ namespace Router {
 namespace Matcher {
 
 Envoy::Matcher::ActionConstSharedPtr
-ClusterActionFactory::createAction(const Protobuf::Message& config, ClusterActionContext&,
+ClusterActionFactory::createAction(const Protobuf::Message& config, ClusterActionContext& context,
                                    ProtobufMessage::ValidationVisitor& validation_visitor) {
   const auto& proto_config =
       MessageUtil::downcastAndValidate<const ClusterActionProto&>(config, validation_visitor);
+  context.clusters_.insert(proto_config.cluster());
   return std::make_shared<ClusterAction>(proto_config.cluster());
 }
 
@@ -38,7 +39,8 @@ public:
     Envoy::Matcher::ActionMatchResult match_result =
         Envoy::Matcher::evaluateMatch<Http::HttpMatchingData>(*match_tree_, data);
 
-    if (!match_result.isMatch()) {
+    if (!match_result.isMatch() || match_result.action() == nullptr) {
+      cluster_name_.reset();
       return;
     }
     cluster_name_.emplace(match_result.action()->getTyped<ClusterAction>().cluster());
@@ -56,6 +58,16 @@ MatcherClusterSpecifierPlugin::route(Envoy::Router::RouteEntryAndRouteConstShare
   auto matcher_route = std::make_shared<MatcherRouteEntry>(parent, match_tree_);
   matcher_route->refreshRouteCluster(headers, stream_info);
   return matcher_route;
+}
+
+absl::Status
+MatcherClusterSpecifierPlugin::validateClusters(const Upstream::ClusterManager& cm) const {
+  for (const auto& cluster : clusters_) {
+    if (!cm.hasCluster(cluster)) {
+      return absl::InvalidArgumentError(fmt::format("route: unknown cluster '{}'", cluster));
+    }
+  }
+  return absl::OkStatus();
 }
 
 } // namespace Matcher

@@ -1,9 +1,14 @@
 #pragma once
 
+#include <string>
+
 #include "envoy/extensions/router/cluster_specifiers/matcher/v3/matcher.pb.h"
 #include "envoy/router/cluster_specifier_plugin.h"
+#include "envoy/upstream/cluster_manager.h"
 
 #include "source/common/matcher/matcher.h"
+
+#include "absl/container/btree_set.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -16,10 +21,12 @@ using ClusterActionProto =
     envoy::extensions::router::cluster_specifiers::matcher::v3::ClusterAction;
 
 /**
- * ClusterActionContext is used to construct ClusterAction. Empty struct because ClusterAction
- * doesn't need any context.
+ * ClusterActionContext is used to construct ClusterAction and collect configured cluster names
+ * for load-time validation.
  */
-struct ClusterActionContext {};
+struct ClusterActionContext {
+  absl::btree_set<std::string> clusters_;
+};
 
 /**
  * ClusterAction is used to store the matched cluster name.
@@ -56,15 +63,18 @@ class MatcherClusterSpecifierPlugin : public Envoy::Router::ClusterSpecifierPlug
                                       Logger::Loggable<Logger::Id::router> {
 public:
   MatcherClusterSpecifierPlugin(
-      Envoy::Matcher::MatchTreeSharedPtr<Http::HttpMatchingData> match_tree)
-      : match_tree_(match_tree) {}
+      Envoy::Matcher::MatchTreeSharedPtr<Http::HttpMatchingData> match_tree,
+      absl::btree_set<std::string> clusters)
+      : match_tree_(std::move(match_tree)), clusters_(std::move(clusters)) {}
   Envoy::Router::RouteConstSharedPtr route(Envoy::Router::RouteEntryAndRouteConstSharedPtr parent,
                                            const Http::RequestHeaderMap& headers,
                                            const StreamInfo::StreamInfo& stream_info,
                                            uint64_t) const override;
+  absl::Status validateClusters(const Upstream::ClusterManager& cm) const override;
 
 private:
   Envoy::Matcher::MatchTreeSharedPtr<Http::HttpMatchingData> match_tree_;
+  const absl::btree_set<std::string> clusters_;
 };
 
 } // namespace Matcher

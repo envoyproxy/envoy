@@ -14,7 +14,11 @@ envoy_package()
 envoy_extension_cc_test(
     name = "matcher_cluster_specifier_test",
     srcs = ["matcher_cluster_specifier_test.cc"],
-    extension_names = ["envoy.router.cluster_specifier_plugin.matcher"],
+    extension_names = [
+        "envoy.matching.inputs.destination_port",
+        "envoy.matching.inputs.filter_state",
+        "envoy.router.cluster_specifier_plugin.matcher",
+    ],
     rbe_pool = {
         "default": {"build": "linux_x64_small"},
         "coverage": {
@@ -23,10 +27,12 @@ envoy_extension_cc_test(
         },
     },
     deps = [
+        "//source/extensions/matching/network/common:inputs_lib",
         "//source/extensions/router/cluster_specifiers/matcher:config",
         "//source/extensions/router/cluster_specifiers/matcher:matcher_cluster_specifier_lib",
         "//test/mocks/router:router_mocks",
         "//test/mocks/server:server_factory_context_mocks",
+        "//test/mocks/upstream:cluster_manager_mocks",
         "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
     ],
