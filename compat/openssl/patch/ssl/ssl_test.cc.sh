@@ -44,5 +44,7 @@ uncomment.sh "$1" --comment -h \
   --uncomment-gtest-func SSLTest NoCiphersAvailable \
   --uncomment-gtest-func SSLTest GetCertificateThreads \
   --uncomment-gtest-func SSLTest EnumTypes \
+  --uncomment-static-func-impl CreateContextWithTestCertificate \
+  --uncomment-gtest-func SSLTest EarlyCallbackVersionSwitch \
   --uncomment-gtest-func-skip SSLVersionTest SameKeyResume \
   --uncomment-regex '}\s*//\s*namespace\s*$'

@@ -11,6 +11,7 @@ struct UserFuncs {
   static UserFuncs& add(const BIO_METHOD*);
   static UserFuncs& get(const BIO_METHOD*);
   static UserFuncs* find(const BIO_METHOD*);
+  static void remove(const BIO_METHOD*);
 };
 
 // This returns the "ex_data" index that we use for our implementation of
