@@ -41,6 +41,26 @@ TEST(GolangFilterConfigTest, InvalidateEmptyConfig) {
       "ConfigValidationError.LibraryId: value length must be at least 1 characters");
 }
 
+// Go's memory limit is an int64, so larger values are rejected.
+TEST(GolangFilterConfigTest, InvalidateMemoryLimitAboveInt64) {
+  const auto yaml = R"EOF(
+  library_id: test
+  library_path: test
+  plugin_name: test
+  library_memory_limit_bytes: 9223372036854775808
+  )EOF";
+  envoy::extensions::filters::http::golang::v3alpha::Config proto_config;
+  TestUtility::loadFromYaml(yaml, proto_config);
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+  EXPECT_THROW_WITH_REGEX(
+      GolangFilterConfig()
+          .createFilterFactoryFromProto(proto_config, "stats", context)
+          .status()
+          .IgnoreError(),
+      Envoy::ProtoValidationException,
+      "LibraryMemoryLimitBytes: value must be less than or equal to 9223372036854775807");
+}
+
 TEST(GolangFilterConfigTest, GolangFilterWithValidConfig) {
   const auto yaml_fmt = R"EOF(
   library_id: %s

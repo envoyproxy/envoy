@@ -9,6 +9,7 @@ import (
 	_ "example.com/test-data/bufferinjectdata"
 	_ "example.com/test-data/destroyconfig"
 	_ "example.com/test-data/echo"
+	_ "example.com/test-data/memorylimit"
 	_ "example.com/test-data/metric"
 	_ "example.com/test-data/passthrough"
 	_ "example.com/test-data/property"

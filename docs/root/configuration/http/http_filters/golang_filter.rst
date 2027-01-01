@@ -148,6 +148,26 @@ request through is better than failing it.
 
 A panic in a goroutine that does not call ``RecoverPanic()`` still crashes Envoy, whatever the policy.
 
+Memory limit
+------------
+
+Each Go library runs its own Go runtime inside the Envoy process. Its memory is Envoy's memory, so a
+plugin that uses too much can get the whole process killed for running out of memory.
+
+:ref:`library_memory_limit_bytes <envoy_v3_api_field_extensions.filters.http.golang.v3alpha.Config.library_memory_limit_bytes>`
+sets a soft memory limit on the Go runtime of the library. Near the limit, the Go garbage collector
+runs more often and returns freed memory to the system sooner, which keeps garbage from piling up.
+It does not cap memory that the plugin still references, and the extra collections cost CPU, so set
+it well above the normal memory use of the library and keep alerting on Envoy's memory.
+
+The limit lasts as long as the config that set it. Filter configs that load the same library file
+share one Go runtime, even with different ``library_id`` values, and the newest of them that sets
+the field decides the limit. So a rejected config update leaves the limit as it was, and once no
+config sets the field, the Go runtime gets back the limit it had before.
+
+A library built with a Go SDK that does not support the field loads without a limit, and the
+``memory_limit_unsupported`` counter is incremented.
+
 .. _config_http_filters_golang_stats:
 
 Statistics
@@ -161,6 +181,7 @@ comes from the owning HTTP connection manager.
   :header: Name, Type, Description
   :widths: 1, 1, 2
 
+  memory_limit_unsupported, Counter, Filter configs that set ``library_memory_limit_bytes`` for a library whose Go SDK does not support it.
   panic_error, Counter, Total recovered panics in Go plugins.
   panic_continued, Counter, Recovered panics that continued the stream because ``panic_policy`` is ``CONTINUE``.
 
