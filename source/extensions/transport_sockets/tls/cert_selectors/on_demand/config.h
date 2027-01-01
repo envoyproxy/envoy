@@ -157,7 +157,8 @@ public:
                                  const Ssl::TlsCertificateConfig& cert_config);
 
   /**
-   * Recreates all contexts due to an update to the context config.
+   * Recreates all contexts due to an update to the context config. A context that fails to build
+   * keeps its previous version, and the first failure is returned.
    * MUST be called on the main thread.
    */
   absl::Status updateAll();

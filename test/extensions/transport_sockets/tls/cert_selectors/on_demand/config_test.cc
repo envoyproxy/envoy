@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -84,6 +85,7 @@ public:
 
 namespace {
 
+using StatusHelpers::StatusCodeIs;
 using StatusHelpers::StatusIs;
 using ::testing::_;
 using ::testing::NiceMock;
@@ -840,6 +842,55 @@ TEST_F(OnDemandSecretManagerTest, UpdateAllDoesNotBroadcastBrokenContextOnFailur
   EXPECT_FALSE(secret_manager->updateAll().ok());
   ASSERT_NE(nullptr, broken_ctx);
   EXPECT_EQ(good_ctx, secret_manager->getContext("example.com").value_or(nullptr));
+}
+
+TEST_F(OnDemandSecretManagerTest, UpdateAllRefreshesRemainingSecretsAfterFailure) {
+  envoy::extensions::transport_sockets::tls::cert_selectors::on_demand_secret::v3::Config config;
+  TestUtility::loadFromYaml(defaultConfig(), config);
+
+  std::map<std::string, std::shared_ptr<FakeTlsCertificateConfigProvider>> providers;
+  for (const char* name : {"a.com", "b.com"}) {
+    providers[name] = std::make_shared<FakeTlsCertificateConfigProvider>();
+  }
+  ON_CALL(factory_context_.server_context_, secretManager())
+      .WillByDefault(::testing::ReturnRef(mock_secret_manager_));
+  ON_CALL(mock_secret_manager_, findOrCreateTlsCertificateProvider(_, _, _, _, _))
+      .WillByDefault(
+          [&providers](const envoy::config::core::v3::ConfigSource&, const std::string& name,
+                       Server::Configuration::ServerFactoryContext&, OptRef<Init::Manager>,
+                       bool) -> Secret::TlsCertificateConfigProviderSharedPtr {
+            return providers.at(name);
+          });
+
+  std::string failing_name;
+  auto secret_manager = std::make_shared<SecretManager>(
+      config, factory_context_,
+      [&failing_name](Stats::Scope& scope, Server::Configuration::ServerFactoryContext&,
+                      const Ssl::TlsCertificateConfig& cert_config, absl::Status& status) {
+        if (cert_config.certificateName() == failing_name) {
+          status = absl::InvalidArgumentError("parent tls config mismatch");
+        }
+        return std::make_shared<FakeAsyncContext>(scope);
+      });
+  for (auto& [name, provider] : providers) {
+    secret_manager->addCertificateConfig(name, nullptr, {});
+    ASSERT_OK(provider->deliverSecret());
+  }
+
+  // Fail each secret in turn so that the failing one is visited first in one of the rounds.
+  for (const auto& [failing, other] :
+       std::vector<std::pair<std::string, std::string>>{{"a.com", "b.com"}, {"b.com", "a.com"}}) {
+    SCOPED_TRACE(failing);
+    const auto failing_ctx = secret_manager->getContext(failing).value_or(nullptr);
+    const auto other_ctx = secret_manager->getContext(other).value_or(nullptr);
+    ASSERT_NE(nullptr, failing_ctx);
+    ASSERT_NE(nullptr, other_ctx);
+
+    failing_name = failing;
+    EXPECT_THAT(secret_manager->updateAll(), StatusCodeIs(absl::StatusCode::kInvalidArgument));
+    EXPECT_EQ(failing_ctx, secret_manager->getContext(failing).value_or(nullptr));
+    EXPECT_NE(other_ctx, secret_manager->getContext(other).value_or(nullptr));
+  }
 }
 
 TEST_F(OnDemandSecretManagerTest, PrefetchSubscriptionFailureRollsBackEntry) {

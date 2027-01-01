@@ -229,7 +229,8 @@ A certificate obtained via the on-demand SDS is configured the same way as a reg
 defined in the context, e.g. all parent settings are applied. If there is a dynamic update to the
 parent TLS context, e.g. a validation context SDS update, on-demand certificate contexts also
 receive it and get updated. As a consequence, the handshake uses the latest version of the CA secret
-when resuming the handshake.
+when resuming the handshake. An on-demand certificate context that fails to build with the update
+keeps its previous version.
 
 On-demand SDS should be used with DELTA_GRPC to manage the deletion of the secrets from the data
 plane. A resource removal sent via the xDS response will cancel the data plane subscription for the
