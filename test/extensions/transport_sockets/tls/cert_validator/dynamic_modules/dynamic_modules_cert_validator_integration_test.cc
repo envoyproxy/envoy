@@ -27,10 +27,11 @@ namespace {
 
 using TlsProtocol = envoy::extensions::transport_sockets::tls::v3::TlsParameters::TlsProtocol;
 
-// A downstream TLS listener whose cert validator is the cert_validator_verify_mode test module,
-// which accepts every certificate and returns the SSL verify mode its configuration names. The
-// listener leaves require_client_certificate unset unless a test sets it, so the module alone
-// decides whether a client certificate is required.
+// A downstream TLS listener whose cert validator is a test module, by default
+// cert_validator_verify_mode, which accepts every certificate and returns the SSL verify mode its
+// configuration names. The listener leaves require_client_certificate unset unless a test sets it,
+// so the module alone decides whether a client certificate is required. A test that clears
+// module_name_ gets the default validator instead.
 class DynamicModuleCertValidatorIntegrationTest
     : public testing::TestWithParam<std::tuple<Network::Address::IpVersion, TlsProtocol>>,
       public HttpIntegrationTest {
@@ -56,20 +57,23 @@ public:
 
   void initialize() override {
     // The server TLS config takes ownership of the validator config.
-    auto* validator_config = new envoy::config::core::v3::TypedExtensionConfig();
-    TestUtility::loadFromYaml(fmt::format(R"EOF(
+    envoy::config::core::v3::TypedExtensionConfig* validator_config = nullptr;
+    if (!module_name_.empty()) {
+      validator_config = new envoy::config::core::v3::TypedExtensionConfig();
+      TestUtility::loadFromYaml(fmt::format(R"EOF(
 name: envoy.tls.cert_validator.dynamic_modules
 typed_config:
   "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.cert_validator.dynamic_modules.v3.DynamicModuleCertValidatorConfig
   dynamic_module_config:
-    name: cert_validator_verify_mode
+    name: {}
   validator_name: test
   validator_config:
     "@type": type.googleapis.com/google.protobuf.StringValue
     value: "{}"
 )EOF",
-                                          module_mode_),
-                              *validator_config);
+                                            module_name_, module_mode_),
+                                *validator_config);
+    }
     config_helper_.addSslConfig(ConfigHelper::ServerSslOptions()
                                     .setRsaCert(true)
                                     .setTlsV13(true)
@@ -98,24 +102,46 @@ typed_config:
     context_manager_.reset();
   }
 
-  Network::ClientConnectionPtr makeSslClientConnection(bool send_client_certificate) {
+  Network::UpstreamTransportSocketFactoryPtr
+  makeClientTransportSocketFactory(bool send_client_certificate) {
     Ssl::ClientSslTransportOptions options;
     options.setTlsVersion(std::get<1>(GetParam()));
     options.no_cert_ = !send_client_certificate;
-    Network::Address::InstanceConstSharedPtr address =
-        Ssl::getSslAddress(version_, lookupPort("http"));
-    auto client_transport_socket_factory = Ssl::createClientSslTransportSocketFactory(
-        options, *context_manager_, *api_, &server_factory_context_.serverScope());
-    return dispatcher_->createClientConnection(
-        address, Network::Address::InstanceConstSharedPtr(),
-        client_transport_socket_factory->createTransportSocket({}, nullptr), nullptr, nullptr);
+    return Ssl::createClientSslTransportSocketFactory(options, *context_manager_, *api_,
+                                                      &server_factory_context_.serverScope());
+  }
+
+  // Connections made from the same factory share the client's TLS session cache.
+  Network::ClientConnectionPtr
+  makeSslClientConnection(Network::UpstreamTransportSocketFactory& client_factory) {
+    return dispatcher_->createClientConnection(Ssl::getSslAddress(version_, lookupPort("http")),
+                                               Network::Address::InstanceConstSharedPtr(),
+                                               client_factory.createTransportSocket({}, nullptr),
+                                               nullptr, nullptr);
+  }
+
+  Network::ClientConnectionPtr makeSslClientConnection(bool send_client_certificate) {
+    return makeSslClientConnection(*makeClientTransportSocketFactory(send_client_certificate));
+  }
+
+  // Sends a request on a new connection and closes the connection after the response. A TLS 1.3
+  // server sends its session tickets, if any, before the response, so the client has cached them.
+  void sendRequestOnNewConnection(Network::UpstreamTransportSocketFactory& client_factory) {
+    codec_client_ = makeHttpConnection(makeSslClientConnection(client_factory));
+    auto response =
+        sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+    EXPECT_TRUE(response->complete());
+    codec_client_->close();
   }
 
   // Expects the server to reject the handshake of a client. A TLS 1.2 client sees the failure
   // during its own handshake, while a TLS 1.3 client finishes its handshake first and then sees the
   // server close the connection.
   void expectHandshakeRejected(bool send_client_certificate) {
-    auto conn = makeSslClientConnection(send_client_certificate);
+    expectHandshakeRejected(makeSslClientConnection(send_client_certificate));
+  }
+
+  void expectHandshakeRejected(Network::ClientConnectionPtr conn) {
     if (std::get<1>(GetParam()) ==
         envoy::extensions::transport_sockets::tls::v3::TlsParameters::TLSv1_2) {
       auto codec = makeRawHttpConnection(std::move(conn), std::nullopt);
@@ -136,6 +162,8 @@ typed_config:
     test_server_->waitForCounter(listenerStatPrefix("ssl.fail_verify_no_cert"), testing::Eq(count));
   }
 
+  // The listener uses the default cert validator when this is empty.
+  std::string module_name_{"cert_validator_verify_mode"};
   std::string module_mode_{"3"};
   bool require_client_certificate_{false};
   std::unique_ptr<ContextManagerImpl> context_manager_;
@@ -204,6 +232,33 @@ TEST_P(DynamicModuleCertValidatorIntegrationTest, NoneModuleModeRequestsNoClient
     return makeSslClientConnection(true);
   };
   testRouterRequestAndResponseWithBody(1024, 512, false, false, &creator);
+}
+
+// A client that reconnects with the same TLS session cache is verified again, so it is rejected
+// once the module no longer accepts its certificate. If the validator supported session resumption,
+// the client would resume its session and the module would not be asked.
+TEST_P(DynamicModuleCertValidatorIntegrationTest, ModuleVerifiesReconnectingClient) {
+  module_name_ = "cert_validator_accept_once";
+  initialize();
+  auto client_factory = makeClientTransportSocketFactory(true);
+  sendRequestOnNewConnection(*client_factory);
+
+  expectHandshakeRejected(makeSslClientConnection(*client_factory));
+  test_server_->waitForCounter(listenerStatPrefix("ssl.fail_verify_error"), testing::Eq(1));
+  EXPECT_EQ(0u, test_server_->counter(listenerStatPrefix("ssl.session_reused"))->value());
+}
+
+// The control for ModuleVerifiesReconnectingClient. The same client resumes its session when the
+// listener does not use the module, so that test does not pass only because the client caches no
+// session.
+TEST_P(DynamicModuleCertValidatorIntegrationTest, ReconnectingClientResumesWithoutModule) {
+  module_name_ = "";
+  initialize();
+  auto client_factory = makeClientTransportSocketFactory(true);
+  sendRequestOnNewConnection(*client_factory);
+
+  sendRequestOnNewConnection(*client_factory);
+  test_server_->waitForCounter(listenerStatPrefix("ssl.session_reused"), testing::Eq(1));
 }
 
 } // namespace

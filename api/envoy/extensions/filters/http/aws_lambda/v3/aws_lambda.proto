@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package envoy.extensions.filters.http.aws_lambda.v3;
 
+import "envoy/extensions/common/aws/v3/credential_provider.proto";
 import "envoy/type/matcher/v3/string.proto";
 
 import "udpa/annotations/status.proto";
@@ -19,7 +20,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // [#extension: envoy.filters.http.aws_lambda]
 
 // AWS Lambda filter config
-// [#next-free-field: 9]
+// [#next-free-field: 10]
 message Config {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.config.filter.http.aws_lambda.v2alpha.Config";
@@ -67,6 +68,8 @@ message Config {
   // If credentials configuration is provided, this configuration will be ignored.
   // If this field is provided, then the default providers chain specified in the documentation will be ignored.
   // (See :ref:`default credentials providers <config_http_filters_aws_lambda_credentials>`).
+  // If :ref:`credential_provider <envoy_v3_api_field_extensions.filters.http.aws_lambda.v3.Config.credential_provider>`
+  // is set, this field is ignored.
   string credentials_profile = 5;
 
   // Specifies the credentials to be used. This parameter is optional and if it is set,
@@ -74,6 +77,9 @@ message Config {
   // The provider chain is limited to the configuration credentials provider.
   // If this field is provided, then the default providers chain specified in the documentation will be ignored.
   // (See :ref:`default credentials providers <config_http_filters_aws_lambda_credentials>`).
+  //
+  // If :ref:`credential_provider <envoy_v3_api_field_extensions.filters.http.aws_lambda.v3.Config.credential_provider>`
+  // is set, this field is ignored.
   //
   // .. warning::
   //   Distributing the AWS credentials via this configuration should not be done in production.
@@ -112,6 +118,21 @@ message Config {
   //
   // When applied, all headers that start with ``x-amzn`` and headers ``foo`` and ``bar`` will be signed and all other headers will be excluded from signing except required headers.
   repeated type.matcher.v3.StringMatcher match_included_headers = 8;
+
+  // The credential provider for signing the request. This is optional and if not set,
+  // it will be retrieved using the procedure described in
+  // :ref:`default credentials providers <config_http_filters_aws_lambda_credentials>`.
+  // It supports the same providers as the AWS request signing filter, including
+  // :ref:`assume_role_credential_provider <envoy_v3_api_field_extensions.common.aws.v3.AwsCredentialProvider.assume_role_credential_provider>`
+  // to invoke the Lambda function with a role assumed through AWS STS (this requires
+  // :ref:`custom_credential_provider_chain <envoy_v3_api_field_extensions.common.aws.v3.AwsCredentialProvider.custom_credential_provider_chain>`
+  // to be set to ``true``).
+  //
+  // If set, it takes precedence over
+  // :ref:`credentials <envoy_v3_api_field_extensions.filters.http.aws_lambda.v3.Config.credentials>` and
+  // :ref:`credentials_profile <envoy_v3_api_field_extensions.filters.http.aws_lambda.v3.Config.credentials_profile>`,
+  // which are ignored.
+  common.aws.v3.AwsCredentialProvider credential_provider = 9;
 }
 
 // AWS Lambda Credentials config.

@@ -53,10 +53,10 @@ void InMemoryExternalBuffer::read(uint64_t offset, uint64_t length, ReadCallback
   }
 
   // No real I/O: the bytes are already in memory on the dispatcher thread, so the
-  // read completes synchronously and the callback runs on-stack. The BufferManager
-  // tolerates re-entrant completion -- it flattens the resulting read loop and
-  // bounds the work done per event-loop iteration. A disk/remote store would
-  // instead post and complete on a later iteration; both satisfy the contract.
+  // read completes synchronously and the callback runs on-stack. PayloadReader
+  // and ChainWriter tolerate re-entrant completion and bound the work done per
+  // event-loop iteration. A disk/remote store would instead post and complete on
+  // a later iteration; both satisfy the contract.
   cb(ExternalBufferStatus::Ok, std::move(out));
 }
 

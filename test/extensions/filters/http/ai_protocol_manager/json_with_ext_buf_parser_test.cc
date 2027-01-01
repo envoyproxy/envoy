@@ -174,7 +174,7 @@ TEST_F(JsonWithExtBufParserTest, ReferenceResolvesAgainstTheOffloadedBody) {
   const std::string body =
       absl::StrCat(R"({"model":"gpt-4","messages":[{"content":")", prompt, R"("}]})");
 
-  // Offload as the BufferManager does -- verbatim from offset 0 -- which is what
+  // Offload as the IngestionBufferManager does -- verbatim from offset 0 -- which is what
   // makes the recorded offsets valid buffer offsets.
   buffer.write(std::make_unique<Buffer::OwnedImpl>(body), false,
                [](ExternalBufferStatus status) { EXPECT_EQ(status, ExternalBufferStatus::Ok); });

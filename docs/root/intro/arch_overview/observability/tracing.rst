@@ -37,6 +37,10 @@ initiated:
 * By an internal service via the :ref:`config_http_conn_man_headers_x-envoy-force-trace`
   header.
 * By :ref:`random sampling <arch_overview_tracing_sampling>`.
+* By a sampled parent span context, such as a ``traceparent`` header, when the OpenTelemetry tracer
+  sets :ref:`honor_parent_sampling_decision
+  <envoy_v3_api_field_config.trace.v3.OpenTelemetryConfig.honor_parent_sampling_decision>` and
+  random sampling did not select the request.
 
 .. _arch_overview_tracing_sampling:
 
@@ -100,6 +104,8 @@ to be correlated.
 .. attention::
 
   The sampling policy for Envoy is determined by the value of :ref:`x-request-id <config_http_conn_man_headers_x-request-id>` by default.
+  The default UUID extension uses the first eight hexadecimal digits of the request ID for sampling.
+  If the ID is shorter or any of those characters is not a hexadecimal digit, Envoy skips tracing.
   However, such a sampling policy is only valid for a fleet of Envoys. If a service proxy
   that is not Envoy is present in the fleet, sampling is performed without considering the policy of that proxy.
   For meshes consisting of multiple service proxies such as this, it is more effective to

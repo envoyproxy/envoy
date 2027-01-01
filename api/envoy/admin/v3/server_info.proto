@@ -62,7 +62,7 @@ message ServerInfo {
   bool hot_restart_initializing = 8;
 }
 
-// [#next-free-field: 45]
+// [#next-free-field: 46]
 message CommandLineOptions {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.admin.v2alpha.CommandLineOptions";
@@ -106,6 +106,9 @@ message CommandLineOptions {
 
   // See :option:`--skip-hot-restart-parent-stats` for details.
   bool skip_hot_restart_parent_stats = 40;
+
+  // See :option:`--terminate-drained-parent` for details.
+  bool terminate_drained_parent = 45;
 
   // See :option:`--base-id-path` for details.
   string base_id_path = 32;

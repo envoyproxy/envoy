@@ -12,6 +12,7 @@
 #include "test/common/upstream/utility.h"
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/common.h"
+#include "test/mocks/event/mocks.h"
 #include "test/mocks/runtime/mocks.h"
 #include "test/mocks/upstream/cluster_priority_set.h"
 #include "test/mocks/upstream/health_check_event_logger.h"
@@ -32,8 +33,8 @@ namespace HealthCheckers {
 namespace DynamicModules {
 namespace {
 
-// Drives the real Rust test module end-to-end through a real dispatcher and verifies that the
-// status the module posts back (from its own thread) is applied to the host's health.
+// Drives the real Rust test module and verifies how the statuses it reports are applied to the
+// host's health.
 class DynamicModuleHealthCheckerTest : public testing::Test {
 public:
   DynamicModuleHealthCheckerTest()
@@ -74,8 +75,8 @@ public:
         Upstream::DefaultHealthFlagCallbacks::instance());
   }
 
-  // Builds the checker for the given Rust-module mode ("healthy"/"degraded"/"unhealthy"/"timeout"/
-  // "double"); the mode is passed as the in-module config.
+  // Builds the checker for the given Rust-module mode, one of those that `parse_mode` in the module
+  // lists; the mode is passed as the in-module config.
   void setup(const std::string& mode) {
     buildChecker("health_checker_integration_test", "test_health_checker", mode);
   }
@@ -276,21 +277,83 @@ TEST_F(DynamicModuleHealthCheckerTest, SessionNewNull) {
   EXPECT_TRUE(host->healthFlagGet(Upstream::Host::HealthFlag::FAILED_ACTIVE_HC));
 }
 
-// A report whose session was already torn down (receiver cleared) while the checker is still alive
-// is a no-op: the callback runs on the main thread and skips the null receiver.
-TEST_F(DynamicModuleHealthCheckerTest, ReportAfterSessionGone) {
-  setup("healthy");
-  struct StubReceiver : public HealthCheckResultReceiver {
-    void reportResult(envoy_dynamic_module_type_host_health) override { called = true; }
-    bool called{false};
-  } receiver;
-  auto control_block = std::make_shared<DynamicModuleHealthCheckSessionControlBlock>(
-      std::weak_ptr<Upstream::HealthCheckerImplBase>(health_checker_), receiver);
-  control_block->receiver_ = nullptr; // session torn down before the report lands
-  DynamicModuleHealthCheckerScheduler scheduler(control_block);
-  scheduler.report(envoy_dynamic_module_type_host_health_Healthy);
+// A report made from the interval hook is queued and applied when the dispatcher runs.
+TEST_F(DynamicModuleHealthCheckerTest, ReportFromIntervalHook) {
+  setup("inline");
+  setHosts(Upstream::makeTestHost(cluster_->info_, "tcp://127.0.0.1:80"));
+  int results = 0;
+  health_checker_->addHostCheckCompleteCb([&](const Upstream::HostSharedPtr&,
+                                              Upstream::HealthTransition,
+                                              Upstream::HealthState) { ++results; });
+
+  health_checker_->start();
+  EXPECT_EQ(0, results);
   dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
-  EXPECT_FALSE(receiver.called);
+  // The next interval can already be due on a slow machine, and the module then reports again.
+  EXPECT_LE(1, results);
+  EXPECT_LE(1, cluster_->info_->stats_store_.counter("health_check.success").value());
+}
+
+// A queued report must not keep the checker alive after its owner releases it, since the checker
+// refers to the cluster. The report is dropped, so it does not count as a successful check.
+TEST_F(DynamicModuleHealthCheckerTest, QueuedReportDoesNotKeepCheckerAlive) {
+  setup("inline");
+  setHosts(Upstream::makeTestHost(cluster_->info_, "tcp://127.0.0.1:80"));
+
+  health_checker_->start();
+  const std::weak_ptr<DynamicModuleHealthChecker> weak_health_checker = health_checker_;
+  health_checker_.reset();
+  EXPECT_TRUE(weak_health_checker.expired());
+
+  // The cluster stays alive here so that a report that is applied fails the check below.
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_EQ(0, cluster_->info_->stats_store_.counter("health_check.success").value());
+}
+
+// The session stops posting before it calls the destroy hook, so a report that the module makes
+// from that hook never reaches the dispatcher.
+TEST_F(DynamicModuleHealthCheckerTest, ReportDuringSessionDestroyIsNotPosted) {
+  auto* dispatcher = new NiceMock<Event::MockDispatcher>();
+  dispatcher_.reset(dispatcher);
+  setup("on_destroy");
+  setHosts(Upstream::makeTestHost(cluster_->info_, "tcp://127.0.0.1:80"));
+
+  EXPECT_CALL(*dispatcher, post(testing::_)).Times(0);
+  health_checker_->start();
+  health_checker_.reset();
+}
+
+// The module's thread keeps reporting until the session destroy hook joins it, and reports once
+// more while the hook waits. The teardown must not block that thread, or the hook never returns.
+TEST_F(DynamicModuleHealthCheckerTest, DestroyedWhileModuleThreadReports) {
+  setup("repeat");
+  setHosts(Upstream::makeTestHost(cluster_->info_, "tcp://127.0.0.1:80"));
+  EXPECT_TRUE(runUntilFirstResult());
+
+  const std::weak_ptr<DynamicModuleHealthChecker> weak_health_checker = health_checker_;
+  health_checker_.reset();
+  EXPECT_TRUE(weak_health_checker.expired());
+  cluster_.reset();
+
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+}
+
+// Removing a host tears down its session while the checker lives on. A report queued for the
+// session is dropped.
+TEST_F(DynamicModuleHealthCheckerTest, QueuedReportDroppedAfterHostRemoval) {
+  setup("inline");
+  auto host = Upstream::makeTestHost(cluster_->info_, "tcp://127.0.0.1:80");
+  host->setHealthCheckMetadata({{"stale", "x"}});
+  setHosts(host);
+
+  health_checker_->start();
+  cluster_->prioritySet().getMockHostSet(0)->hosts_.clear();
+  cluster_->prioritySet().runUpdateCallbacks(0, {}, {host});
+
+  // Applying the report would replace the metadata of the host.
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  EXPECT_THAT(host->healthCheckMetadata(),
+              testing::UnorderedElementsAre(testing::Pair("stale", "x")));
 }
 
 } // namespace

@@ -138,7 +138,12 @@ pub trait EnvoyUdpListenerFilter {
   fn get_local_address(&self) -> Option<(String, u32)>;
 
   /// Send a datagram.
-  /// Returns true if successful.
+  /// Returns true if the listener's packet writer accepted the datagram. Returns false when the
+  /// peer address cannot be parsed, when no peer or local address is known, or when the writer
+  /// reports a failed or blocked send, which drops the datagram. After a blocked send the writer
+  /// stays blocked until the socket is writable again, so do not send any datagram at once. A
+  /// writer that batches datagrams reports success for one it only queued, so true does not prove
+  /// the datagram was sent.
   fn send_datagram(&mut self, data: &[u8], peer_address: &str, peer_port: u32) -> bool;
 
   /// Increment the counter with the given id.

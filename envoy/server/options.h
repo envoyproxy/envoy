@@ -80,6 +80,12 @@ public:
   virtual bool skipHotRestartParentStats() const PURE;
 
   /**
+   * @return bool terminate the hot restart parent once it reports that it has drained, instead of
+   *         waiting for the parent shutdown time.
+   */
+  virtual bool terminateDrainedParent() const PURE;
+
+  /**
    * @return const std::string& the dynamic base id output file.
    */
   virtual const std::string& baseIdPath() const PURE;

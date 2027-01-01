@@ -229,6 +229,7 @@ envoy_cc_library(
         "//envoy/server:factory_context_interface",
         "//source/common/common:assert_lib",
         "//source/common/common:minimal_logger_lib",
+        "//source/common/config:utility_lib",
         "//source/common/protobuf:utility_lib",
         "//source/common/rds:rds_lib",
         "//source/common/runtime:runtime_features_lib",

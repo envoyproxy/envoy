@@ -774,6 +774,11 @@ class UdpListenerReadFilter {
 public:
   virtual ~UdpListenerReadFilter() = default;
 
+  // Called on the listener's worker during hot restart drain checks. Stateful filters must account
+  // for all sessions and buffered work. Once true, no new work may start for this drain. Returning
+  // false defers early termination; never reporting drained falls back to --parent-shutdown-time-s.
+  virtual bool isDrained() const { return false; }
+
   /**
    * Called when a new data packet is received on a UDP listener.
    * @param data supplies the read data which may be modified.

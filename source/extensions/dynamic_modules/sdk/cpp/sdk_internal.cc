@@ -383,6 +383,7 @@ public:
         buffered_response_body_(host_plugin_ptr) {}
 
   ~HttpFilterHandleImpl() override {
+    scheduler_.closeAndDestroy(plugin_);
     if (failure_scheduler_ != nullptr) {
       envoy_dynamic_module_callback_http_filter_scheduler_delete(failure_scheduler_);
     }
@@ -437,10 +438,7 @@ public:
         envoy_dynamic_module_type_module_buffer{key.data(), key.size()},
         reinterpret_cast<envoy_dynamic_module_type_envoy_buffer*>(&value));
 
-    if (!ret || value.data() == nullptr || value.size() == 0) {
-      return {};
-    }
-    return value.toStringView();
+    return bufferViewToOptionalStringView(value, ret);
   }
 
   std::optional<std::pair<std::string_view, std::string_view>>
@@ -636,10 +634,7 @@ public:
         host_plugin_ptr_, envoy_dynamic_module_type_module_buffer{key.data(), key.size()},
         reinterpret_cast<envoy_dynamic_module_type_envoy_buffer*>(&value));
 
-    if (!ret || value.data() == nullptr || value.size() == 0) {
-      return {};
-    }
-    return value.toStringView();
+    return bufferViewToOptionalStringView(value, ret);
   }
 
   void setFilterState(std::string_view key, std::string_view value) override {
@@ -991,12 +986,7 @@ public:
     return static_cast<const RouteSpecificConfig*>(config_ptr);
   }
 
-  std::shared_ptr<Scheduler> getScheduler() override {
-    if (!scheduler_) {
-      scheduler_ = std::make_shared<SchedulerImpl>(host_plugin_ptr_);
-    }
-    return scheduler_;
-  }
+  std::shared_ptr<Scheduler> getScheduler() override { return scheduler_.get(host_plugin_ptr_); }
 
   std::pair<HttpCalloutInitResult, uint64_t> httpCallout(std::string_view cluster,
                                                          std::span<const HeaderView> headers,
@@ -1115,8 +1105,8 @@ public:
     if (!ret) {
       return {};
     }
-    // Unlike the other getters, an empty value is meaningful here: it means the secret has not been
-    // delivered yet, so it stays distinct from std::nullopt.
+    // An empty value is meaningful here: it means the secret has not been delivered yet, so it
+    // stays distinct from std::nullopt.
     if (value.data() == nullptr) {
       return std::string_view{};
     }
@@ -1146,7 +1136,7 @@ public:
   BufferedRequestBody buffered_request_body_;
   BufferedResponseBody buffered_response_body_;
 
-  std::shared_ptr<SchedulerImpl> scheduler_;
+  LazyScheduler<SchedulerImpl> scheduler_;
 
   std::map<uint64_t, HttpCalloutCallback*> callout_callbacks_;
   std::map<uint64_t, HttpStreamCallback*> stream_callbacks_;
@@ -1282,8 +1272,8 @@ public:
     if (!ret) {
       return {};
     }
-    // Unlike the other getters, an empty value is meaningful here: it means the secret has not been
-    // delivered yet, so it stays distinct from std::nullopt.
+    // An empty value is meaningful here: it means the secret has not been delivered yet, so it
+    // stays distinct from std::nullopt.
     if (value.data() == nullptr) {
       return std::string_view{};
     }
@@ -1364,18 +1354,13 @@ public:
     envoy_dynamic_module_callback_http_filter_config_reset_http_stream(host_config_ptr_, stream_id);
   }
 
-  std::shared_ptr<Scheduler> getScheduler() override {
-    if (!scheduler_) {
-      scheduler_ = std::make_shared<ConfigSchedulerImpl>(host_config_ptr_);
-    }
-    return scheduler_;
-  }
+  std::shared_ptr<Scheduler> getScheduler() override { return scheduler_.get(host_config_ptr_); }
 
   // Use map because we expect the number of concurrent callouts/streams to be
   // very small.
   std::map<uint64_t, HttpCalloutCallback*> callout_callbacks_;
   std::map<uint64_t, HttpStreamCallback*> stream_callbacks_;
-  std::shared_ptr<ConfigSchedulerImpl> scheduler_;
+  LazyScheduler<ConfigSchedulerImpl> scheduler_;
 
 private:
   void* host_config_ptr_;
@@ -1452,6 +1437,8 @@ void runHttpFilterHookVoid(const char* function_name, HttpFilterHandleImpl& hand
 }
 
 struct HttpFilterFactoryWrapper {
+  ~HttpFilterFactoryWrapper() { config_handle_->scheduler_.closeAndDestroy(factory_); }
+
   std::unique_ptr<HttpFilterConfigHandleImpl> config_handle_;
   std::unique_ptr<HttpFilterFactory> factory_;
 };
@@ -1717,12 +1704,9 @@ void envoy_dynamic_module_on_http_filter_scheduled(
     }
     return;
   }
-  if (!plugin_handle->scheduler_) {
-    return;
-  }
   runHttpFilterHookVoid("envoy_dynamic_module_on_http_filter_scheduled", *plugin_handle,
                         HttpHookFailure::ResetStream,
-                        [&]() { plugin_handle->scheduler_->onScheduled(event_id); });
+                        [&]() { plugin_handle->scheduler_.onScheduled(event_id); });
 }
 
 void envoy_dynamic_module_on_http_filter_http_callout_done(
@@ -2069,11 +2053,10 @@ void envoy_dynamic_module_on_http_filter_config_scheduled(
     envoy_dynamic_module_type_http_filter_config_module_ptr filter_config_ptr, uint64_t event_id) {
   failClosedVoid("envoy_dynamic_module_on_http_filter_config_scheduled", [&]() {
     auto* factory_wrapper = unwrapPointer<HttpFilterFactoryWrapper>(filter_config_ptr);
-    if (factory_wrapper == nullptr || factory_wrapper->config_handle_ == nullptr ||
-        factory_wrapper->config_handle_->scheduler_ == nullptr) {
+    if (factory_wrapper == nullptr || factory_wrapper->config_handle_ == nullptr) {
       return;
     }
-    factory_wrapper->config_handle_->scheduler_->onScheduled(event_id);
+    factory_wrapper->config_handle_->scheduler_.onScheduled(event_id);
   });
 }
 }

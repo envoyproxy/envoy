@@ -1,3 +1,5 @@
+#include "test/test_common/simulated_time_system.h"
+
 #include "contrib/peak_ewma/load_balancing_policies/source/host_data.h"
 #include "gtest/gtest.h"
 
@@ -9,8 +11,48 @@ namespace PeakEwma {
 class HostDataTest : public ::testing::Test {
 protected:
   static constexpr size_t kTestMaxSamples = 100; // Test with default buffer size
-  PeakEwmaHostLbPolicyData host_data_{kTestMaxSamples};
+  Event::SimulatedTimeSystem time_system_;
+  PeakEwmaHostLbPolicyData host_data_{kTestMaxSamples, time_system_};
 };
+
+TEST_F(HostDataTest, UpstreamRequestResultRecordsLatencyAsRttSample) {
+  EXPECT_TRUE(host_data_.receivesUpstreamRequestResult());
+  time_system_.setMonotonicTime(MonotonicTime(std::chrono::seconds(5)));
+
+  host_data_.onUpstreamRequestResult({200, std::chrono::microseconds(1500)});
+  host_data_.onUpstreamRequestResult({503, std::chrono::milliseconds(30)});
+
+  EXPECT_EQ(host_data_.getNewSampleRange().second, 2);
+  EXPECT_EQ(host_data_.rtt_samples_[0].load(), 1.5);
+  EXPECT_EQ(host_data_.timestamps_[0].load(), 5000000000ULL);
+  EXPECT_EQ(host_data_.rtt_samples_[1].load(), 30.0);
+}
+
+// An attempt without final response headers says how long Envoy waited, not how fast the host
+// answered, so it records no sample. A host that resets right away does not look fast, and one
+// that times out is not priced at the timeout after it recovers.
+TEST_F(HostDataTest, UpstreamRequestResultWithoutResponseRecordsNoSample) {
+  time_system_.setMonotonicTime(MonotonicTime(std::chrono::seconds(5)));
+
+  host_data_.onUpstreamRequestResult({std::nullopt, std::chrono::milliseconds(1)});
+  host_data_.updateEwma(10.0, 1);
+  host_data_.onUpstreamRequestResult({std::nullopt, std::chrono::milliseconds(1)});
+  host_data_.onUpstreamRequestResult({std::nullopt, std::chrono::seconds(15)});
+
+  EXPECT_EQ(host_data_.getNewSampleRange().second, 0);
+  EXPECT_EQ(host_data_.getEwmaRtt(), 10.0);
+}
+
+// A response whose latency is not positive, as when the clock did not advance between the request
+// and the response, takes no slot of the ring.
+TEST_F(HostDataTest, UpstreamRequestResultWithNonPositiveLatencyRecordsNoSample) {
+  time_system_.setMonotonicTime(MonotonicTime(std::chrono::seconds(5)));
+
+  host_data_.onUpstreamRequestResult({200, std::chrono::nanoseconds(0)});
+  host_data_.onUpstreamRequestResult({200, std::chrono::milliseconds(-1)});
+
+  EXPECT_EQ(host_data_.getNewSampleRange().second, 0);
+}
 
 TEST_F(HostDataTest, InitialState) {
   // Verify initial state
@@ -210,7 +252,7 @@ TEST_F(HostDataTest, ConfigurableBufferSizes) {
 
   // Small buffer (10 samples)
   {
-    PeakEwmaHostLbPolicyData small_buffer_host_data{10};
+    PeakEwmaHostLbPolicyData small_buffer_host_data{10, time_system_};
     EXPECT_EQ(small_buffer_host_data.max_samples_, 10);
 
     // Fill small buffer
@@ -226,7 +268,7 @@ TEST_F(HostDataTest, ConfigurableBufferSizes) {
 
   // Large buffer (500 samples)
   {
-    PeakEwmaHostLbPolicyData large_buffer_host_data{500};
+    PeakEwmaHostLbPolicyData large_buffer_host_data{500, time_system_};
     EXPECT_EQ(large_buffer_host_data.max_samples_, 500);
 
     // Fill with many samples without wraparound
@@ -245,7 +287,7 @@ TEST_F(HostDataTest, ConfigurableBufferSizes) {
 
   // Edge case: single sample buffer
   {
-    PeakEwmaHostLbPolicyData single_buffer_host_data{1};
+    PeakEwmaHostLbPolicyData single_buffer_host_data{1, time_system_};
     EXPECT_EQ(single_buffer_host_data.max_samples_, 1);
 
     // Each new sample should overwrite the single slot

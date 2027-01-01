@@ -268,6 +268,168 @@ TEST_P(VhdsWaitForWarmOnInitFalseIntegrationTest,
   ASSERT_TRUE(codec_client_->waitForDisconnect());
 }
 
+class VhdsDefaultResourcesIntegrationTest : public VhdsIntegrationTest {
+public:
+  VhdsDefaultResourcesIntegrationTest() {
+    initial_vhds_subscribe_names_ = {"my_route/vhost_1", "my_route/vhost_missing"};
+  }
+
+  const envoy::config::route::v3::RouteConfiguration rdsConfig() const override {
+    envoy::config::route::v3::RouteConfiguration config = VhdsIntegrationTest::rdsConfig();
+    auto* default_resources = config.mutable_vhds()->mutable_default_resources();
+    default_resources->add_individual_resources("my_route/vhost_1");
+    default_resources->add_individual_resources("my_route/vhost_missing");
+    return config;
+  }
+
+  // Answers the initial request: vhost_1 exists, vhost_missing doesn't.
+  void initializeAndAnswerDefaultResources() {
+    config_helper_.prependFilter(R"EOF(
+    name: envoy.filters.http.on_demand
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.on_demand.v3.OnDemand
+    )EOF");
+    initializeUpToInitialVhdsRequest();
+    EXPECT_FALSE(workersStarted());
+
+    sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+        Config::TestTypeUrl::get().VirtualHost, {buildVirtualHost2()}, {"my_route/vhost_missing"},
+        "1", vhds_stream_.get());
+    // ACK only: the removed resource stays subscribed.
+    EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                             vhds_stream_.get()));
+    waitForListenerToServe();
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, VhdsDefaultResourcesIntegrationTest,
+                         VHDS_INTEGRATION_PARAMS, vhdsTestParamsToString);
+
+TEST_P(VhdsDefaultResourcesIntegrationTest, DefaultResourcesWarmListenerAndAreRoutable) {
+  initializeAndAnswerDefaultResources();
+
+  // vhost.first came with the initial response, so no on-demand request is needed.
+  testRouterHeaderOnlyRequestAndResponse(nullptr, 1, "/", "vhost.first");
+  cleanupUpstreamAndDownstream();
+  ASSERT_TRUE(codec_client_->waitForDisconnect());
+}
+
+TEST_P(VhdsDefaultResourcesIntegrationTest, OnDemandDiscoveryWorksAfterDefaultResources) {
+  initializeAndAnswerDefaultResources();
+
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+  IntegrationStreamDecoderPtr response =
+      codec_client_->makeHeaderOnlyRequest(Http::TestRequestHeaderMapImpl{
+          {":method", "GET"}, {":path", "/"}, {":scheme", "http"}, {":authority", "sni.lyft.com"}});
+
+  // Only the new alias is subscribed; the default resources aren't re-sent.
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost,
+                                           {vhdsRequestResourceName("sni.lyft.com")}, {},
+                                           vhds_stream_.get()));
+  sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+      Config::TestTypeUrl::get().VirtualHost, {buildVirtualHost()}, {}, "2", vhds_stream_.get(),
+      {"my_route/sni.lyft.com"});
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                           vhds_stream_.get()));
+
+  waitForNextUpstreamRequest(1);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  // The initially subscribed virtual host is still served.
+  IntegrationStreamDecoderPtr second_response =
+      codec_client_->makeHeaderOnlyRequest(Http::TestRequestHeaderMapImpl{
+          {":method", "GET"}, {":path", "/"}, {":scheme", "http"}, {":authority", "vhost.first"}});
+  waitForNextUpstreamRequest(1);
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(second_response->waitForEndStream());
+  EXPECT_EQ("200", second_response->headers().getStatusValue());
+
+  cleanupUpstreamAndDownstream();
+}
+
+class VhdsPrefixGlobIntegrationTest : public VhdsIntegrationTest {
+public:
+  VhdsPrefixGlobIntegrationTest() { initial_vhds_subscribe_names_ = {"my_route/*"}; }
+
+  const envoy::config::route::v3::RouteConfiguration rdsConfig() const override {
+    envoy::config::route::v3::RouteConfiguration config = VhdsIntegrationTest::rdsConfig();
+    config.mutable_vhds()->mutable_default_resources()->add_collection_resources("my_route/*");
+    return config;
+  }
+
+  void waitForVhdsConfigReload(uint64_t count) {
+    test_server_->waitForCounter(routeConfigType() == RouteConfigType::Rds
+                                     ? "http.config_test.rds.vhds.my_route.config_reload"
+                                     : "vhds.my_route.config_reload",
+                                 testing::Eq(count));
+    test_server_->waitForWorkerThreads();
+  }
+
+  void reconnectVhdsStream() {
+    vhds_stream_->finishGrpcStream(Grpc::Status::Internal);
+    AssertionResult result = xds_connection_->waitForNewStream(*dispatcher_, vhds_stream_);
+    RELEASE_ASSERT(result, result.message());
+    vhds_stream_->startGrpcStream();
+  }
+
+  std::string requestStatus(const std::string& host) {
+    codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+    IntegrationStreamDecoderPtr response =
+        codec_client_->makeHeaderOnlyRequest(Http::TestRequestHeaderMapImpl{
+            {":method", "GET"}, {":path", "/"}, {":scheme", "http"}, {":authority", host}});
+    if (!response->waitForEndStream()) {
+      return "";
+    }
+    const std::string status(response->headers().getStatusValue());
+    cleanupUpstreamAndDownstream();
+    return status;
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(IpVersionsClientType, VhdsPrefixGlobIntegrationTest,
+                         VHDS_INTEGRATION_PARAMS, vhdsTestParamsToString);
+
+TEST_P(VhdsPrefixGlobIntegrationTest, PrefixGlobTracksMembersAndEmptyCollectionAcrossReconnect) {
+  initializeUpToInitialVhdsRequest();
+  sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+      Config::TestTypeUrl::get().VirtualHost, buildVirtualHost1(), {}, "1", vhds_stream_.get());
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                           vhds_stream_.get()));
+  waitForListenerToServe();
+
+  // Both members of my_route/* are routable.
+  testRouterHeaderOnlyRequestAndResponse(nullptr, 1, "/", "vhost.first");
+  cleanupUpstreamAndDownstream();
+  testRouterHeaderOnlyRequestAndResponse(nullptr, 1, "/", "vhost.second");
+  cleanupUpstreamAndDownstream();
+
+  // The members' versions are sent on reconnect, next to the glob.
+  reconnectVhdsStream();
+  const absl::flat_hash_map<std::string, std::string> member_versions{{"my_route/vhost_1", "1"},
+                                                                      {"my_route/vhost_2", "1"}};
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(
+      Config::TestTypeUrl::get().VirtualHost, {"my_route/*"}, {}, vhds_stream_.get(),
+      Grpc::Status::WellKnownGrpcStatus::Ok, "", true, makeOptRef(member_versions)));
+
+  // The glob in removed_resources empties the collection.
+  sendDeltaDiscoveryResponse<envoy::config::route::v3::VirtualHost>(
+      Config::TestTypeUrl::get().VirtualHost, {}, {"my_route/*"}, "2", vhds_stream_.get());
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(Config::TestTypeUrl::get().VirtualHost, {}, {},
+                                           vhds_stream_.get()));
+  waitForVhdsConfigReload(2);
+  EXPECT_EQ("404", requestStatus("vhost.first"));
+  EXPECT_EQ("404", requestStatus("vhost.second"));
+
+  // The glob stays subscribed without any member version.
+  reconnectVhdsStream();
+  const absl::flat_hash_map<std::string, std::string> no_versions;
+  EXPECT_TRUE(compareDeltaDiscoveryRequest(
+      Config::TestTypeUrl::get().VirtualHost, {"my_route/*"}, {}, vhds_stream_.get(),
+      Grpc::Status::WellKnownGrpcStatus::Ok, "", true, makeOptRef(no_versions)));
+}
+
 // An inline route configuration that uses VHDS, in a listener that arrives over LDS after the
 // server is already live. This is deliberately a separate fixture from VhdsIntegrationTest, whose
 // listener comes from the bootstrap and is therefore built while the server is still initializing.

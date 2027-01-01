@@ -81,6 +81,7 @@ envoy_cc_library(
         "//source/common/network:drain_close_util_lib",
         "//source/common/network:filter_lib",
         "//source/common/network:hash_policy_lib",
+        "//source/common/network:hot_restart_drain_tracker_lib",
         "//source/common/network:proxy_protocol_filter_state_lib",
         "//source/common/network:socket_option_factory_lib",
         "//source/common/network:transport_socket_options_lib",

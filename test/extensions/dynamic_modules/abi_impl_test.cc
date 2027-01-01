@@ -1202,6 +1202,10 @@ WEAK_STUB(LbContextGetHostSelectionRetryCount,
 WEAK_STUB(LbContextShouldSelectAnotherHost,
           envoy_dynamic_module_callback_lb_context_should_select_another_host(nullptr, nullptr, 0,
                                                                               0))
+WEAK_STUB(LbContextShouldSelectAnotherHealthyHost,
+          envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(nullptr,
+                                                                                      nullptr, 0,
+                                                                                      0))
 WEAK_STUB(LbContextGetOverrideHost,
           envoy_dynamic_module_callback_lb_context_get_override_host(nullptr, nullptr, nullptr))
 WEAK_STUB(LbSetHostData, envoy_dynamic_module_callback_lb_set_host_data(nullptr, 0, 0, 42))
