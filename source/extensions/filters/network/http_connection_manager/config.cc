@@ -36,6 +36,7 @@
 #include "source/common/matcher/matcher.h"
 #include "source/common/protobuf/utility.h"
 #include "source/extensions/filters/network/http_connection_manager/forward_client_cert_details.h"
+#include "source/extensions/filters/network/http_connection_manager/overload_exemption.h"
 
 #ifdef ENVOY_ENABLE_QUIC
 #include "source/common/quic/server_connection_factory.h"
@@ -479,6 +480,13 @@ HttpConnectionManagerConfig::HttpConnectionManagerConfig(
     return;
   }
 
+  if (config.has_overload_exemption_matcher()) {
+    auto matcher_or_error = createOverloadExemptionMatcher(config.overload_exemption_matcher(),
+                                                           context.serverFactoryContext());
+    SET_AND_RETURN_IF_NOT_OK(matcher_or_error.status(), creation_status);
+    overload_exemption_matcher_ = std::move(*matcher_or_error);
+  }
+
   auto local_reply_or_error = LocalReply::Factory::create(config.local_reply_config(), context);
   SET_AND_RETURN_IF_NOT_OK(local_reply_or_error.status(), creation_status);
   local_reply_ = std::move(*local_reply_or_error);
@@ -837,6 +845,12 @@ std::chrono::milliseconds HttpConnectionManagerConfig::drainTimeout() const {
     }
   }
   return timeout;
+}
+
+bool HttpConnectionManagerConfig::isOverloadExempt(
+    const Http::RequestHeaderMap& headers, const StreamInfo::StreamInfo& stream_info) const {
+  return overload_exemption_matcher_ != nullptr &&
+         matchesOverloadExemption(*overload_exemption_matcher_, headers, stream_info);
 }
 
 Http::ServerConnectionPtr HttpConnectionManagerConfig::createCodec(

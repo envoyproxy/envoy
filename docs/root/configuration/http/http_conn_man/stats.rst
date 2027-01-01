@@ -68,6 +68,7 @@ statistics:
    ``downstream_rq_max_duration_reached``, Counter, Total requests closed due to max duration reached
    ``downstream_rq_timeout``, Counter, Total requests closed due to a timeout on the request path
    ``downstream_rq_overload_close``, Counter, Total requests closed due to Envoy overload
+   ``downstream_rq_overload_exempt``, Counter, Total requests matched by the :ref:`overload_exemption_matcher <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.overload_exemption_matcher>` while an overload action or load shed point that can reject requests was configured
    ``downstream_rq_redirected_with_normalized_path``, Counter, Total requests redirected due to different original and normalized URL paths. This action is configured by setting the :ref:`path_with_escaped_slashes_action <envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.path_with_escaped_slashes_action>` config option.
    ``downstream_rq_too_many_premature_resets``, Counter, Total number of connections closed due to too many premature request resets on the connection.
    ``rs_too_large``, Counter, Total response errors due to buffering an overly large body

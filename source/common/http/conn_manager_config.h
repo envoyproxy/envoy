@@ -66,6 +66,7 @@ namespace Http {
   COUNTER(downstream_rq_idle_timeout)                                                              \
   COUNTER(downstream_rq_non_relative_path)                                                         \
   COUNTER(downstream_rq_overload_close)                                                            \
+  COUNTER(downstream_rq_overload_exempt)                                                           \
   COUNTER(downstream_rq_redirected_with_normalized_path)                                           \
   COUNTER(downstream_rq_rejected_via_ip_detection)                                                 \
   COUNTER(downstream_rq_response_before_rq_complete)                                               \
@@ -585,6 +586,11 @@ public:
    * has been dropped due to Overload Manager.
    */
   virtual bool appendLocalOverload() const PURE;
+
+  /**
+   * @return whether this request is exempt from overload rejection at header decoding.
+   */
+  virtual bool isOverloadExempt(const RequestHeaderMap&, const StreamInfo::StreamInfo&) const PURE;
 
   /**
    * @return whether the HCM will insert ProxyProtocolFilterState into the filter state at the
