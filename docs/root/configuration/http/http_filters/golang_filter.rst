@@ -139,6 +139,9 @@ Panic handling
 
 A panic in a Go plugin is recovered in the plugin's callbacks, and in goroutines that call
 ``RecoverPanic()``. By default the filter then ends the stream with a ``500`` local reply.
+If a goroutine recovers a panic while the decoder is waiting for request body data and no
+response has started, the filter sends the reply without waiting for another body chunk.
+Plugins must still finish modifying headers before returning ``Continue`` to Envoy.
 
 With :ref:`panic_policy <envoy_v3_api_field_extensions.filters.http.golang.v3alpha.Config.panic_policy>`
 set to ``CONTINUE``, the stream continues instead, as if the plugin had returned ``Continue``, and the

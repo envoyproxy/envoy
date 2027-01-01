@@ -299,8 +299,7 @@ func (f *filter) decodeHeaders(header api.RequestHeaderMap, endStream bool) api.
 		return api.Running
 	}
 	if f.panic == "not-in-go" {
-		// Set a header after DecodeHeaders returned: Envoy answers CAPINotInGo, so the shim
-		// records the panic and reports it on the next call into Go.
+		// Set a header after DecodeHeaders returned to trigger CAPINotInGo.
 		release, recovered := make(chan struct{}), make(chan struct{})
 		notInGo.Lock()
 		notInGo.release, notInGo.recovered = release, recovered

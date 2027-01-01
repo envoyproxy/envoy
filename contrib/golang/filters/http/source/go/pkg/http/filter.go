@@ -61,15 +61,10 @@ var protocolsIdToName = map[uint64]string{
 	3: HTTP30,
 }
 
-type panicInfo struct {
-	paniced bool
-	details string
-}
-
 type httpRequest struct {
 	req             *C.httpRequest
 	httpFilter      api.StreamFilter
-	pInfo           panicInfo
+	pendingPanic    atomic.Pointer[string]
 	waitingLock     sync.Mutex // protect waitingCallback
 	cond            sync.Cond
 	waitingCallback int32
@@ -136,8 +131,27 @@ func (s *processState) SendLocalReply(responseCode int, bodyText string, headers
 }
 
 func (s *processState) sendPanicReply(details string) {
-	defer s.RecoverPanic()
+	// A rejected panic report must not recursively call RecoverPanic.
+	defer func() {
+		switch e := recover(); e {
+		case nil, errRequestFinished, errFilterDestroyed:
+		case errNotInGo:
+			// CONTINUE and older hosts need an active callback to handle the panic.
+			s.request.pendingPanic.Store(&details)
+		default:
+			panic(e)
+		}
+	}()
 	cAPI.HttpSendPanicReply(unsafe.Pointer(s), details)
+}
+
+func (s *processState) reportPendingPanic() bool {
+	pending := &s.request.pendingPanic
+	if details := pending.Load(); details != nil && pending.CompareAndSwap(details, nil) {
+		s.sendPanicReply(*details)
+		return true
+	}
+	return false
 }
 
 func (s *processState) RecoverPanic() {
@@ -146,30 +160,10 @@ func (s *processState) RecoverPanic() {
 
 		if e == errRequestFinished || e == errFilterDestroyed {
 			api.LogInfof("http: panic serving: %v (Client may cancel the request prematurely)\n%s", e, buf)
-		} else {
-			api.LogErrorf("http: panic serving: %v\n%s", e, buf)
+			return
 		}
-
-		switch e {
-		case errRequestFinished, errFilterDestroyed:
-			// do nothing
-
-		case errNotInGo:
-			// We can not send local reply now, since not in go now,
-			// will delay to the next time entering Go.
-			s.request.pInfo = panicInfo{
-				paniced: true,
-				details: fmt.Sprint(e),
-			}
-
-		default:
-			// The following safeReplyPanic should only may get errRequestFinished,
-			// errFilterDestroyed or errNotInGo, won't hit this branch, so, won't dead loop here.
-
-			// errInvalidPhase, or other panic, not from not-ok C return status.
-			// It's safe to try send a local reply with 500 status.
-			s.sendPanicReply(fmt.Sprint(e))
-		}
+		api.LogErrorf("http: panic serving: %v\n%s", e, buf)
+		s.sendPanicReply(fmt.Sprint(e))
 	}
 }
 
