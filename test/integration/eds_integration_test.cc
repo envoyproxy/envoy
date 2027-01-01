@@ -6,6 +6,8 @@
 #include "envoy/thread_local/thread_local.h"
 #include "envoy/type/v3/http.pb.h"
 
+#include "source/common/config/metadata.h"
+#include "source/common/config/well_known_names.h"
 #include "source/common/upstream/load_balancer_context_base.h"
 
 #include "test/config/utility.h"
@@ -281,7 +283,14 @@ public:
     locality_lb_endpoints->mutable_locality()->set_zone(zone);
     locality_lb_endpoints->mutable_load_balancing_weight()->set_value(weight);
     for (uint32_t idx : upstreams) {
-      setUpstreamAddress(idx, *locality_lb_endpoints->add_lb_endpoints());
+      auto* lb_endpoint = locality_lb_endpoints->add_lb_endpoints();
+      setUpstreamAddress(idx, *lb_endpoint);
+      // Hash by index rather than by address: the upstream ports are random, and with some ports
+      // the keys that a test sends all miss one of the hosts.
+      Config::Metadata::mutableMetadataValue(*lb_endpoint->mutable_metadata(),
+                                             Config::MetadataFilters::get().ENVOY_LB,
+                                             Config::MetadataEnvoyLbKeys::get().HASH_KEY)
+          .set_string_value(absl::StrCat("upstream_", idx));
     }
   }
 

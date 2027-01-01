@@ -363,6 +363,8 @@ envoy_cc_test(
     ],
     deps = [
         ":http_integration_lib",
+        "//source/common/config:metadata_lib",
+        "//source/common/config:well_known_names",
         "//source/common/upstream:load_balancer_context_base_lib",
         "//source/extensions/load_balancing_policies/ring_hash:config",
         "//test/config:utility_lib",
