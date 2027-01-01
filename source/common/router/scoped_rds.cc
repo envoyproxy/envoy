@@ -363,6 +363,8 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::maybeInitRdsConf
 absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
     const std::vector<Envoy::Config::DecodedResourceRef>& resources, Init::Manager& init_manager,
     const std::string& version_info) {
+  const bool partial_acceptance =
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.srds_partial_acceptance");
   bool any_applied = false;
   envoy::extensions::filters::network::http_connection_manager::v3::Rds rds;
   rds.mutable_config_source()->MergeFrom(rds_config_source_);
@@ -396,6 +398,20 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
   if (net_new_rds_scopes > 0) {
     route_provider_by_scope_.reserve(route_provider_by_scope_.size() + net_new_rds_scopes);
   }
+
+  struct StagedScope {
+    ScopedRouteInfoConstSharedPtr scoped_route_info;
+    RdsRouteConfigProviderHelperPtr rds_config_provider_helper;
+  };
+  std::vector<StagedScope> staged_scopes;
+  absl::flat_hash_map<absl::string_view, size_t> staged_index_by_name;
+  std::vector<std::pair<RdsRouteConfigProviderHelperPtr, RdsRouteConfigProviderHelper*>>
+      old_helpers_to_transfer;
+  if (partial_acceptance) {
+    staged_scopes.reserve(resources.size());
+    staged_index_by_name.reserve(resources.size());
+  }
+
   for (const auto& resource : resources) {
     // Explicit copy so that we can std::move later.
     envoy::config::route::v3::ScopedRouteConfiguration scoped_route_config =
@@ -407,7 +423,7 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
         scope_info_iter->second->configHash() == MessageUtil::hash(scoped_route_config)) {
       continue;
     }
-    std::unique_ptr<RdsRouteConfigProviderHelper> rds_config_provider_helper;
+    RdsRouteConfigProviderHelperPtr rds_config_provider_helper;
     std::shared_ptr<ScopedRouteInfo> scoped_route_info = nullptr;
     if (scoped_route_config.has_route_configuration()) {
       TRY_ASSERT_MAIN_THREAD {
@@ -420,16 +436,60 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
       }
       END_TRY
       CATCH(const EnvoyException& e, {
-        if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.srds_partial_acceptance")) {
+        if (!partial_acceptance) {
           throw;
         }
         exception_msgs.push_back(e.what());
         continue;
       });
+    } else {
+      if (scoped_route_config.route_configuration_name().empty()) {
+        if (!partial_acceptance) {
+          return absl::InvalidArgumentError("route_configuration_name is empty.");
+        }
+        exception_msgs.push_back("route_configuration_name is empty.");
+        continue;
+      }
+      rds.set_route_config_name(scoped_route_config.route_configuration_name());
+      TRY_ASSERT_MAIN_THREAD {
+        if (scoped_route_config.on_demand() == false) {
+          // For default scopes, create a rds helper with rds provider initialized.
+          rds_config_provider_helper = std::make_unique<RdsRouteConfigProviderHelper>(
+              *this, std::string(scope_name), rds, init_manager);
+          scoped_route_info = std::make_shared<ScopedRouteInfo>(
+              std::move(scoped_route_config), rds_config_provider_helper->routeConfig());
+        } else {
+          // For on demand scopes, create a rds helper with rds provider uninitialized.
+          rds_config_provider_helper =
+              std::make_unique<RdsRouteConfigProviderHelper>(*this, std::string(scope_name));
+          // scope_route_info->routeConfig() will be nullptr, because RouteConfiguration is not
+          // loaded.
+          scoped_route_info =
+              std::make_shared<ScopedRouteInfo>(std::move(scoped_route_config), nullptr);
+        }
+      }
+      END_TRY
+      CATCH(const EnvoyException& e, {
+        if (!partial_acceptance) {
+          throw;
+        }
+        exception_msgs.push_back(e.what());
+        continue;
+      });
+    }
+
+    if (partial_acceptance) {
+      staged_index_by_name.emplace(scoped_route_info->scopeName(), staged_scopes.size());
+      staged_scopes.push_back(
+          StagedScope{std::move(scoped_route_info), std::move(rds_config_provider_helper)});
+      continue;
+    }
+
+    // Legacy path (srds_partial_acceptance == false): apply immediately per resource.
+    if (rds_config_provider_helper == nullptr) {
       // If this is an update from a scoped route configuration specifying route_configuration_name
-      // to one specifying route_configuration, then the RDS subscription is no longer needed. We
-      // can remove the RDS config provider, but hold on to them until exiting the loop in case the
-      // subscription is reused by another scope still to be added.
+      // to one specifying route_configuration, then the RDS subscription is no longer needed. Hold
+      // on to it until exiting the loop in case the subscription is reused by another scope.
       auto rds_config_provider_helper_iter =
           route_provider_by_scope_.find(scoped_route_info->scopeName());
       if (rds_config_provider_helper_iter != route_provider_by_scope_.end()) {
@@ -438,33 +498,6 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
         route_provider_by_scope_.erase(rds_config_provider_helper_iter);
       }
     } else {
-      if (scoped_route_config.route_configuration_name().empty()) {
-        if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.srds_partial_acceptance")) {
-          return absl::InvalidArgumentError("route_configuration_name is empty.");
-        }
-        exception_msgs.push_back("route_configuration_name is empty.");
-        continue;
-      }
-      rds.set_route_config_name(scoped_route_config.route_configuration_name());
-      std::unique_ptr<RdsRouteConfigProviderHelper> rds_config_provider_helper;
-      if (scoped_route_config.on_demand() == false) {
-        // For default scopes, create a rds helper with rds provider initialized.
-        rds_config_provider_helper = std::make_unique<RdsRouteConfigProviderHelper>(
-            *this, std::string(scope_name), rds, init_manager);
-        scoped_route_info = std::make_shared<ScopedRouteInfo>(
-            std::move(scoped_route_config), rds_config_provider_helper->routeConfig());
-      } else {
-        // For on demand scopes, create a rds helper with rds provider uninitialized.
-        rds_config_provider_helper =
-            std::make_unique<RdsRouteConfigProviderHelper>(*this, std::string(scope_name));
-        // scope_route_info->routeConfig() will be nullptr, because RouteConfiguration is not
-        // loaded.
-        scoped_route_info =
-            std::make_shared<ScopedRouteInfo>(std::move(scoped_route_config), nullptr);
-      }
-      // A scope updated while requests are paused on it (waiting for its route
-      // configuration) keeps those requests: the old helper would otherwise be
-      // destroyed with them.
       auto old_helper_iter = route_provider_by_scope_.find(scoped_route_info->scopeName());
       if (old_helper_iter != route_provider_by_scope_.end() && old_helper_iter->second != nullptr) {
         old_helper_iter->second->transferOnDemandUpdateCallbacksTo(*rds_config_provider_helper);
@@ -473,9 +506,11 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
           std::move(rds_config_provider_helper);
     }
     if (scope_info_iter != scoped_route_map_.end()) {
-      // Remove the old key from scope_names_by_hash_ in case the scope key has changed. (If it
-      // hasn't, we'll just add it back anyway.)
-      scope_name_by_hash_.erase(scope_info_iter->second->scopeKey().hash());
+      auto hash_iter = scope_name_by_hash_.find(scope_info_iter->second->scopeKey().hash());
+      if (hash_iter != scope_name_by_hash_.end() &&
+          hash_iter->second == scoped_route_info->scopeName()) {
+        scope_name_by_hash_.erase(hash_iter);
+      }
     }
     scope_name_by_hash_[scoped_route_info->scopeKey().hash()] = scoped_route_info->scopeName();
     scoped_route_map_[scoped_route_info->scopeName()] = scoped_route_info;
@@ -485,9 +520,114 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
               scoped_route_info->scopeName(), version_info);
   }
 
-  // scoped_route_info of both eager loading and on demand scopes will be propagated to work
-  // threads. Upon a scoped RouteConfiguration miss, if the scope exists, an on demand update
-  // callback will be posted to main thread.
+  if (partial_acceptance && !staged_scopes.empty()) {
+    // Resolve key-ownership dependencies across staged scopes. A staged scope claiming a key
+    // owned by another existing scope can commit only if that owner also commits (vacating the
+    // key). Because keys are pairwise distinct among staged scopes and among existing scopes, the
+    // dependency graph has out-degree <= 1 and in-degree <= 1 (disjoint paths and cycles).
+    enum class ResolutionState : uint8_t { Unknown, Visiting, Accepted, Rejected };
+    std::vector<ResolutionState> resolution_state(staged_scopes.size(), ResolutionState::Unknown);
+    if (!exception_msgs.empty() && !scope_name_by_hash_.empty()) {
+      std::vector<size_t> chain;
+      for (size_t i = 0; i < staged_scopes.size(); ++i) {
+        if (resolution_state[i] != ResolutionState::Unknown) {
+          continue;
+        }
+        chain.clear();
+        size_t curr = i;
+        ResolutionState outcome = ResolutionState::Accepted;
+        while (true) {
+          resolution_state[curr] = ResolutionState::Visiting;
+          chain.push_back(curr);
+          const auto& info = *staged_scopes[curr].scoped_route_info;
+          const auto existing_iter = scope_name_by_hash_.find(info.scopeKey().hash());
+          if (existing_iter == scope_name_by_hash_.end() ||
+              existing_iter->second == info.scopeName()) {
+            outcome = ResolutionState::Accepted;
+            break;
+          }
+          const auto dep_iter = staged_index_by_name.find(existing_iter->second);
+          if (dep_iter == staged_index_by_name.end()) {
+            outcome = ResolutionState::Rejected;
+            break;
+          }
+          const size_t next = dep_iter->second;
+          if (resolution_state[next] == ResolutionState::Visiting) {
+            outcome = ResolutionState::Accepted;
+            break;
+          }
+          if (resolution_state[next] != ResolutionState::Unknown) {
+            outcome = resolution_state[next];
+            break;
+          }
+          curr = next;
+        }
+        for (const size_t idx : chain) {
+          resolution_state[idx] = outcome;
+        }
+      }
+      for (size_t i = 0; i < staged_scopes.size(); ++i) {
+        if (resolution_state[i] == ResolutionState::Rejected) {
+          const auto& info = *staged_scopes[i].scoped_route_info;
+          const auto existing_iter = scope_name_by_hash_.find(info.scopeKey().hash());
+          ASSERT(existing_iter != scope_name_by_hash_.end());
+          exception_msgs.push_back(
+              fmt::format("scope key conflict found, first scope is '{}', second scope is '{}'",
+                          existing_iter->second, info.scopeName()));
+          staged_scopes[i].rds_config_provider_helper.reset();
+        }
+      }
+    } else {
+      std::fill(resolution_state.begin(), resolution_state.end(), ResolutionState::Accepted);
+    }
+
+    // Erase old keys from scope_name_by_hash_ before inserting new keys so key swaps or handoffs
+    // within the same batch do not erase newly inserted keys.
+    for (size_t i = 0; i < staged_scopes.size(); ++i) {
+      if (resolution_state[i] != ResolutionState::Accepted) {
+        continue;
+      }
+      const auto scope_info_iter =
+          scoped_route_map_.find(staged_scopes[i].scoped_route_info->scopeName());
+      if (scope_info_iter != scoped_route_map_.end()) {
+        scope_name_by_hash_.erase(scope_info_iter->second->scopeKey().hash());
+      }
+    }
+
+    for (size_t i = 0; i < staged_scopes.size(); ++i) {
+      if (resolution_state[i] != ResolutionState::Accepted) {
+        continue;
+      }
+      auto& staged = staged_scopes[i];
+      const std::string& scope_name = staged.scoped_route_info->scopeName();
+      auto old_helper_iter = route_provider_by_scope_.find(scope_name);
+      if (staged.rds_config_provider_helper == nullptr) {
+        if (old_helper_iter != route_provider_by_scope_.end()) {
+          to_be_removed_rds_providers.emplace_back(std::move(old_helper_iter->second));
+          route_provider_by_scope_.erase(old_helper_iter);
+        }
+      } else {
+        RdsRouteConfigProviderHelperPtr old_helper;
+        if (old_helper_iter != route_provider_by_scope_.end()) {
+          old_helper = std::move(old_helper_iter->second);
+        }
+        RdsRouteConfigProviderHelper* new_helper_ptr = staged.rds_config_provider_helper.get();
+        route_provider_by_scope_[scope_name] = std::move(staged.rds_config_provider_helper);
+        if (old_helper != nullptr) {
+          old_helpers_to_transfer.emplace_back(std::move(old_helper), new_helper_ptr);
+        }
+      }
+      scope_name_by_hash_[staged.scoped_route_info->scopeKey().hash()] = scope_name;
+      scoped_route_map_[scope_name] = staged.scoped_route_info;
+      updated_scopes.push_back(staged.scoped_route_info);
+      any_applied = true;
+      ENVOY_LOG(debug, "srds: queueing add/update of scoped_route '{}', version: {}", scope_name,
+                version_info);
+    }
+  }
+
+  // scoped_route_info of both eager loading and on demand scopes will be propagated to worker
+  // threads before transferring any paused on-demand callbacks.
   if (!updated_scopes.empty()) {
     applyConfigUpdate([updated_scopes](ConfigProvider::ConfigConstSharedPtr config)
                           -> ConfigProvider::ConfigConstSharedPtr {
@@ -496,6 +636,10 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
       thread_local_scoped_config->addOrUpdateRoutingScopes(updated_scopes);
       return config;
     });
+  }
+  for (auto& [old_helper, new_helper] : old_helpers_to_transfer) {
+    old_helper->transferOnDemandUpdateCallbacksTo(*new_helper);
+    to_be_removed_rds_providers.emplace_back(std::move(old_helper));
   }
   if (!exception_msgs.empty()) {
     // Update config info (for /config_dump) and the all_scopes_ gauge to reflect the scopes
