@@ -33,7 +33,8 @@ TEST(ApiBindingsTest, EachApiHasItsOwnLayouts) {
   EXPECT_TRUE(gemini.api->removesModel());
   EXPECT_EQ(gemini.client.size(), 3);
   // APIs without a built-in binding return empty bindings.
-  for (const LLMProtocol protocol : {LLMProtocol::OpenAiResponses, LLMProtocol::Unspecified}) {
+  for (const LLMProtocol protocol :
+       {LLMProtocol::OpenAiResponses, LLMProtocol::GeminiInteractions, LLMProtocol::Unspecified}) {
     EXPECT_EQ(apiBindings(protocol).api, nullptr);
     EXPECT_TRUE(apiBindings(protocol).client.empty());
   }

@@ -24,6 +24,7 @@
 #include "source/common/stats/isolated_store_impl.h"
 #include "source/common/stats/thread_local_store.h"
 #include "source/common/thread_local/thread_local_impl.h"
+#include "source/extensions/dynamic_modules/abi_context_accessors.h"
 #include "source/extensions/filters/http/dynamic_modules/filter.h"
 #include "source/extensions/filters/http/dynamic_modules/filter_config.h"
 
@@ -3692,6 +3693,97 @@ TEST(ABIImpl, GetAttributesMissingAndNonIpAddresses) {
                         envoy_dynamic_module_type_attribute_id_DestinationPort}) {
     EXPECT_FALSE(
         envoy_dynamic_module_callback_http_filter_get_attribute_int(&filter, id, &int_result));
+  }
+}
+
+// The TLS connection string attributes this test empties, as on a connection whose peer sent no
+// certificate and that holds no local certificate.
+constexpr envoy_dynamic_module_type_attribute_id SslAttributesThatCanBeEmpty[] = {
+    envoy_dynamic_module_type_attribute_id_ConnectionSubjectPeerCertificate,
+    envoy_dynamic_module_type_attribute_id_ConnectionSha256PeerCertificateDigest,
+    envoy_dynamic_module_type_attribute_id_ConnectionSubjectLocalCertificate,
+    envoy_dynamic_module_type_attribute_id_ConnectionTlsVersion,
+};
+
+// Reads TLS connection string attributes through an HTTP filter whose downstream connection is
+// TLS, and through the shared context accessor that the other dynamic module categories call over
+// the same connection. Every attribute of SslAttributesThatCanBeEmpty is empty unless a test sets
+// it.
+class EmptySslAttributeTest : public testing::Test {
+public:
+  EmptySslAttributeTest() {
+    EXPECT_CALL(callbacks_, streamInfo()).WillRepeatedly(testing::ReturnRef(stream_info_));
+    EXPECT_CALL(callbacks_, connection())
+        .WillRepeatedly(
+            testing::Return(makeOptRef(dynamic_cast<const Network::Connection&>(connection_))));
+    EXPECT_CALL(connection_, ssl()).WillRepeatedly(testing::Return(ssl_));
+    stream_info_.downstream_connection_info_provider_->setSslConnection(ssl_);
+    EXPECT_CALL(*ssl_, subjectPeerCertificate()).WillRepeatedly(testing::ReturnRef(empty_));
+    EXPECT_CALL(*ssl_, sha256PeerCertificateDigest()).WillRepeatedly(testing::ReturnRef(empty_));
+    EXPECT_CALL(*ssl_, subjectLocalCertificate()).WillRepeatedly(testing::ReturnRef(empty_));
+    EXPECT_CALL(*ssl_, tlsVersion()).WillRepeatedly(testing::ReturnRef(empty_));
+    filter_.setDecoderFilterCallbacks(callbacks_);
+  }
+
+  bool httpAttribute(envoy_dynamic_module_type_attribute_id id,
+                     envoy_dynamic_module_type_envoy_buffer& result) {
+    return envoy_dynamic_module_callback_http_filter_get_attribute_string(&filter_, id, &result);
+  }
+
+  bool sharedAttribute(envoy_dynamic_module_type_attribute_id id,
+                       envoy_dynamic_module_type_envoy_buffer& result) {
+    return ContextAccessor::getAttributeString(stream_info_, id, &result);
+  }
+
+  Stats::SymbolTableImpl symbol_table_;
+  DynamicModuleHttpFilter filter_{nullptr, symbol_table_, 0};
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks_;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info_;
+  const NiceMock<Network::MockConnection> connection_;
+  std::shared_ptr<Ssl::MockConnectionInfo> ssl_{std::make_shared<Ssl::MockConnectionInfo>()};
+  const std::string empty_;
+};
+
+// An empty TLS connection string attribute reads as absent, as the shared context accessor reads
+// it for the network, listener, access logger and other categories.
+TEST_F(EmptySslAttributeTest, EmptyValueReadsAsAbsent) {
+  for (const auto id : SslAttributesThatCanBeEmpty) {
+    SCOPED_TRACE(id);
+    envoy_dynamic_module_type_envoy_buffer http_result{};
+    envoy_dynamic_module_type_envoy_buffer shared_result{};
+    EXPECT_FALSE(httpAttribute(id, http_result));
+    EXPECT_FALSE(sharedAttribute(id, shared_result));
+  }
+}
+
+// A non-empty TLS connection string attribute reads as present with its value on both paths, so
+// the fixture's connection is one the shared context accessor reads.
+TEST_F(EmptySslAttributeTest, NonEmptyValueReadsAsPresent) {
+  const std::string subject = "CN=client";
+  EXPECT_CALL(*ssl_, subjectPeerCertificate()).WillRepeatedly(testing::ReturnRef(subject));
+  envoy_dynamic_module_type_envoy_buffer http_result{};
+  envoy_dynamic_module_type_envoy_buffer shared_result{};
+  ASSERT_TRUE(httpAttribute(envoy_dynamic_module_type_attribute_id_ConnectionSubjectPeerCertificate,
+                            http_result));
+  ASSERT_TRUE(sharedAttribute(
+      envoy_dynamic_module_type_attribute_id_ConnectionSubjectPeerCertificate, shared_result));
+  EXPECT_EQ(subject, absl::string_view(http_result.ptr, http_result.length));
+  EXPECT_EQ(subject, absl::string_view(shared_result.ptr, shared_result.length));
+}
+
+// With the runtime guard off, an empty TLS connection string attribute reads as present with an
+// empty value, as before the guard.
+TEST_F(EmptySslAttributeTest, EmptyValueReadsAsPresentWithTheGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.dynamic_modules_http_empty_ssl_attribute_absent", "false"}});
+  const std::string sentinel = "unwritten";
+  for (const auto id : SslAttributesThatCanBeEmpty) {
+    SCOPED_TRACE(id);
+    // A result the callback did not write would keep the sentinel's length.
+    envoy_dynamic_module_type_envoy_buffer result{sentinel.data(), sentinel.size()};
+    EXPECT_TRUE(httpAttribute(id, result));
+    EXPECT_EQ(result.length, 0u);
   }
 }
 

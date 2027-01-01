@@ -4,6 +4,7 @@
 #include "envoy/network/address.h"
 
 #include "source/common/network/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/utility.h"
 #include "source/extensions/filters/udp/dynamic_modules/filter.h"
 
@@ -165,8 +166,12 @@ bool envoy_dynamic_module_callback_udp_listener_filter_send_datagram(
 
   if (local_addr && filter->callbacks()) {
     Envoy::Network::UdpSendData udp_data{local_addr->ip(), *peer_addr, buffer};
-    filter->callbacks()->udpListener().send(udp_data);
-    return true;
+    const Envoy::Api::IoCallUint64Result result = filter->callbacks()->udpListener().send(udp_data);
+    if (!ENVOY_RUNTIME_FEATURE_ENABLED(
+            "envoy.reloadable_features.dynamic_modules_udp_send_datagram_result")) {
+      return true;
+    }
+    return result.ok();
   }
   return false;
 }

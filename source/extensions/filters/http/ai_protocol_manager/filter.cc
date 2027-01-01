@@ -20,10 +20,10 @@
 #include "source/common/protobuf/utility.h"
 #include "source/extensions/filters/http/ai_protocol_manager/ai_filter_state.h"
 #include "source/extensions/filters/http/ai_protocol_manager/api_bindings.h"
-#include "source/extensions/filters/http/ai_protocol_manager/buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/chain_writer.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_chain_bridge.h"
 #include "source/extensions/filters/http/ai_protocol_manager/filter_manager.h"
+#include "source/extensions/filters/http/ai_protocol_manager/ingestion_buffer_manager.h"
 #include "source/extensions/filters/http/ai_protocol_manager/llm_protocol_adapter.h"
 #include "source/extensions/filters/http/ai_protocol_manager/schema.h"
 #include "source/extensions/filters/http/ai_protocol_manager/stream_payload.h"
@@ -290,7 +290,7 @@ void AiProtocolManagerFilter::onDestroy() {
     filter_manager_->cancel();
   }
   if (decode_bridge_ != nullptr) {
-    // Detach the bridge so all registered BufferManagers on this path are detached and
+    // Detach the bridge so all registered IngestionBufferManagers on this path are detached and
     // their callbacks disarmed.
     decode_bridge_->detachFromFilterChain();
   }
@@ -425,8 +425,9 @@ Http::FilterHeadersStatus AiProtocolManagerFilter::decodeHeaders(Http::RequestHe
   // A request small enough to stay within the in-memory threshold (the stream's decoder buffer
   // limit by default, or the configured max_in_memory_bytes cap) is held in memory and forwarded
   // from there without storage IO. Past that point it spills to the external buffer.
-  decode_buffer_manager_ = std::make_unique<BufferManager>(
-      BufferManager::Config{max_in_memory_bytes}, config_->bufferFactory(), *decode_bridge_);
+  decode_ingestion_buffer_manager_ =
+      std::make_unique<IngestionBufferManager>(IngestionBufferManager::Config{max_in_memory_bytes},
+                                               config_->bufferFactory(), *decode_bridge_);
   decode_chain_writer_ = std::make_unique<ChainWriter>(*decode_bridge_);
 
   // Pin the headers so routing and admission filters do not act on them before
@@ -514,7 +515,7 @@ Http::FilterDataStatus AiProtocolManagerFilter::decodeData(Buffer::Instance& dat
     // Already terminated by the local reply; drop whatever is still in flight.
     return Http::FilterDataStatus::StopIterationNoBuffer;
   }
-  if (decode_buffer_manager_ == nullptr) {
+  if (decode_ingestion_buffer_manager_ == nullptr) {
     // decodeHeaders() decided this stream is none of our business.
     return Http::FilterDataStatus::Continue;
   }
@@ -522,7 +523,7 @@ Http::FilterDataStatus AiProtocolManagerFilter::decodeData(Buffer::Instance& dat
   // The framing promised a body but no byte of one arrived -- a chunked request
   // whose only chunk is the terminator, or an empty terminal DATA frame. There
   // is no payload to validate or forward, so let the headers and terminal frame flow.
-  if (end_stream && data.length() == 0 && decode_buffer_manager_->empty()) {
+  if (end_stream && data.length() == 0 && decode_ingestion_buffer_manager_->empty()) {
     request_parser_.reset();
     return Http::FilterDataStatus::Continue;
   }
@@ -531,7 +532,7 @@ Http::FilterDataStatus AiProtocolManagerFilter::decodeData(Buffer::Instance& dat
     return Http::FilterDataStatus::StopIterationNoBuffer;
   }
 
-  decode_buffer_manager_->onData(data, end_stream);
+  decode_ingestion_buffer_manager_->onData(data, end_stream);
   if (end_stream) {
     finalizeDecode(/*has_trailers=*/false);
   }
@@ -543,11 +544,11 @@ Http::FilterTrailersStatus AiProtocolManagerFilter::decodeTrailers(Http::Request
   if (decodeRejected()) {
     return Http::FilterTrailersStatus::StopIteration;
   }
-  if (decode_buffer_manager_ == nullptr) {
+  if (decode_ingestion_buffer_manager_ == nullptr) {
     return Http::FilterTrailersStatus::Continue;
   }
   // A trailer-only request (no body) has nothing to forward; let the trailers flow.
-  if (decode_buffer_manager_->empty()) {
+  if (decode_ingestion_buffer_manager_->empty()) {
     return Http::FilterTrailersStatus::Continue;
   }
 
@@ -567,13 +568,14 @@ Http::FilterTrailersStatus AiProtocolManagerFilter::decodeTrailers(Http::Request
 }
 
 void AiProtocolManagerFilter::finalizeDecode(bool has_trailers) {
-  decode_buffer_manager_->endStream();
+  decode_ingestion_buffer_manager_->endStream();
   if (decodeRejected()) {
     // A synchronous ExternalBuffer::write() failure during the terminal onData() or endStream()
     // already sent the 500 local reply via DecoderFilterChainBridge::onUnrecoverableError().
     return;
   }
-  decode_payload_reader_ = BufferManager::exportPayloadReader(std::move(decode_buffer_manager_));
+  decode_payload_reader_ =
+      IngestionBufferManager::exportPayloadReader(std::move(decode_ingestion_buffer_manager_));
   auto on_complete = [this, has_trailers](absl::Status status) {
     if (decodeRejected()) {
       return;

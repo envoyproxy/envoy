@@ -21,6 +21,7 @@
 
 #include "test/common/upstream/utility.h"
 #include "test/extensions/dynamic_modules/util.h"
+#include "test/mocks/common.h"
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/network/connection.h"
 #include "test/mocks/server/server_factory_context.h"
@@ -6732,11 +6733,6 @@ TEST_F(DynamicModuleClusterTest, DestructorCancelsPendingHttpCallouts) {
   result = absl::InternalError("cleanup");
 }
 
-std::string localityKey(const Upstream::Host& host) {
-  return absl::StrCat(host.locality().region(), "/", host.locality().zone(), "/",
-                      host.locality().sub_zone());
-}
-
 std::set<std::string> addressesOf(const Upstream::HostVector& hosts) {
   std::set<std::string> addresses;
   for (const auto& host : hosts) {
@@ -6745,16 +6741,13 @@ std::set<std::string> addressesOf(const Upstream::HostVector& hosts) {
   return addresses;
 }
 
-// Addresses per locality across the buckets of a HostsPerLocality, plus its bucket count.
-std::pair<size_t, std::map<std::string, std::set<std::string>>>
-bucketsOf(const Upstream::HostsPerLocality& hosts_per_locality) {
-  std::map<std::string, std::set<std::string>> buckets;
+// The addresses in each bucket of a HostsPerLocality, in bucket order.
+std::vector<std::set<std::string>> bucketsOf(const Upstream::HostsPerLocality& hosts_per_locality) {
+  std::vector<std::set<std::string>> buckets;
   for (const auto& bucket : hosts_per_locality.get()) {
-    for (const auto& host : bucket) {
-      buckets[localityKey(*host)].insert(host->address()->asString());
-    }
+    buckets.push_back(addressesOf(bucket));
   }
-  return {hosts_per_locality.get().size(), std::move(buckets)};
+  return buckets;
 }
 
 // Persistent partitions keep a different host order than a rebuild, so the comparison is by
@@ -6775,7 +6768,8 @@ void expectSamePartitions(const Upstream::HostSet& flat, const Upstream::HostSet
             bucketsOf(persistent.degradedHostsPerLocality()));
   EXPECT_EQ(bucketsOf(flat.excludedHostsPerLocality()),
             bucketsOf(persistent.excludedHostsPerLocality()));
-  EXPECT_FALSE(persistent.hostsPerLocality().hasLocalLocality());
+  EXPECT_EQ(flat.hostsPerLocality().hasLocalLocality(),
+            persistent.hostsPerLocality().hasLocalLocality());
 }
 
 class DynamicModuleClusterPersistentPartitionsTest : public DynamicModuleClusterTest {
@@ -7156,6 +7150,8 @@ TEST_F(DynamicModuleClusterPersistentPartitionsTest, HealthChangedHostsUnknownWi
 // Random adds, removals and health changes across priorities and localities leave a persistent
 // cluster with the same partitions as a cluster that rebuilds them.
 TEST_F(DynamicModuleClusterPersistentPartitionsTest, RandomUpdatesMatchRebuild) {
+  *server_context_.local_info_.node_.mutable_locality() =
+      Upstream::Locality("region-a", "zone-b", "");
   auto flat = createDecCluster();
   enablePersistentPartitions();
   auto persistent = createDecCluster();
@@ -7177,6 +7173,7 @@ TEST_F(DynamicModuleClusterPersistentPartitionsTest, RandomUpdatesMatchRebuild) 
       envoy_dynamic_module_type_host_health_Healthy, envoy_dynamic_module_type_host_health_Degraded,
       envoy_dynamic_module_type_host_health_Unhealthy};
   std::mt19937 rng(42);
+  uint32_t max_excluded_hosts = 0;
   auto address = [](size_t i) { return absl::StrCat("127.0.0.1:", 20000 + i); };
 
   for (int step = 0; step < 300; ++step) {
@@ -7188,7 +7185,7 @@ TEST_F(DynamicModuleClusterPersistentPartitionsTest, RandomUpdatesMatchRebuild) 
       for (size_t i = 0; i < count; ++i) {
         addresses.push_back(address(rng() % 60));
         weights.push_back(1 + rng() % 3);
-        regions.push_back("us-east-1");
+        regions.push_back("region-a");
         zone_names.push_back(zones[rng() % zones.size()]);
         sub_zones.push_back("");
       }
@@ -7211,10 +7208,22 @@ TEST_F(DynamicModuleClusterPersistentPartitionsTest, RandomUpdatesMatchRebuild) 
     } else {
       const std::string target = address(rng() % 60);
       const auto health = health_states[rng() % health_states.size()];
+      const bool pending_health_check = rng() % 2 == 0;
       auto flat_host = flat->findHostByAddress(target);
       auto persistent_host = persistent->findHostByAddress(target);
       ASSERT_EQ(flat_host == nullptr, persistent_host == nullptr);
       if (flat_host != nullptr) {
+        for (const auto& host : {flat_host, persistent_host}) {
+          // A host that waits for its first health check has both flags.
+          for (const auto flag : {Upstream::Host::HealthFlag::FAILED_ACTIVE_HC,
+                                  Upstream::Host::HealthFlag::PENDING_ACTIVE_HC}) {
+            if (pending_health_check) {
+              host->healthFlagSet(flag);
+            } else {
+              host->healthFlagClear(flag);
+            }
+          }
+        }
         ASSERT_TRUE(flat->updateHostHealth(flat_host, health));
         ASSERT_TRUE(persistent->updateHostHealth(persistent_host, health));
       }
@@ -7226,9 +7235,195 @@ TEST_F(DynamicModuleClusterPersistentPartitionsTest, RandomUpdatesMatchRebuild) 
     for (size_t p = 0; p < flat_sets.size(); ++p) {
       SCOPED_TRACE(absl::StrCat("step ", step, " priority ", p));
       expectSamePartitions(*flat_sets[p], *persistent_sets[p]);
+      max_excluded_hosts =
+          std::max<uint32_t>(max_excluded_hosts, flat_sets[p]->hostCounts().excluded);
     }
     ASSERT_EQ(flat_updates, persistent_updates) << "step " << step;
   }
+  EXPECT_GT(max_excluded_hosts, 1);
+}
+
+// Adds one host per entry of `zones`, on consecutive ports from `first_port`.
+std::vector<Upstream::HostSharedPtr> addHostsInZones(DynamicModuleCluster& cluster,
+                                                     const std::vector<std::string>& zones,
+                                                     uint32_t first_port, uint32_t priority = 0) {
+  std::vector<std::string> addresses;
+  for (size_t i = 0; i < zones.size(); ++i) {
+    addresses.push_back(absl::StrCat("127.0.0.1:", first_port + i));
+  }
+  const std::vector<std::string> empty_strings(zones.size());
+  std::vector<Upstream::HostSharedPtr> hosts;
+  EXPECT_TRUE(cluster.addHosts(addresses, std::vector<uint32_t>(zones.size(), 1), empty_strings,
+                               zones, empty_strings, {}, hosts, priority));
+  return hosts;
+}
+
+// Every per-locality list puts Envoy's own locality first and sorts the others, whatever order the
+// module adds the hosts in, and keeps that through health changes and removals.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, LocalLocalityIsFirst) {
+  *server_context_.local_info_.node_.mutable_locality() = Upstream::Locality("", "zone-b", "");
+  using Buckets = std::vector<std::set<std::string>>;
+
+  for (const bool persistent : {false, true}) {
+    use_persistent_host_partitions_ = persistent;
+    for (const uint32_t priority : {0, 1}) {
+      SCOPED_TRACE(absl::StrCat(persistent ? "persistent" : "flat", " priority ", priority));
+      auto cluster = createDecCluster();
+      const auto expect_buckets = [&](bool has_local_locality, const Buckets& all,
+                                      const Buckets& healthy, const Buckets& degraded,
+                                      const Buckets& excluded) {
+        const auto& host_set = *cluster->prioritySet().hostSetsPerPriority()[priority];
+        // A worker reads the lists from its own copy of the host set.
+        Upstream::PrioritySetImpl worker;
+        worker.setHostSetFactory(persistent ? &PersistentHostSet::create : nullptr);
+        worker.updateHosts(
+            priority,
+            persistent ? Upstream::HostSetImpl::snapshotUpdateHostsParams(host_set.snapshot())
+                       : Upstream::HostSetImpl::updateHostsParams(host_set),
+            nullptr, {}, {}, std::nullopt, std::nullopt);
+        const Upstream::HostSet& worker_host_set = *worker.hostSetsPerPriority()[priority];
+        for (const Upstream::HostSet* view : {&host_set, &worker_host_set}) {
+          EXPECT_EQ(all, bucketsOf(view->hostsPerLocality()));
+          EXPECT_EQ(healthy, bucketsOf(view->healthyHostsPerLocality()));
+          EXPECT_EQ(degraded, bucketsOf(view->degradedHostsPerLocality()));
+          EXPECT_EQ(excluded, bucketsOf(view->excludedHostsPerLocality()));
+          EXPECT_EQ(has_local_locality, view->hostsPerLocality().hasLocalLocality());
+          EXPECT_EQ(has_local_locality, view->healthyHostsPerLocality().hasLocalLocality());
+          EXPECT_EQ(has_local_locality, view->degradedHostsPerLocality().hasLocalLocality());
+          EXPECT_EQ(has_local_locality, view->excludedHostsPerLocality().hasLocalLocality());
+        }
+      };
+      const std::string a = "127.0.0.1:10001";
+      const std::string b = "127.0.0.1:10002";
+      const std::string c = "127.0.0.1:10000";
+
+      const auto remote_hosts = addHostsInZones(*cluster, {"zone-c", "zone-a"}, 10000, priority);
+      ASSERT_EQ(2, remote_hosts.size());
+      expect_buckets(false, {{a}, {c}}, {{a}, {c}}, {{}, {}}, {{}, {}});
+
+      const auto local_hosts = addHostsInZones(*cluster, {"zone-b"}, 10002, priority);
+      ASSERT_EQ(1, local_hosts.size());
+      expect_buckets(true, {{b}, {a}, {c}}, {{b}, {a}, {c}}, {{}, {}, {}}, {{}, {}, {}});
+
+      // The local locality keeps its place while none of its hosts is healthy. The flag puts both
+      // hosts in the excluded list too.
+      for (const auto& host : {local_hosts[0], remote_hosts[0]}) {
+        host->healthFlagSet(Upstream::Host::HealthFlag::PENDING_ACTIVE_HC);
+        ASSERT_TRUE(
+            cluster->updateHostHealth(host, envoy_dynamic_module_type_host_health_Degraded));
+      }
+      expect_buckets(true, {{b}, {a}, {c}}, {{}, {a}, {}}, {{b}, {}, {c}}, {{b}, {}, {c}});
+
+      EXPECT_EQ(1, cluster->removeHosts(local_hosts));
+      expect_buckets(false, {{a}, {c}}, {{a}, {}}, {{}, {c}}, {{}, {c}});
+    }
+  }
+}
+
+// The local cluster can only have hosts at priority 0, as with other cluster types.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, LocalClusterRejectsNonZeroPriority) {
+  server_context_.cluster_manager_.local_cluster_name_ = "test_cluster";
+  for (const bool persistent : {false, true}) {
+    SCOPED_TRACE(persistent ? "persistent" : "flat");
+    use_persistent_host_partitions_ = persistent;
+    auto cluster = createDecCluster();
+    std::vector<Upstream::HostSharedPtr> hosts;
+    EXPECT_LOG_CONTAINS("error", "Unexpected non-zero priority for local cluster 'test_cluster'.",
+                        EXPECT_FALSE(addSimpleHosts(*cluster, {"127.0.0.1:10001"}, {1}, hosts, 1)));
+    EXPECT_TRUE(hosts.empty());
+    EXPECT_EQ(1, cluster->prioritySet().hostSetsPerPriority().size());
+    EXPECT_EQ(nullptr, cluster->findHostByAddress("127.0.0.1:10001"));
+
+    EXPECT_TRUE(addSimpleHosts(*cluster, {"127.0.0.1:10001"}, {1}, hosts));
+    EXPECT_EQ(1, hosts.size());
+  }
+}
+
+// Without a node locality there is no local locality, even for hosts that have none either.
+TEST_F(DynamicModuleClusterPersistentPartitionsTest, NoLocalLocalityWithoutNodeLocality) {
+  server_context_.local_info_.node_.clear_locality();
+  for (const bool persistent : {false, true}) {
+    SCOPED_TRACE(persistent ? "persistent" : "flat");
+    use_persistent_host_partitions_ = persistent;
+    auto cluster = createDecCluster();
+    addHostsInZones(*cluster, {"zone-a", ""}, 10000);
+    const auto& hosts_per_locality =
+        cluster->prioritySet().hostSetsPerPriority()[0]->hostsPerLocality();
+    EXPECT_FALSE(hosts_per_locality.hasLocalLocality());
+    EXPECT_EQ((std::vector<std::set<std::string>>{{"127.0.0.1:10001"}, {"127.0.0.1:10000"}}),
+              bucketsOf(hosts_per_locality));
+  }
+}
+
+// A persistent or flat cluster as the local cluster of a cluster with a native load balancer.
+class DynamicModuleLocalClusterTest : public DynamicModuleClusterPersistentPartitionsTest,
+                                      public testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(PersistentPartitions, DynamicModuleLocalClusterTest, testing::Bool());
+
+// A native load balancer keeps requests in Envoy's own zone while that zone has the capacity, and
+// sends only the excess to other zones.
+TEST_P(DynamicModuleLocalClusterTest, ZoneAwareRoutingPrefersLocalHosts) {
+  *server_context_.local_info_.node_.mutable_locality() = Upstream::Locality("", "zone-b", "");
+  ON_CALL(server_context_.runtime_loader_.snapshot_,
+          featureEnabled("upstream.zone_routing.enabled", An<uint64_t>()))
+      .WillByDefault(Return(true));
+
+  // One Envoy in each zone, so each zone sends half of the requests.
+  use_persistent_host_partitions_ = GetParam();
+  auto local_cluster = createDecCluster();
+  ASSERT_EQ(GetParam(), isPersistent(*local_cluster->prioritySet().hostSetsPerPriority()[0]));
+  addHostsInZones(*local_cluster, {"zone-a", "zone-b"}, 20000);
+
+  auto result = createCluster(
+      absl::StrReplaceAll(makeYamlConfig("cluster_no_op"), {{"CLUSTER_PROVIDED", "ROUND_ROBIN"}}));
+  ASSERT_OK(result);
+  auto cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(result->first);
+
+  uint64_t random_value = 0;
+  NiceMock<Random::MockRandomGenerator> random;
+  ON_CALL(random, random()).WillByDefault([&random_value]() { return random_value; });
+  auto thread_aware_lb = cluster->info()->loadBalancerFactory().create(
+      cluster->info()->loadBalancerConfig(), *cluster->info(), cluster->prioritySet(),
+      server_context_.runtime_loader_, random, server_context_.timeSource());
+  ASSERT_OK(thread_aware_lb->initialize());
+  auto lb =
+      thread_aware_lb->factory()->create({cluster->prioritySet(), &local_cluster->prioritySet()});
+  // The load balancer computes its zone routing when hosts change, not when it is built.
+  const auto remote_hosts = addHostsInZones(*cluster, std::vector<std::string>(6, "zone-a"), 10000);
+  const auto local_hosts = addHostsInZones(*cluster, std::vector<std::string>(6, "zone-b"), 10006);
+
+  const auto picked_zones = [&]() {
+    std::set<std::string> zones;
+    for (int i = 0; i < 12; ++i) {
+      const auto host = lb->chooseHost(nullptr).host;
+      zones.insert(host == nullptr ? "no host" : host->locality().zone());
+    }
+    return zones;
+  };
+  const std::set<std::string> local_zone = {"zone-b"};
+  const std::set<std::string> remote_zone = {"zone-a"};
+  auto& stats = cluster->info()->lbStats();
+
+  // Half of the hosts are local, which is enough for the half of the requests that starts here.
+  EXPECT_EQ(local_zone, picked_zones());
+  EXPECT_EQ(12, stats.lb_zone_routing_all_directly_.value());
+
+  // With 5 of 11 hosts, the local zone takes 90.9% of the requests that start here, which is a draw
+  // below 9090 of 10000.
+  EXPECT_EQ(1, cluster->removeHosts({local_hosts[0]}));
+  random_value = 9089;
+  EXPECT_EQ(local_zone, picked_zones());
+  EXPECT_EQ(12, stats.lb_zone_routing_sampled_.value());
+  random_value = 9090;
+  EXPECT_EQ(remote_zone, picked_zones());
+  EXPECT_EQ(12, stats.lb_zone_routing_cross_zone_.value());
+
+  // With 5 of 10 healthy hosts, the local zone takes them all again.
+  ASSERT_TRUE(
+      cluster->updateHostHealth(remote_hosts[0], envoy_dynamic_module_type_host_health_Unhealthy));
+  EXPECT_EQ(local_zone, picked_zones());
+  EXPECT_EQ(24, stats.lb_zone_routing_all_directly_.value());
 }
 
 } // namespace

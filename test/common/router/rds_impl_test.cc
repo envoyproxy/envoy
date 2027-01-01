@@ -1627,6 +1627,16 @@ TEST_F(RdsVhdsOnDemandTest, AnsweredAliasIsAnsweredLocally) {
   rds_->requestVirtualHostsUpdate("bar.com", local_thread_dispatcher_, callback_holder_);
 }
 
+TEST_F(RdsVhdsOnDemandTest, WildcardHostIsAnsweredNotFoundWithoutGlobSubscription) {
+  Envoy::Config::SubscriptionCallbacks* vhds_callbacks = setupWithVhds();
+  ASSERT_NE(nullptr, vhds_callbacks);
+
+  // "foo_route_config/*" would subscribe to every virtual host of the route configuration.
+  EXPECT_CALL(vhdsSubscription(), requestOnDemandUpdate(_)).Times(0);
+  EXPECT_CALL(mock_callback_, Call(false));
+  rds_->requestVirtualHostsUpdate("*", local_thread_dispatcher_, callback_holder_);
+}
+
 // A name or alias the server volunteered without a request never enters the answered cache: the
 // first request for such an alias still goes to the server, so that the alias becomes part of
 // the subscription interest and survives a stream reconnect. Answering it locally instead would

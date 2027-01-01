@@ -326,7 +326,8 @@ public:
   bool removeListener(const std::string& listener_name) override;
   absl::Status startWorkers(OptRef<GuardDog> guard_dog, std::function<void()> callback) override;
   void stopListeners(StopListenersType stop_listeners_type,
-                     const Network::ExtraShutdownListenerOptions& options) override;
+                     const Network::ExtraShutdownListenerOptions& options,
+                     std::function<void()> completion = nullptr) override;
   void onServerDrainStart(Network::DrainDirection direction,
                           Network::ConnectionDrainEvent drain_event) override;
   void stopWorkers() override;

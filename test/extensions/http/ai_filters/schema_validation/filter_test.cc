@@ -228,6 +228,16 @@ TEST_F(SchemaValidationFilterTest, ReadsTheRoutesBinding) {
   EXPECT_EQ(counterValue("valid"), 1);
 }
 
+// The Interactions schema asks for a model or an agent, and the binding's path supplies the model.
+TEST_F(SchemaValidationFilterTest, AcceptsTheInteractionsModelFromTheRoutesBinding) {
+  request_binding_ = *HttpFilters::AiProtocolManager::LlmBinding::parse(
+      R"({"uri_pattern": "/gw/{model}", "body_mutations": [{"remove": "model"}]})");
+  run(R"({"input":"hi"})", LLMProtocol::GeminiInteractions, "/gw/gemini-3.8-flash");
+  expectForwarded();
+  EXPECT_EQ(seen_path_model_, "gemini-3.8-flash");
+  EXPECT_EQ(counterValue("valid"), 1);
+}
+
 // The next filter gets the read this one made, rather than matching the path again.
 TEST_F(SchemaValidationFilterTest, SharesItsPathReadWithTheNextFilter) {
   run(R"({"anthropic_version":"vertex-2023-10-16","max_tokens":1024,)"

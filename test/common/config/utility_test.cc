@@ -1081,6 +1081,146 @@ TEST(UtilityTest, ValidateEmptyFactoryNameError) {
                             EnvoyException,
                             "Provided name for static registration lookup was empty.");
 }
+
+TEST(UtilityTest, PrefixGlobHelpers) {
+  EXPECT_TRUE(Utility::isPrefixGlob("route_a/*"));
+  EXPECT_TRUE(Utility::isPrefixGlob("a/b/*"));
+  EXPECT_EQ("route_a", Utility::prefixGlobNamespace("route_a/*"));
+  EXPECT_EQ("a/b", Utility::prefixGlobNamespace("a/b/*"));
+
+  // The wildcard, an empty prefix, a mid-path glob and concrete names are not prefix globs.
+  for (const absl::string_view name : {"*", "/*", "a/*/b", "route_a/vhost1", "route_a/", "a*"}) {
+    EXPECT_FALSE(Utility::isPrefixGlob(name)) << name;
+    EXPECT_EQ("", Utility::prefixGlobNamespace(name)) << name;
+  }
+
+  EXPECT_EQ("route_a", Utility::resourceNamespace("route_a/vhost1"));
+  EXPECT_EQ("a/b", Utility::resourceNamespace("a/b/c"));
+  EXPECT_EQ("a", Utility::resourceNamespace("a/*"));
+  EXPECT_EQ("", Utility::resourceNamespace("no_slash"));
+  EXPECT_EQ("", Utility::resourceNamespace("/leading_slash"));
+  // An empty id is in no namespace, so "route_a/" is never matched by "route_a/*".
+  EXPECT_EQ("", Utility::resourceNamespace("route_a/"));
+  EXPECT_EQ("", Utility::resourceNamespace("/"));
+
+  // Any name ending in "/*" has the glob suffix, including the invalid empty-prefix glob.
+  for (const absl::string_view name : {"route_a/*", "a/b/*", "/*"}) {
+    EXPECT_TRUE(Utility::hasPrefixGlobSuffix(name)) << name;
+  }
+  for (const absl::string_view name : {"*", "a/*/b", "route_a/", "a*", "route_a/vhost1"}) {
+    EXPECT_FALSE(Utility::hasPrefixGlobSuffix(name)) << name;
+  }
+
+  // xdstp:// URIs are never handled by these helpers.
+  const std::string xdstp_glob = "xdstp://auth/envoy.config.cluster.v3.Cluster/prefix/*";
+  EXPECT_FALSE(Utility::hasPrefixGlobSuffix(xdstp_glob));
+  EXPECT_FALSE(Utility::isPrefixGlob(xdstp_glob));
+  EXPECT_EQ("", Utility::prefixGlobNamespace(xdstp_glob));
+  EXPECT_EQ("",
+            Utility::resourceNamespace("xdstp://auth/envoy.config.cluster.v3.Cluster/prefix/item"));
+}
+
+envoy::config::core::v3::ResourceCollection
+resourceCollection(const std::vector<std::string>& individual_resources,
+                   const std::vector<std::string>& collection_resources) {
+  envoy::config::core::v3::ResourceCollection resource_collection;
+  for (const std::string& name : individual_resources) {
+    resource_collection.add_individual_resources(name);
+  }
+  for (const std::string& name : collection_resources) {
+    resource_collection.add_collection_resources(name);
+  }
+  return resource_collection;
+}
+
+TEST(UtilityTest, ValidateResourceCollectionAcceptsValidCollections) {
+  EXPECT_OK(Utility::validateResourceCollection(resourceCollection({"foo", "bar"}, {})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceCollection({}, {"*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceCollection({}, {"foo/*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceCollection({}, {"foo/*", "bar/*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceCollection({}, {"foo/*", "foox/*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceCollection({}, {"foo/*", "foo/sub/*"})));
+  EXPECT_OK(Utility::validateResourceCollection(resourceCollection({"foo/sub/bar"}, {"foo/*"})));
+  EXPECT_OK(
+      Utility::validateResourceCollection(resourceCollection({"bar", "foobar/baz"}, {"foo/*"})));
+  EXPECT_OK(Utility::validateResourceCollection(
+      resourceCollection({"xdstp://auth/type/foo"}, {"xdstp://auth/type/*"})));
+}
+
+TEST(UtilityTest, ValidateResourceCollectionRejectsEmptyCollection) {
+  EXPECT_THAT(
+      Utility::validateResourceCollection(resourceCollection({}, {})),
+      HasStatusMessage(
+          "at least one of individual_resources or collection_resources must be non-empty."));
+}
+
+TEST(UtilityTest, ValidateResourceCollectionRejectsEmptyEntry) {
+  EXPECT_THAT(Utility::validateResourceCollection(resourceCollection({"foo", ""}, {})),
+              HasStatusMessage("individual_resources must not contain empty entries."));
+  EXPECT_THAT(Utility::validateResourceCollection(resourceCollection({}, {"foo/*", ""})),
+              HasStatusMessage("collection_resources must not contain empty entries."));
+}
+
+TEST(UtilityTest, ValidateResourceCollectionRejectsDuplicates) {
+  EXPECT_THAT(Utility::validateResourceCollection(resourceCollection({"foo", "bar", "foo"}, {})),
+              HasStatusMessage("individual_resources contains duplicate entry 'foo'."));
+  EXPECT_THAT(Utility::validateResourceCollection(resourceCollection({}, {"foo/*", "foo/*"})),
+              HasStatusMessage("collection_resources contains duplicate entry 'foo/*'."));
+}
+
+TEST(UtilityTest, ValidateResourceCollectionRejectsCollectionInIndividualResources) {
+  EXPECT_THAT(Utility::validateResourceCollection(resourceCollection({"*"}, {})),
+              HasStatusMessage("individual_resources entry '*' must not be '*' or end in '/*'; "
+                               "use collection_resources instead."));
+  EXPECT_THAT(Utility::validateResourceCollection(resourceCollection({"foo", "foo/*"}, {})),
+              HasStatusMessage("individual_resources entry 'foo/*' must not be '*' or end in "
+                               "'/*'; use collection_resources instead."));
+}
+
+TEST(UtilityTest, ValidateResourceCollectionRejectsListCollection) {
+  EXPECT_THAT(Utility::validateResourceCollection(resourceCollection({}, {"foo"})),
+              HasStatusMessage("collection_resources entry 'foo' is a list collection, which is "
+                               "not currently supported."));
+  EXPECT_THAT(
+      Utility::validateResourceCollection(resourceCollection({}, {"xdstp://auth/type/list"})),
+      HasStatusMessage("collection_resources entry 'xdstp://auth/type/list' is a list "
+                       "collection, which is not currently supported."));
+}
+
+TEST(UtilityTest, ValidateResourceCollectionRejectsWildcardWithOtherEntries) {
+  const std::string error =
+      "'*' must be the only entry in individual_resources and collection_resources.";
+  EXPECT_THAT(Utility::validateResourceCollection(resourceCollection({}, {"*", "foo/*"})),
+              HasStatusMessage(error));
+  EXPECT_THAT(Utility::validateResourceCollection(resourceCollection({}, {"foo/*", "*"})),
+              HasStatusMessage(error));
+  EXPECT_THAT(Utility::validateResourceCollection(resourceCollection({}, {"*", "*"})),
+              HasStatusMessage(error));
+  EXPECT_THAT(Utility::validateResourceCollection(resourceCollection({"foo"}, {"*"})),
+              HasStatusMessage(error));
+}
+
+TEST(UtilityTest, ValidateResourceCollectionRejectsCollectionWithoutPrefix) {
+  EXPECT_THAT(Utility::validateResourceCollection(resourceCollection({}, {"/*"})),
+              HasStatusMessage("collection_resources entry '/*' must have a non-empty prefix."));
+}
+
+TEST(UtilityTest, IsWildcardResourceCollection) {
+  EXPECT_FALSE(Utility::isWildcardResourceCollection(resourceCollection({}, {})));
+  EXPECT_TRUE(Utility::isWildcardResourceCollection(resourceCollection({}, {"*"})));
+  EXPECT_FALSE(Utility::isWildcardResourceCollection(resourceCollection({"foo"}, {"*"})));
+  EXPECT_FALSE(Utility::isWildcardResourceCollection(resourceCollection({}, {"*", "foo/*"})));
+  EXPECT_FALSE(Utility::isWildcardResourceCollection(resourceCollection({"foo"}, {})));
+  EXPECT_FALSE(Utility::isWildcardResourceCollection(resourceCollection({}, {"foo/*"})));
+}
+
+TEST(UtilityTest, ResourceCollectionNames) {
+  EXPECT_TRUE(Utility::resourceCollectionNames(resourceCollection({}, {})).empty());
+  EXPECT_EQ(Utility::resourceCollectionNames(resourceCollection({"foo", "bar"}, {"baz/*"})),
+            (absl::flat_hash_set<std::string>{"foo", "bar", "baz/*"}));
+  EXPECT_EQ(Utility::resourceCollectionNames(resourceCollection({}, {"*"})),
+            (absl::flat_hash_set<std::string>{"*"}));
+}
 } // namespace
 } // namespace Config
 } // namespace Envoy

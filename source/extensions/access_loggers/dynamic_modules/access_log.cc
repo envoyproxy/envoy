@@ -54,9 +54,10 @@ void DynamicModuleAccessLog::emitLog(const Formatter::Context& context,
   }
 
   // The module can trigger a nested log from its log callback, so the context of the outer log is
-  // restored afterwards.
+  // restored afterwards. Each log gets its own scratch, so a buffer the outer log read stays valid.
   const Formatter::Context* const outer_log_context = tl_logger.log_context_;
   const StreamInfo::StreamInfo* const outer_stream_info = tl_logger.stream_info_;
+  std::unique_ptr<LogEventScratch> outer_scratch = std::move(tl_logger.log_event_scratch_);
   tl_logger.log_context_ = &context;
   tl_logger.stream_info_ = &stream_info;
 
@@ -68,6 +69,7 @@ void DynamicModuleAccessLog::emitLog(const Formatter::Context& context,
 
   tl_logger.log_context_ = outer_log_context;
   tl_logger.stream_info_ = outer_stream_info;
+  tl_logger.log_event_scratch_ = std::move(outer_scratch);
 }
 
 } // namespace DynamicModules

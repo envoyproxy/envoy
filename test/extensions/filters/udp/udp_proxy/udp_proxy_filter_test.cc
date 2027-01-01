@@ -41,10 +41,12 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using testing::AllOf;
 using testing::AtLeast;
 using testing::ByMove;
 using testing::DoAll;
 using testing::DoDefault;
+using testing::Field;
 using testing::InSequence;
 using testing::Return;
 using testing::ReturnNew;
@@ -1289,6 +1291,27 @@ matcher:
   filter_.reset();
   EXPECT_EQ(output_.size(), 1);
   EXPECT_EQ(output_.front(), "2 1");
+}
+
+// A hot restart parent waits for the filter's sessions to end before reporting it has drained.
+TEST_F(UdpProxyFilterTest, IsDrainedTracksSessions) {
+  setup(readConfig(R"EOF(
+stat_prefix: foo
+matcher:
+  on_no_match:
+    action:
+      name: route
+      typed_config:
+        '@type': type.googleapis.com/envoy.extensions.filters.udp.udp_proxy.v3.Route
+        cluster: fake_cluster
+  )EOF"));
+  EXPECT_TRUE(filter_->isDrained());
+  expectSessionCreate(upstream_address_);
+  test_sessions_[0].expectWriteToUpstream("hello", 0, nullptr, true);
+  recvDataFromDownstream("10.0.0.1:1000", "10.0.0.2:80", "hello");
+  EXPECT_FALSE(filter_->isDrained());
+  test_sessions_[0].idle_timer_->invokeCallback();
+  EXPECT_TRUE(filter_->isDrained());
 }
 
 class TestHotRestartSessionHandle : public Network::UdpHotRestartSessionHandle {
@@ -3315,6 +3338,18 @@ TEST_F(TunnelingConnectionPoolImplTest, InvalidPool) {
 TEST_F(TunnelingConnectionPoolImplTest, OnNewStream) {
   setup();
   EXPECT_CALL(cluster_.conn_pool_, newStream(_, _, _));
+  createNewStream();
+}
+
+// An HTTP/3 upstream pool hits an ENVOY_BUG unless the stream is allowed to use HTTP/3.
+TEST_F(TunnelingConnectionPoolImplTest, NewStreamAllowsHttp3) {
+  setup();
+  EXPECT_CALL(
+      cluster_.conn_pool_,
+      newStream(_, _,
+                AllOf(Field(&Http::ConnectionPool::Instance::StreamOptions::can_use_http3_, true),
+                      Field(&Http::ConnectionPool::Instance::StreamOptions::can_send_early_data_,
+                            false))));
   createNewStream();
 }
 

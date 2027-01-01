@@ -20,7 +20,8 @@ typed dynamic metadata record under :ref:`selected_route_metadata_namespace
 The filter always removes the client's ``authorization``, ``x-api-key`` and
 ``x-goog-api-key`` headers, whether or not the candidate has a credential. It
 then sends the candidate's credential, if it has one, in ``authorization``
-(``x-goog-api-key`` for ``GEMINI_GENERATE_CONTENT``). A candidate without an
+(``x-goog-api-key`` for ``GEMINI_GENERATE_CONTENT`` and
+``GEMINI_INTERACTIONS``). A candidate without an
 :ref:`api_key <envoy_v3_api_field_extensions.http.ai_filters.model_router.v3.Model.api_key>`
 is sent upstream unauthenticated.
 

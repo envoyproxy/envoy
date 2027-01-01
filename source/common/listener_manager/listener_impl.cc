@@ -848,7 +848,8 @@ ListenerImpl::buildUdpListenerFactory(const envoy::config::listener::v3::Listene
         "set concurrency = 1.");
   }
 
-  udp_listener_config_ = std::make_shared<UdpListenerConfigImpl>(config.udp_listener_config());
+  udp_listener_config_ = std::make_shared<UdpListenerConfigImpl>(
+      config.udp_listener_config(), parent_.server_.serverFactoryContext().singletonManager());
   ProtobufTypes::MessagePtr udp_packet_packet_writer_config;
   if (config.udp_listener_config().has_udp_packet_packet_writer_config()) {
     // When `udp_packet_packet_writer_config` specifies a QUIC-specific packet writer factory
