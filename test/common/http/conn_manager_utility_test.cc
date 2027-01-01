@@ -3527,7 +3527,7 @@ TEST_F(ConnectionManagerUtilityTest, DoNotOverwriteXForwardedPortFromUntrustedHo
 }
 
 // Verify when TE header is present, the value should be preserved only if it's equal to "trailers".
-TEST_F(ConnectionManagerUtilityTest, KeepTrailersTEHeaderSimple) {
+TEST_F(ConnectionManagerUtilityTest, KeepTrailersTEHeaderCaseInsensitive) { TestRequestHeaderMapImpl headers{{"te", "Trailers"}}; callMutateRequestHeaders(headers, Protocol::Http2); EXPECT_EQ("trailers", headers.getTEValue()); } TEST_F(ConnectionManagerUtilityTest, KeepTrailersTEHeaderUpperCaseInList) { TestRequestHeaderMapImpl headers{{"te", "gzip, TRAILERS"}}; callMutateRequestHeaders(headers, Protocol::Http2); EXPECT_EQ("trailers", headers.getTEValue()); } TEST_F(ConnectionManagerUtilityTest, KeepTrailersTEHeaderSimple) {
   TestRequestHeaderMapImpl headers{{"te", "trailers"}};
   callMutateRequestHeaders(headers, Protocol::Http2);
 

@@ -24,7 +24,7 @@
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stream_info/utility.h"
 #include "source/common/tracing/http_tracer_impl.h"
-
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 
@@ -336,7 +336,7 @@ void ConnectionManagerUtility::sanitizeTEHeader(RequestHeaderMap& request_header
   std::vector<absl::string_view> te_values = absl::StrSplit(te_header, ',');
   for (const absl::string_view& te_value : te_values) {
     bool is_trailers =
-        absl::StripAsciiWhitespace(te_value) == Http::Headers::get().TEValues.Trailers;
+        absl::EqualsIgnoreCase(absl::StripAsciiWhitespace(te_value), Http::Headers::get().TEValues.Trailers)                                               Http::Headers::get().TEValues.Trailers);
 
     if (is_trailers) {
       request_headers.setTE(Http::Headers::get().TEValues.Trailers);
