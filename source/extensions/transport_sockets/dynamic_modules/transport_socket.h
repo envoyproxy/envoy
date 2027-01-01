@@ -100,7 +100,9 @@ absl::StatusOr<DynamicModuleTransportSocketConfigSharedPtr> newDynamicModuleTran
 class DynamicModuleTransportSocket : public Network::TransportSocket,
                                      public Logger::Loggable<Logger::Id::dynamic_modules> {
 public:
-  DynamicModuleTransportSocket(DynamicModuleTransportSocketConfigSharedPtr config);
+  // `options` are the options an upstream socket is created with, and null for a downstream socket.
+  DynamicModuleTransportSocket(DynamicModuleTransportSocketConfigSharedPtr config,
+                               Network::TransportSocketOptionsConstSharedPtr options);
   ~DynamicModuleTransportSocket() override;
 
   // Network::TransportSocket
@@ -123,6 +125,8 @@ public:
   bool inSetCallbacks() const { return in_set_callbacks_; }
   void onPeerReset() { peer_reset_ = true; }
   bool isUpstream() const { return config_->is_upstream_; }
+  // Null for a downstream socket and for an upstream socket created without options.
+  const Network::TransportSocketOptions* options() const { return options_.get(); }
   bool implementsSecureTransport() const { return config_->implementsSecureTransport(); }
   // Whether start_splice handed this socket's fd to the engine pump. Once it has, doRead, doWrite,
   // and the readiness and flush callbacks do nothing.
@@ -131,6 +135,9 @@ public:
 
 private:
   const DynamicModuleTransportSocketConfigSharedPtr config_;
+  // Held for the socket's whole life, because the TLS option callbacks hand the module buffers that
+  // point into it.
+  const Network::TransportSocketOptionsConstSharedPtr options_;
   envoy_dynamic_module_type_transport_socket_module_ptr in_module_socket_ = nullptr;
   Network::TransportSocketCallbacks* callbacks_ = nullptr;
   // The buffer passed to the active do_read or do_write call. Set for the duration of that call so

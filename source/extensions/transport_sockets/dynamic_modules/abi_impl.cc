@@ -9,6 +9,7 @@
 #include "envoy/event/schedulable_cb.h"
 #include "envoy/network/address.h"
 #include "envoy/network/connection.h"
+#include "envoy/network/transport_socket.h"
 #include "envoy/stream_info/stream_info.h"
 
 #include "source/common/common/linked_object.h"
@@ -208,6 +209,44 @@ bool fillIpAddress(const Network::Address::InstanceConstSharedPtr& address,
   const std::string& addr_str = address->ip()->addressAsString();
   *address_out = {addr_str.data(), addr_str.size()};
   *port_out = address->ip()->port();
+  return true;
+}
+
+// One of the TransportSocketOptions accessors that return a list of strings.
+using OptionListAccessor =
+    const std::vector<std::string>& (Network::TransportSocketOptions::*)() const;
+
+// Returns the list an accessor reads from the socket's options, or nullptr when the socket has
+// none.
+const std::vector<std::string>*
+optionList(envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
+           OptionListAccessor accessor) {
+  const Network::TransportSocketOptions* options = toSocket(transport_socket_envoy_ptr)->options();
+  if (options == nullptr) {
+    return nullptr;
+  }
+  return &(options->*accessor)();
+}
+
+size_t
+optionListSize(envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
+               OptionListAccessor accessor) {
+  const std::vector<std::string>* list = optionList(transport_socket_envoy_ptr, accessor);
+  return list == nullptr ? 0 : list->size();
+}
+
+// Points each entry of the module's array at a string of the list. The options do not change, so
+// the array the module sized from optionListSize has room for every entry.
+bool fillOptionList(envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
+                    OptionListAccessor accessor,
+                    envoy_dynamic_module_type_envoy_buffer* result_array) {
+  const std::vector<std::string>* list = optionList(transport_socket_envoy_ptr, accessor);
+  if (list == nullptr || list->empty() || result_array == nullptr) {
+    return false;
+  }
+  for (size_t i = 0; i < list->size(); ++i) {
+    result_array[i] = {(*list)[i].data(), (*list)[i].size()};
+  }
   return true;
 }
 
@@ -521,6 +560,60 @@ void envoy_dynamic_module_callback_transport_socket_add_wire_bytes(
     return;
   }
   addWireBytes(*stream_info, bytes_received, bytes_sent);
+}
+
+bool envoy_dynamic_module_callback_transport_socket_get_server_name_override(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer* result) {
+  const Network::TransportSocketOptions* options = toSocket(transport_socket_envoy_ptr)->options();
+  if (options == nullptr || !options->serverNameOverride().has_value() || result == nullptr) {
+    return false;
+  }
+  const std::string& server_name = options->serverNameOverride().value();
+  *result = {server_name.data(), server_name.size()};
+  return true;
+}
+
+size_t envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override_size(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr) {
+  return optionListSize(transport_socket_envoy_ptr,
+                        &Network::TransportSocketOptions::verifySubjectAltNameListOverride);
+}
+
+bool envoy_dynamic_module_callback_transport_socket_get_verify_subject_alt_names_override(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer* result_array) {
+  return fillOptionList(transport_socket_envoy_ptr,
+                        &Network::TransportSocketOptions::verifySubjectAltNameListOverride,
+                        result_array);
+}
+
+size_t envoy_dynamic_module_callback_transport_socket_get_alpn_override_size(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr) {
+  return optionListSize(transport_socket_envoy_ptr,
+                        &Network::TransportSocketOptions::applicationProtocolListOverride);
+}
+
+bool envoy_dynamic_module_callback_transport_socket_get_alpn_override(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer* result_array) {
+  return fillOptionList(transport_socket_envoy_ptr,
+                        &Network::TransportSocketOptions::applicationProtocolListOverride,
+                        result_array);
+}
+
+size_t envoy_dynamic_module_callback_transport_socket_get_alpn_fallback_size(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr) {
+  return optionListSize(transport_socket_envoy_ptr,
+                        &Network::TransportSocketOptions::applicationProtocolFallback);
+}
+
+bool envoy_dynamic_module_callback_transport_socket_get_alpn_fallback(
+    envoy_dynamic_module_type_transport_socket_envoy_ptr transport_socket_envoy_ptr,
+    envoy_dynamic_module_type_envoy_buffer* result_array) {
+  return fillOptionList(transport_socket_envoy_ptr,
+                        &Network::TransportSocketOptions::applicationProtocolFallback,
+                        result_array);
 }
 
 } // extern "C"

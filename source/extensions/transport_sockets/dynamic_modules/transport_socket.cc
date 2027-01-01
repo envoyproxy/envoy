@@ -146,8 +146,9 @@ absl::StatusOr<DynamicModuleTransportSocketConfigSharedPtr> newDynamicModuleTran
 }
 
 DynamicModuleTransportSocket::DynamicModuleTransportSocket(
-    DynamicModuleTransportSocketConfigSharedPtr config)
-    : config_(std::move(config)) {
+    DynamicModuleTransportSocketConfigSharedPtr config,
+    Network::TransportSocketOptionsConstSharedPtr options)
+    : config_(std::move(config)), options_(std::move(options)) {
   in_module_socket_ = config_->on_new_(config_->in_module_config_, this);
   if (in_module_socket_ == nullptr) {
     ENVOY_LOG(error, "dynamic module failed to create transport socket; connection will be closed");
@@ -257,12 +258,13 @@ bool DynamicModuleTransportSocket::startSecureTransport() {
 
 Network::TransportSocketPtr
 DynamicModuleDownstreamTransportSocketFactory::createDownstreamTransportSocket() const {
-  return std::make_unique<DynamicModuleTransportSocket>(config_);
+  return std::make_unique<DynamicModuleTransportSocket>(config_, nullptr);
 }
 
 Network::TransportSocketPtr DynamicModuleUpstreamTransportSocketFactory::createTransportSocket(
-    Network::TransportSocketOptionsConstSharedPtr, Upstream::HostDescriptionConstSharedPtr) const {
-  return std::make_unique<DynamicModuleTransportSocket>(config_);
+    Network::TransportSocketOptionsConstSharedPtr options,
+    Upstream::HostDescriptionConstSharedPtr) const {
+  return std::make_unique<DynamicModuleTransportSocket>(config_, std::move(options));
 }
 
 } // namespace DynamicModules

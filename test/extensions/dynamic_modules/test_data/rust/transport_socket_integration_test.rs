@@ -3,7 +3,8 @@
 //! It applies a symmetric XOR transform to the raw connection bytes. The same transform runs on
 //! both reads and writes, so a peer that echoes the transformed bytes observes the original
 //! plaintext. A zero key behaves as a passthrough. On connect it validates the native socket
-//! descriptor.
+//! descriptor. The "tls_options" socket is a passthrough that reads its TLS options when it is
+//! created and writes them as one line to the peer on connect, before any proxied bytes.
 
 use envoy_proxy_dynamic_modules_rust_sdk::*;
 use std::cell::{Cell, RefCell};
@@ -28,23 +29,65 @@ fn new_transport_socket_factory_config_fn<ETS: EnvoyTransportSocket>(
   _is_upstream: bool,
 ) -> Option<Box<dyn TransportSocketFactoryConfig<ETS>>> {
   match name {
-    "passthrough" => Some(Box::new(XorTransportSocketConfig { key: 0 })),
+    "passthrough" => Some(Box::new(XorTransportSocketConfig {
+      key: 0,
+      report_tls_options: false,
+    })),
     "xor" => {
       let key = config.first().copied().unwrap_or(DEFAULT_XOR_KEY);
-      Some(Box::new(XorTransportSocketConfig { key }))
+      Some(Box::new(XorTransportSocketConfig {
+        key,
+        report_tls_options: false,
+      }))
     },
+    "tls_options" => Some(Box::new(XorTransportSocketConfig {
+      key: 0,
+      report_tls_options: true,
+    })),
     _ => None,
   }
 }
 
 struct XorTransportSocketConfig {
   key: u8,
+  report_tls_options: bool,
+}
+
+fn join_buffers(buffers: &[EnvoyBuffer]) -> String {
+  buffers
+    .iter()
+    .map(|buffer| String::from_utf8_lossy(buffer.as_slice()))
+    .collect::<Vec<_>>()
+    .join("|")
+}
+
+// Reads the TLS options as a module does when it creates its socket, and renders them as the line
+// the integration test expects.
+fn tls_options_line<ETS: EnvoyTransportSocket>(envoy: &ETS) -> Vec<u8> {
+  let server_name = envoy
+    .get_server_name_override()
+    .map(|name| String::from_utf8_lossy(name.as_slice()).into_owned())
+    .unwrap_or_default();
+  format!(
+    "sni={};sans={};alpn={};fallback={}\n",
+    server_name,
+    join_buffers(&envoy.get_verify_subject_alt_names_override()),
+    join_buffers(&envoy.get_alpn_override()),
+    join_buffers(&envoy.get_alpn_fallback()),
+  )
+  .into_bytes()
 }
 
 impl<ETS: EnvoyTransportSocket> TransportSocketFactoryConfig<ETS> for XorTransportSocketConfig {
-  fn new_transport_socket(&self, _envoy: &mut ETS) -> Box<dyn TransportSocket<ETS>> {
+  fn new_transport_socket(&self, envoy: &mut ETS) -> Box<dyn TransportSocket<ETS>> {
+    let tls_options_line = if self.report_tls_options {
+      tls_options_line(envoy)
+    } else {
+      Vec::new()
+    };
     Box::new(XorTransportSocket {
       key: self.key,
+      tls_options_line,
       write_shutdown: Cell::new(false),
       write_scratch: RefCell::new(Vec::new()),
       failure_reason: RefCell::new(String::new()),
@@ -57,6 +100,8 @@ impl<ETS: EnvoyTransportSocket> TransportSocketFactoryConfig<ETS> for XorTranspo
 // the hooks change sits in cells, and no borrow is held across a call into Envoy that can re-enter.
 struct XorTransportSocket {
   key: u8,
+  // Written to the peer on connect, before any proxied bytes. Empty for the other sockets.
+  tls_options_line: Vec<u8>,
   write_shutdown: Cell<bool>,
   write_scratch: RefCell<Vec<u8>>,
   // Last I/O failure, surfaced through get_failure_reason like a real secure transport.
@@ -81,6 +126,16 @@ impl<ETS: EnvoyTransportSocket> TransportSocket<ETS> for XorTransportSocket {
     // connection endpoints, and flushing any buffered output before signaling readiness.
     if envoy.get_fd().is_none() {
       *self.failure_reason.borrow_mut() = "missing socket fd".to_string();
+    }
+    let mut written = 0;
+    while written < self.tls_options_line.len() {
+      match envoy.io_write(&self.tls_options_line[written ..]) {
+        (IoStatus::Success, n) if n > 0 => written += n,
+        _ => {
+          *self.failure_reason.borrow_mut() = "tls options write error".to_string();
+          break;
+        },
+      }
     }
     let (remote, _) = envoy.get_remote_address();
     let (local, _) = envoy.get_local_address();
