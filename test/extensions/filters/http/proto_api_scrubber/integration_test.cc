@@ -31,6 +31,7 @@ namespace scrubber_test = test::extensions::filters::http::proto_api_scrubber;
 using envoy::extensions::filters::http::proto_api_scrubber::v3::ProtoApiScrubberConfig;
 using envoy::extensions::filters::network::http_connection_manager::v3::HttpFilter;
 using ::Envoy::Extensions::HttpFilters::GrpcFieldExtraction::checkSerializedData;
+using testing::Eq;
 using testing::Ge;
 
 std::string apikeysDescriptorPath() {
@@ -868,6 +869,47 @@ TEST_P(ProtoApiScrubberIntegrationTest, ScrubNestedField_MatcherTrue) {
 
   upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
   ASSERT_TRUE(response->waitForEndStream());
+}
+
+// Tests that a request the scrubber cannot parse is rejected rather than forwarded unscrubbed.
+// The payload is a valid request carrying the restricted `key.display_name`, followed by `key`
+// encoded as a varint and an unknown field, which standard parsers accept.
+TEST_P(ProtoApiScrubberIntegrationTest, RejectsRequestThatCannotBeScrubbed) {
+  config_helper_.prependFilter(getFilterConfig(apikeysDescriptorPath(), kCreateApiKeyMethod,
+                                               "key.display_name", RestrictionType::Request,
+                                               buildCelPredicate("true")));
+  initialize();
+
+  auto original_proto = makeCreateApiKeyRequest(R"pb(
+    parent: "public"
+    key { display_name: "sensitive" }
+  )pb");
+  std::string payload;
+  ASSERT_TRUE(original_proto.SerializeToString(&payload));
+  payload.append("\x10\x01\x78\x00", 4);
+
+  apikeys::CreateApiKeyRequest parsed;
+  ASSERT_TRUE(parsed.ParseFromString(payload));
+  EXPECT_EQ("sensitive", parsed.key().display_name());
+
+  Buffer::OwnedImpl frame(payload);
+  Grpc::Common::prependGrpcFrameHeader(frame);
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", kCreateApiKeyMethod},
+                                     {"content-type", "application/grpc"},
+                                     {":authority", "host"},
+                                     {":scheme", "http"}},
+      frame.toString());
+  ASSERT_TRUE(response->waitForEndStream());
+
+  auto grpc_status = response->headers().GrpcStatus();
+  ASSERT_TRUE(grpc_status != nullptr);
+  EXPECT_EQ("3", grpc_status->value().getStringView()); // 3 = Invalid Argument
+  EXPECT_EQ(nullptr, upstream_request_);
+  test_server_->waitForCounter("proto_api_scrubber.request_scrubbing_failed", Eq(1));
 }
 
 // Tests scrubbing of nested fields in the request when the corresponding matcher evaluates to

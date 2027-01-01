@@ -468,16 +468,6 @@ protected:
     return frame;
   }
 
-  // Helper to construct the raw Protobuf payload bytes for the truncated message.
-  // Structure: [OuterTag, Length=100, Tag=0]
-  std::string createTruncatedPayload(uint8_t outer_tag) {
-    std::string payload;
-    payload.push_back(static_cast<char>(outer_tag)); // Outer Tag: WireType 2
-    payload.push_back(static_cast<char>(0x64));      // Outer Length: 100 (Varint 0x64)
-    payload.push_back(static_cast<char>(0x00));      // Inner Data: 0x00 (Tag 0)
-    return payload;
-  }
-
   void splitBuffer(Envoy::Buffer::InstancePtr& data, uint32_t start_size, uint32_t middle_size,
                    Envoy::Buffer::OwnedImpl& start, Envoy::Buffer::OwnedImpl& middle,
                    Envoy::Buffer::OwnedImpl& end) {
@@ -1030,8 +1020,7 @@ TEST_F(ProtoApiScrubberScrubbingTest, ScrubRequestNestedField) {
   checkSerializedData<CreateApiKeyRequest>(*request_data, {expected_scrubbed_request});
 }
 
-// Tests that the request passes through without modification even if the scrubbing fails due to
-// malformed grpc message.
+// Tests that the request is rejected if the scrubbing fails due to a malformed grpc message.
 TEST_F(ProtoApiScrubberScrubbingTest, RequestScrubbingFailsOnTruncatedNestedMessage) {
   ProtoApiScrubberConfig proto_config;
   proto_config.set_filtering_mode(ProtoApiScrubberConfig::OVERRIDE);
@@ -1049,19 +1038,61 @@ TEST_F(ProtoApiScrubberScrubbingTest, RequestScrubbingFailsOnTruncatedNestedMess
   // Construct payload using Tag 0x12 (Field 2: key)
   Envoy::Buffer::OwnedImpl bad_data = createTruncatedNestedMessageFrame(0x12);
 
-  // Execute the action
-  EXPECT_LOG_CONTAINS(
-      "warn", "Scrubbing failed with error: ",
-      EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->decodeData(bad_data, true)));
+  EXPECT_CALL(mock_decoder_callbacks_,
+              sendLocalReply(Envoy::Http::Code::BadRequest,
+                             Eq("Request message could not be scrubbed."), Eq(nullptr),
+                             Eq(Envoy::Grpc::Status::InvalidArgument),
+                             HasSubstr("{REQUEST_SCRUBBING_FAIL}")));
 
-  // Verify Fail-Open (data matches expected payload unmodified)
-  Envoy::Grpc::Decoder decoder;
-  std::vector<Envoy::Grpc::Frame> frames;
-  ASSERT_OK(decoder.decode(bad_data, frames));
-
-  EXPECT_EQ(createTruncatedPayload(0x12), frames[0].data_->toString());
+  EXPECT_LOG_CONTAINS("warn", "Scrubbing failed with error: ",
+                      EXPECT_EQ(Envoy::Http::FilterDataStatus::StopIterationNoBuffer,
+                                filter_->decodeData(bad_data, true)));
 
   // Verify failure stat.
+  EXPECT_EQ(1, mock_filter_config_->stats().request_scrubbing_failed_.value());
+}
+
+// Tests that a restricted field cannot be passed through by making the scrubber fail. The payload
+// is a valid request whose `key` message carries the restricted `display_name`, followed by
+// `key` again encoded as a varint and an unknown field. Standard protobuf parsers keep the
+// restricted field and treat the extra fields as unknown, while the scrubber cannot parse them.
+TEST_F(ProtoApiScrubberScrubbingTest, RequestWithWrongWireTypeForMessageFieldIsRejected) {
+  ProtoApiScrubberConfig proto_config;
+  proto_config.set_filtering_mode(ProtoApiScrubberConfig::OVERRIDE);
+  std::string method_name = "/apikeys.ApiKeys/CreateApiKey";
+  addRestriction(proto_config, method_name, "key.display_name", FieldType::Request, true,
+                 kRemoveFieldActionType);
+  ASSERT_OK(reloadFilter(proto_config));
+
+  CreateApiKeyRequest request = makeCreateApiKeyRequest();
+  ASSERT_FALSE(request.key().display_name().empty());
+  std::string payload;
+  ASSERT_TRUE(request.SerializeToString(&payload));
+  payload.append("\x10\x01", 2); // Field 2 (`key`) with wire type VARINT, value 1.
+  payload.append("\x78\x00", 2); // Unknown field 15 with wire type VARINT, value 0.
+
+  // The payload is accepted by a standard parser and still carries the restricted field.
+  CreateApiKeyRequest parsed;
+  ASSERT_TRUE(parsed.ParseFromString(payload));
+  EXPECT_EQ(request.key().display_name(), parsed.key().display_name());
+
+  Envoy::Buffer::OwnedImpl data;
+  uint8_t flag = 0;
+  uint32_t length = htonl(payload.size());
+  data.add(&flag, sizeof(flag));
+  data.add(&length, sizeof(length));
+  data.add(payload);
+
+  TestRequestHeaderMapImpl req_headers = TestRequestHeaderMapImpl{
+      {":method", "POST"}, {":path", method_name}, {"content-type", "application/grpc"}};
+  EXPECT_EQ(Envoy::Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(req_headers, true));
+
+  EXPECT_CALL(mock_decoder_callbacks_,
+              sendLocalReply(Envoy::Http::Code::BadRequest,
+                             Eq("Request message could not be scrubbed."), Eq(nullptr),
+                             Eq(Envoy::Grpc::Status::InvalidArgument),
+                             HasSubstr("{REQUEST_SCRUBBING_FAIL}")));
+  EXPECT_EQ(Envoy::Http::FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(data, true));
   EXPECT_EQ(1, mock_filter_config_->stats().request_scrubbing_failed_.value());
 }
 
@@ -1249,7 +1280,7 @@ TEST_F(ProtoApiScrubberResponseScrubbingTest, ScrubResponseNestedField) {
   checkSerializedData<ApiKey>(*response_data, {expected_scrubbed_response});
 }
 
-// Tests that if response parsing fails (e.g., malformed proto), the data passes through unmodified.
+// Tests that the response is rejected if the scrubbing fails due to a malformed proto.
 TEST_F(ProtoApiScrubberResponseScrubbingTest, ResponseScrubbingFailsOnTruncatedNestedMessage) {
   ProtoApiScrubberConfig proto_config;
   proto_config.set_filtering_mode(ProtoApiScrubberConfig::OVERRIDE);
@@ -1270,17 +1301,15 @@ TEST_F(ProtoApiScrubberResponseScrubbingTest, ResponseScrubbingFailsOnTruncatedN
   // Construct payload using Tag 0x22 (Field 4: create_time)
   Envoy::Buffer::OwnedImpl bad_data = createTruncatedNestedMessageFrame(0x22);
 
-  // Execute the action
-  EXPECT_LOG_CONTAINS(
-      "warn", "Response scrubbing failed with error: ",
-      EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter_->encodeData(bad_data, true)));
+  EXPECT_CALL(mock_encoder_callbacks_,
+              sendLocalReply(Envoy::Http::Code::InternalServerError,
+                             Eq("Response message could not be scrubbed."), Eq(nullptr),
+                             Eq(Envoy::Grpc::Status::Internal),
+                             HasSubstr("{RESPONSE_SCRUBBING_FAIL}")));
 
-  // Verify that data matches expected payload (unmodified)
-  Envoy::Grpc::Decoder decoder;
-  std::vector<Envoy::Grpc::Frame> frames;
-  ASSERT_OK(decoder.decode(bad_data, frames));
-
-  EXPECT_EQ(createTruncatedPayload(0x22), frames[0].data_->toString());
+  EXPECT_LOG_CONTAINS("warn", "Response scrubbing failed with error: ",
+                      EXPECT_EQ(Envoy::Http::FilterDataStatus::StopIterationNoBuffer,
+                                filter_->encodeData(bad_data, true)));
 
   // Verify failure stat.
   EXPECT_EQ(1, mock_filter_config_->stats().response_scrubbing_failed_.value());
