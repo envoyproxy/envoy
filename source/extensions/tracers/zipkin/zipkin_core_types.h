@@ -10,6 +10,7 @@
 #include "source/common/common/assert.h"
 #include "source/common/common/hex.h"
 #include "source/common/protobuf/utility.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/extensions/tracers/zipkin/tracer_interface.h"
 #include "source/extensions/tracers/zipkin/util.h"
 
@@ -441,7 +442,12 @@ public:
   /**
    * @return the span's id as a byte string.
    */
-  const std::string idAsByteString() const { return Util::toByteString(id_); }
+  const std::string idAsByteString() const {
+    return Runtime::runtimeFeatureEnabled(
+               "envoy.reloadable_features.zipkin_proto_big_endian_span_id")
+               ? Util::toBigEndianByteString(id_)
+               : Util::toByteString(id_);
+  }
 
   /**
    * @return the span's name.
@@ -465,7 +471,10 @@ public:
    */
   const std::string parentIdAsByteString() const {
     ASSERT(parent_id_);
-    return Util::toByteString(parent_id_.value());
+    return Runtime::runtimeFeatureEnabled(
+               "envoy.reloadable_features.zipkin_proto_big_endian_span_id")
+               ? Util::toBigEndianByteString(parent_id_.value())
+               : Util::toByteString(parent_id_.value());
   }
 
   /**
