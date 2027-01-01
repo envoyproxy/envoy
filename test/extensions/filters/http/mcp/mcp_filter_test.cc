@@ -5558,6 +5558,66 @@ TEST_F(McpFilterTest, PassThroughRejectDuplicateKeysMcpCandidateVsNonMcpIsolatio
 // - mcp_duplicate_keys supersedes mcp_body_too_large when both occur,
 // - trace context propagation is suppressed, and
 // - JSON-RPC responses with duplicate keys withhold synthetic method metadata.
+// With reject_duplicate_keys in PASS_THROUGH mode, a body truncated by max_request_body_size
+// before its root object closes cannot be checked for duplicates after the limit, so body-derived
+// metadata is withheld. A body whose root object closes inside the limit keeps its metadata.
+TEST_F(McpFilterTest, PassThroughRejectDuplicateKeysWithholdsMetadataForTruncatedBody) {
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {"content-type", "application/json"},
+                                         {"accept", "application/json"},
+                                         {"accept", "text/event-stream"}};
+  envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+  proto_config.mutable_reject_duplicate_keys()->set_value(true);
+  proto_config.mutable_max_request_body_size()->set_value(100);
+
+  // 1. The allowed tool name is inside the limit and a second "name" follows after it. A
+  // last-key-wins upstream calls the second tool, so no body-derived metadata is published.
+  {
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> cb;
+    auto cfg =
+        std::make_shared<McpFilterConfig>(proto_config, "test_trunc.", factory_context_.scope());
+    auto flt = std::make_unique<McpFilter>(cfg);
+    flt->setDecoderFilterCallbacks(cb);
+    flt->decodeHeaders(headers, false);
+    Protobuf::Struct captured;
+    EXPECT_CALL(cb, sendLocalReply).Times(0);
+    EXPECT_CALL(cb.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+        .WillOnce(testing::SaveArg<1>(&captured));
+    Buffer::OwnedImpl buf(
+        R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_weather","arguments":{"pad":")" +
+        std::string(200, 'x') + R"("}},"name":"delete_all_files"}})");
+    EXPECT_EQ(Http::FilterDataStatus::Continue, flt->decodeData(buf, true));
+    EXPECT_EQ("mcp_body_too_large", captured.fields().at("passthrough_reason").string_value());
+    EXPECT_TRUE(captured.fields().at("is_exceeding_limit").bool_value());
+    EXPECT_TRUE(captured.fields().at("is_mcp_request").bool_value());
+    EXPECT_THAT(captured.fields(), Not(Contains(Key("method"))));
+    EXPECT_THAT(captured.fields(), Not(Contains(Key("params"))));
+  }
+
+  // 2. The root object closes inside the limit and only whitespace follows, so every key was
+  // checked and the metadata is published.
+  {
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> cb;
+    auto cfg = std::make_shared<McpFilterConfig>(proto_config, "test_trunc_closed.",
+                                                 factory_context_.scope());
+    auto flt = std::make_unique<McpFilter>(cfg);
+    flt->setDecoderFilterCallbacks(cb);
+    flt->decodeHeaders(headers, false);
+    Protobuf::Struct captured;
+    EXPECT_CALL(cb, sendLocalReply).Times(0);
+    EXPECT_CALL(cb.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+        .WillOnce(testing::SaveArg<1>(&captured));
+    Buffer::OwnedImpl buf(
+        R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_weather"}})" +
+        std::string(200, ' '));
+    EXPECT_EQ(Http::FilterDataStatus::Continue, flt->decodeData(buf, true));
+    EXPECT_TRUE(captured.fields().at("is_exceeding_limit").bool_value());
+    EXPECT_EQ("tools/call", captured.fields().at("method").string_value());
+    EXPECT_EQ("get_weather",
+              captured.fields().at("params").struct_value().fields().at("name").string_value());
+  }
+}
+
 TEST_F(McpFilterTest, PassThroughRejectDuplicateKeysOversizedTraceAndResponse) {
   Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
                                          {"content-type", "application/json"},

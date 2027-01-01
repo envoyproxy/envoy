@@ -921,13 +921,21 @@ Http::FilterDataStatus McpFilter::completeParsing(Buffer::Instance& data, bool e
     passthrough_reason_ = Filters::Common::Mcp::Status::DuplicateKeys;
   }
 
+  // With reject_duplicate_keys, a body that max_request_body_size cut off before its root object
+  // closed cannot be checked for duplicate keys: a key repeated after the limit is never parsed,
+  // while a last-key-wins upstream acts on it. Withhold body-derived metadata as for detected
+  // duplicates, so consumers cannot authorize or route on a value the upstream may not use.
+  const bool unverified_truncated_body = !duplicate_keys_detected && rejectDuplicateKeys() &&
+                                         is_exceeding_limit_ && !parser_->isParsingComplete();
+  const bool withhold_body_metadata = duplicate_keys_detected || unverified_truncated_body;
+
   if (!is_mcp_request_ && shouldRejectRequest()) {
     sendErrorReply("request must be a valid JSON-RPC 2.0 message for MCP",
                    Filters::Common::Mcp::Status::NotJsonRpc);
     return Http::FilterDataStatus::StopIterationNoBuffer;
   }
 
-  if (!duplicate_keys_detected) {
+  if (!withhold_body_metadata) {
     const auto version_validation = validateProtocolVersion();
 
     if (version_validation == ProtocolVersionValidationResult::Mismatch) {
@@ -977,16 +985,17 @@ Http::FilterDataStatus McpFilter::completeParsing(Buffer::Instance& data, bool e
 
   // Clear all body-derived metadata (including custom ParserConfig attributes,
   // `method`, `params`, `id`, and `jsonrpc`) when duplicate JSON keys are
-  // detected under reject_duplicate_keys so neither dynamic metadata nor
-  // filter state exposes untrusted last-key-wins values.
+  // detected, or cannot be ruled out because the body was truncated, under
+  // reject_duplicate_keys so neither dynamic metadata nor filter state exposes
+  // untrusted last-key-wins values.
   // `setDynamicMetadataStatus()` still publishes `status`, `is_mcp_request`,
   // and `passthrough_reason`.
-  if (duplicate_keys_detected) {
+  if (withhold_body_metadata) {
     metadata.Clear();
     effective_method.clear();
   }
 
-  if (!duplicate_keys_detected && use_new_spec_semantics_ &&
+  if (!withhold_body_metadata && use_new_spec_semantics_ &&
       config_->attributeSource() == envoy::extensions::filters::http::mcp::v3::Mcp::HEADERS) {
     if (!header_method_.empty()) {
       effective_method = header_method_;
@@ -1002,21 +1011,21 @@ Http::FilterDataStatus McpFilter::completeParsing(Buffer::Instance& data, bool e
 
   // For JSON-RPC responses (no method field), set a synthetic method so the
   // router can identify and dispatch them.
-  if (!duplicate_keys_detected && is_mcp_request_ && parser_->isResponse()) {
+  if (!withhold_body_metadata && is_mcp_request_ && parser_->isResponse()) {
     (*metadata.mutable_fields())["method"].set_string_value(
         Filters::Common::Mcp::McpConstants::Methods::JSONRPC_RESPONSE);
   }
 
   const ParserConfig& active_parser_config = parserConfig();
   const std::string& group_metadata_key = active_parser_config.groupMetadataKey();
-  if (!duplicate_keys_detected && !group_metadata_key.empty()) {
+  if (!withhold_body_metadata && !group_metadata_key.empty()) {
     std::string method_group = active_parser_config.getMethodGroup(effective_method);
     (*metadata.mutable_fields())[group_metadata_key].set_string_value(method_group);
     ENVOY_LOG(debug, "MCP filter set method group: {}={}", group_metadata_key, method_group);
   }
 
   // Handle tracing field extraction and header injection.
-  if (!duplicate_keys_detected &&
+  if (!withhold_body_metadata &&
       (config_->propagateTraceContext().has_value() || config_->propagateBaggage().has_value())) {
     const Protobuf::Value* meta_value =
         parser_->getNestedValue(Filters::Common::Mcp::McpConstants::Paths::PARAMS_META);

@@ -80,6 +80,17 @@ The RBAC filter is then configured with a per-route policy to match against the 
        typed_per_filter_config."envoy.filters.http.rbac".rbac.rules.policies.allow-users-to-call-safe-tools
     :emphasize: permissions[0].and_rules.rules[1]
 
+.. attention::
+
+   In ``PASS_THROUGH`` mode, a request body larger than
+   :ref:`max_request_body_size <envoy_v3_api_field_extensions.filters.http.mcp.v3.Mcp.max_request_body_size>`
+   is still forwarded, and the filter publishes the attributes it parsed from the first
+   ``max_request_body_size`` bytes with ``is_exceeding_limit: true``. Keys after the limit are not
+   parsed, while upstream MCP servers usually keep the last value of a repeated key, so a client can
+   repeat ``method`` or ``params.name`` after the limit. Policies that allow requests based on MCP
+   attributes should deny requests with ``is_exceeding_limit: true``, as the example above does, or
+   use ``REJECT_NO_MCP``.
+
 Integration with External Authorization
 ---------------------------------------
 
