@@ -3,8 +3,10 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/server/admin/admin_html_util.h"
 
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
+#include "absl/container/flat_hash_set.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -49,7 +51,7 @@ TEST_F(AdminHtmlUtilTest, RenderRenderEndpointTableRowNoQuery) {
   EXPECT_THAT(out, HasSubstr("help text"));
   EXPECT_THAT(out, HasSubstr("param help"));
   EXPECT_THAT(out, HasSubstr("<button class='button-as-link'>prefix</button>"));
-  EXPECT_THAT(out, Not(HasSubstr(" onchange='prefix.submit()")));
+  EXPECT_THAT(out, Not(HasSubstr("data-submit-on-change")));
   EXPECT_THAT(out, Not(HasSubstr(" type='hidden' ")));
 }
 
@@ -67,7 +69,7 @@ TEST_F(AdminHtmlUtilTest, RenderRenderEndpointTableRowWithQuery) {
   EXPECT_THAT(out, HasSubstr("help text"));
   EXPECT_THAT(out, HasSubstr("param help"));
   EXPECT_THAT(out, HasSubstr("<button class='button-as-link'>prefix</button>"));
-  EXPECT_THAT(out, Not(HasSubstr(" onchange='prefix.submit()")));
+  EXPECT_THAT(out, Not(HasSubstr("data-submit-on-change")));
   EXPECT_THAT(out, Not(HasSubstr(" type='hidden' ")));
 }
 
@@ -81,10 +83,42 @@ TEST_F(AdminHtmlUtilTest, RenderHead) {
             response_headers.ContentType()->value().getStringView());
 }
 
+TEST_F(AdminHtmlUtilTest, ContentSecurityPolicy) {
+  const Http::LowerCaseString policy_header("content-security-policy");
+  absl::flat_hash_set<std::string> nonces;
+  for (int i = 0; i < 3; ++i) {
+    Http::TestResponseHeaderMapImpl response_headers;
+    const std::string nonce = AdminHtmlUtil::renderHead(response_headers, response_);
+    EXPECT_TRUE(nonces.insert(nonce).second);
+    EXPECT_EQ(absl::StrCat("script-src 'nonce-", nonce,
+                           "'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'"),
+              response_headers.get_(policy_header));
+    EXPECT_EQ(absl::StrCat("<script nonce='", nonce, "'>\n"), AdminHtmlUtil::scriptTag(nonce));
+  }
+
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.admin_html_content_security_policy", "false"}});
+  Http::TestResponseHeaderMapImpl response_headers;
+  AdminHtmlUtil::renderHead(response_headers, response_);
+  EXPECT_FALSE(response_headers.has(policy_header));
+}
+
+// Inline event handlers do not run with the Content-Security-Policy header.
+TEST_F(AdminHtmlUtilTest, NoInlineEventHandlers) {
+  Http::TestResponseHeaderMapImpl response_headers;
+  AdminHtmlUtil::renderHead(response_headers, response_);
+  AdminHtmlUtil::renderEndpointTableRow(response_, handler(), query_params_, 0, true, false);
+  std::string buf;
+  response_.add(AdminHtmlUtil::getResource("active_params.html", buf));
+  EXPECT_THAT(response_.toString(), Not(testing::ContainsRegex(" on[a-z]+=")));
+}
+
 TEST_F(AdminHtmlUtilTest, RenderRenderEndpointTableRowSubmitOnChange) {
   AdminHtmlUtil::renderEndpointTableRow(response_, handler(), query_params_, 0, true, false);
   std::string out = response_.toString();
-  EXPECT_THAT(out, HasSubstr(" onchange='prefix.submit()"));
+  EXPECT_THAT(out, HasSubstr("id='param-0-prefix-boolparam' form='prefix' data-submit-on-change"));
+  EXPECT_THAT(out, HasSubstr("id='param-0-prefix-strparam' form='prefix' data-submit-on-change"));
   EXPECT_THAT(out, Not(HasSubstr("<button class='button-as-link'>prefix</button>")));
   EXPECT_THAT(out, Not(HasSubstr(" type='hidden' ")));
 }

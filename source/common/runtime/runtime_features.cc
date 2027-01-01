@@ -36,6 +36,8 @@
 // ASAP by filing a bug on github. Overriding non-buggy code is strongly discouraged to avoid the
 // problem of the bugs being found after the old code path has been removed.
 
+// When enabled, the HTML pages of the admin interface have a Content-Security-Policy header.
+RUNTIME_GUARD(envoy_reloadable_features_admin_html_content_security_policy);
 // When enabled, which is the default, the ALTS transport socket's server-side handshakes talk to
 // the ALTS handshaker service through Envoy's async gRPC client, so a worker thread never waits for
 // the handshaker service. Disable to restore the previous blocking gRPC calls.

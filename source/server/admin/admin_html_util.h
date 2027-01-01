@@ -59,8 +59,20 @@ public:
    * Renders the head of an admin HTML page. This provides shared styling
    * between the admin home page and endpoints with HTML support. This
    * must be matched with a call to finalize().
+   *
+   * This also adds a Content-Security-Policy header. With it, browsers do not run inline event
+   * handlers, and they run only the script elements that start with scriptTag().
+   *
+   * @return the nonce to pass to scriptTag(). It is different for each response.
    */
-  static void renderHead(Http::ResponseHeaderMap& response_headers, Buffer::Instance& response);
+  static std::string renderHead(Http::ResponseHeaderMap& response_headers,
+                                Buffer::Instance& response);
+
+  /**
+   * @param nonce the nonce returned by renderHead.
+   * @return the start tag for a script element in the page.
+   */
+  static std::string scriptTag(absl::string_view nonce);
 
   /**
    * Renders the end of a web page that has had renderHead called on it.
@@ -84,7 +96,8 @@ public:
    *        so users can tweak them before submitting. Setting to true, the form
    *        auto-submits when any parameters change, and does not have its own
    *        explicit submit button. This is used to enable the user to adjust
-   *        query-parameters while visiting an html-rendered endpoint.
+   *        query-parameters while visiting an html-rendered endpoint. The page
+   *        must include the resource submit_on_change.js for this.
    * @param active indicates
    */
   static void renderEndpointTableRow(Buffer::Instance& response, const Admin::UrlHandler& handler,

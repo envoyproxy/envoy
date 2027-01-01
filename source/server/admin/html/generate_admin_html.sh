@@ -12,6 +12,9 @@ echo ')EOF";'
 echo 'constexpr absl::string_view AdminActiveParamsHtml = R"EOF('
 cat "$4"
 echo ')EOF";'
+echo 'constexpr absl::string_view AdminSubmitOnChangeJs = R"EOF('
+cat "$6"
+echo ')EOF";'
 
 # The Windows compiler complains histograms.js is too big to fit into a string
 # constant, so generate the histograms implementation in two chunks. These will

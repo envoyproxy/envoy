@@ -17,6 +17,7 @@ envoy_cc_test(
     srcs = ["admin_html_util_test.cc"],
     deps = [
         "//source/server/admin:admin_html_util",
+        "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
     ],
 )
