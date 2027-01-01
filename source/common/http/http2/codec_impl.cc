@@ -1677,6 +1677,9 @@ Status ConnectionImpl::onStreamClose(int32_t stream_id, uint32_t error_code) {
 }
 
 int ConnectionImpl::onMetadataReceived(int32_t stream_id, const uint8_t* data, size_t len) {
+  if (!allow_metadata_) {
+    return 0;
+  }
   ENVOY_CONN_LOG(trace, "recv {} bytes METADATA", connection_, len);
 
   if (!stream_id) {
@@ -1698,6 +1701,9 @@ int ConnectionImpl::onMetadataReceived(int32_t stream_id, const uint8_t* data, s
 }
 
 int ConnectionImpl::onMetadataFrameComplete(int32_t stream_id, bool end_metadata) {
+  if (!allow_metadata_) {
+    return 0;
+  }
   ENVOY_CONN_LOG(trace, "recv METADATA frame on stream {}, end_metadata: {}", connection_,
                  stream_id, end_metadata);
 
