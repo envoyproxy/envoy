@@ -231,6 +231,45 @@ cluster_type:
       name: foo
       dns_lookup_family: AUTO
 )EOF";
+  // Starts an async host selection, destroys the cluster (and the DNS cache when
+  // `cache_destroyed`), then the load balancer.
+  void testPendingDnsRequestAfterClusterDestroyed(bool cache_destroyed) {
+    initialize(default_yaml_config_, false);
+
+    NiceMock<Upstream::MockBasicResourceLimit> resource_limit;
+    auto* dns_cache_handle =
+        new NiceMock<Extensions::Common::DynamicForwardProxy::MockLoadDnsCacheEntryHandle>();
+
+    EXPECT_CALL(resource_limit, dec()).Times(cache_destroyed ? 0 : 1);
+    EXPECT_CALL(*dns_cache_manager_->dns_cache_, takeDnsRequest())
+        .WillOnce(Return(&resource_limit));
+    EXPECT_CALL(*dns_cache_manager_->dns_cache_, loadDnsCacheEntry_("host1", 80, _, _))
+        .WillOnce([dns_cache_handle](absl::string_view, uint16_t, bool,
+                                     Extensions::Common::DynamicForwardProxy::DnsCache::
+                                         LoadDnsCacheEntryCallbacks&) {
+          return Extensions::Common::DynamicForwardProxy::MockDnsCache::MockLoadDnsCacheEntryResult{
+              Extensions::Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::Loading,
+              dns_cache_handle, std::nullopt};
+        });
+    EXPECT_CALL(lb_context_, onAsyncHostSelection(_, _))
+        .WillOnce([](Upstream::HostConstSharedPtr&& host, std::string&& details) {
+          EXPECT_EQ(host, nullptr);
+          EXPECT_EQ(details, "load_balancer_destroyed");
+        });
+
+    auto host_selection = lb_->chooseHost(setHostAndReturnContext("host1"));
+    ASSERT_NE(nullptr, host_selection.cancelable);
+
+    cluster_.reset();
+    if (cache_destroyed) {
+      // The manager's default getCache() action holds a reference to the cache.
+      testing::Mock::VerifyAndClear(dns_cache_manager_.get());
+      ASSERT_EQ(1, dns_cache_manager_->dns_cache_.use_count());
+      dns_cache_manager_->dns_cache_.reset();
+    }
+    lb_.reset();
+    host_selection.cancelable.reset();
+  }
 };
 
 // createSubClusterConfig twice.
@@ -626,8 +665,7 @@ TEST_F(ClusterTest, LoadBalancer_ResolutionCompletesBetweenHostAndCacheLookups) 
   auto host_info = host_map_["host1:80"];
   EXPECT_CALL(*host_info, details()).WillOnce(Return("Unknown_error"));
   NiceMock<Upstream::MockBasicResourceLimit> resource_limit;
-  EXPECT_CALL(*dns_cache_manager_->dns_cache_, canCreateDnsRequest_())
-      .WillOnce(Return(new Upstream::ResourceAutoIncDec(resource_limit)));
+  EXPECT_CALL(*dns_cache_manager_->dns_cache_, takeDnsRequest()).WillOnce(Return(&resource_limit));
   EXPECT_CALL(*this, onMemberUpdateCb(SizeIs(1), SizeIs(0)));
   EXPECT_CALL(*dns_cache_manager_->dns_cache_, loadDnsCacheEntry_("host1", 80, _, _))
       .WillOnce([&](auto, auto, auto, auto&) {
@@ -652,8 +690,7 @@ TEST_F(ClusterTest, LoadBalancer_CachedDnsFailurePreservesDetails) {
   EXPECT_CALL(*host_info, details()).WillOnce(Return(details));
   EXPECT_CALL(*this, onMemberUpdateCb(_, _)).Times(0);
   NiceMock<Upstream::MockBasicResourceLimit> resource_limit;
-  EXPECT_CALL(*dns_cache_manager_->dns_cache_, canCreateDnsRequest_())
-      .WillOnce(Return(new Upstream::ResourceAutoIncDec(resource_limit)));
+  EXPECT_CALL(*dns_cache_manager_->dns_cache_, takeDnsRequest()).WillOnce(Return(&resource_limit));
   EXPECT_CALL(*dns_cache_manager_->dns_cache_, loadDnsCacheEntry_("host1", 80, _, _))
       .WillOnce(Return(Common::DynamicForwardProxy::MockDnsCache::MockLoadDnsCacheEntryResult{
           Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryStatus::InCache, nullptr,
@@ -673,9 +710,9 @@ TEST_F(ClusterTest, LoadBalancer_ProxiedHostWithNullAddressIsSelected) {
   EXPECT_CALL(*host_info, details()).WillRepeatedly(Return("proxy_resolve"));
   NiceMock<Upstream::MockBasicResourceLimit> resource_limit;
   Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks* callbacks = nullptr;
-  EXPECT_CALL(*dns_cache_manager_->dns_cache_, canCreateDnsRequest_())
-      .WillOnce(Return(new Upstream::ResourceAutoIncDec(resource_limit)))
-      .WillOnce(Return(new Upstream::ResourceAutoIncDec(resource_limit)));
+  EXPECT_CALL(*dns_cache_manager_->dns_cache_, takeDnsRequest())
+      .Times(2)
+      .WillRepeatedly(Return(&resource_limit));
   EXPECT_CALL(*dns_cache_manager_->dns_cache_, loadDnsCacheEntry_("host1", 80, _, _))
       .WillOnce([&](auto, auto, auto, auto& cb) {
         callbacks = &cb;
@@ -737,9 +774,9 @@ TEST_F(ClusterTest, LoadBalancer_SyncAndAsyncResolvedEntryResultsMatch) {
       info = mock_info;
     }
     Common::DynamicForwardProxy::DnsCache::LoadDnsCacheEntryCallbacks* callbacks = nullptr;
-    EXPECT_CALL(*dns_cache_manager_->dns_cache_, canCreateDnsRequest_())
-        .WillOnce(Return(new Upstream::ResourceAutoIncDec(resource_limit)))
-        .WillOnce(Return(new Upstream::ResourceAutoIncDec(resource_limit)));
+    EXPECT_CALL(*dns_cache_manager_->dns_cache_, takeDnsRequest())
+        .Times(2)
+        .WillRepeatedly(Return(&resource_limit));
     EXPECT_CALL(*dns_cache_manager_->dns_cache_, loadDnsCacheEntry_(scenario, 80, _, _))
         .WillOnce([&](auto, auto, auto, auto& cb) {
           callbacks = &cb;
@@ -787,12 +824,9 @@ TEST_F(ClusterTest, LoadBalancer_CleansUpPendingAsyncHostSelectionOnDestroy) {
   auto* dns_cache_handle =
       new NiceMock<Extensions::Common::DynamicForwardProxy::MockLoadDnsCacheEntryHandle>();
 
-  EXPECT_CALL(resource_limit, inc());
-  auto* dns_request = new Upstream::ResourceAutoIncDec(resource_limit);
   EXPECT_CALL(resource_limit, dec());
   EXPECT_CALL(*dns_cache_handle, onDestroy());
-  EXPECT_CALL(*dns_cache_manager_->dns_cache_, canCreateDnsRequest_())
-      .WillOnce(Return(dns_request));
+  EXPECT_CALL(*dns_cache_manager_->dns_cache_, takeDnsRequest()).WillOnce(Return(&resource_limit));
   EXPECT_CALL(*dns_cache_manager_->dns_cache_, loadDnsCacheEntry_("host1", 80, _, _))
       .WillOnce([dns_cache_handle](absl::string_view, uint16_t, bool,
                                    Extensions::Common::DynamicForwardProxy::DnsCache::
@@ -812,6 +846,18 @@ TEST_F(ClusterTest, LoadBalancer_CleansUpPendingAsyncHostSelectionOnDestroy) {
   ASSERT_NE(nullptr, host_selection.cancelable);
 
   lb_.reset();
+}
+
+// A selection still in flight after its DNS cache is destroyed does not release its pending DNS
+// request into the destroyed cache.
+TEST_F(ClusterTest, LoadBalancer_PendingDnsRequestNotReleasedAfterCacheDestroyed) {
+  testPendingDnsRequestAfterClusterDestroyed(/*cache_destroyed=*/true);
+}
+
+// A DNS cache can outlive the cluster when another user shares it, and then the request is
+// released.
+TEST_F(ClusterTest, LoadBalancer_PendingDnsRequestReleasedWhenCacheOutlivesCluster) {
+  testPendingDnsRequestAfterClusterDestroyed(/*cache_destroyed=*/false);
 }
 
 TEST_F(ClusterTest, FilterStateHostOverride) {
