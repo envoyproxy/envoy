@@ -30,6 +30,8 @@ const char* SignalAction::signalDescription(int sig) {
     return "Illegal instruction";
   case SIGABRT:
     return "Aborted";
+  case SIGTRAP:
+    return "Trace/breakpoint trap";
   default:
     return "Unknown signal";
   }

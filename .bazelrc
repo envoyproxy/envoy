@@ -128,6 +128,10 @@ build:linux --copt=-fdebug-types-section
 # (Workaround for https://github.com/bazelbuild/rules_foreign_cc/issues/421)
 build:linux --copt=-fPIC
 build:linux --conlyopt=-fexceptions
+# Enable the fast hardening mode of libc++: cheap checks, such as bounds checks in `std::vector`,
+# `std::string_view` and `std::span`, that trap instead of reading or writing out of bounds. It has
+# no effect with libstdc++. To opt out, add `--cxxopt=-U_LIBCPP_HARDENING_MODE`.
+build:linux --cxxopt=-D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST
 build:linux --fission=dbg,opt
 build:linux --features=per_object_debug_info
 
