@@ -161,6 +161,28 @@ json translateJsonRestResponseToJsonRpc(absl::string_view tool_call_response,
   return response;
 }
 
+json translateSseResponseToJsonRpc(absl::string_view sse_response, const json& session_id,
+                                   bool is_error, bool is_stateless_request) {
+  json content = json::array();
+  for (const std::string& event_payload : SseResponseExtractor::extractEvents(sse_response)) {
+    content.push_back({{McpConstants::TYPE_FIELD, McpConstants::TEXT_FIELD},
+                       {McpConstants::TEXT_FIELD, event_payload}});
+  }
+
+  json response{
+      {McpConstants::JSONRPC_FIELD, McpConstants::JSONRPC_VERSION},
+      {McpConstants::ID_FIELD, session_id},
+      {McpConstants::RESULT_FIELD,
+       {
+           {McpConstants::CONTENT_FIELD, std::move(content)},
+           {McpConstants::IS_ERROR_FIELD, is_error},
+       }},
+  };
+
+  addCompleteResultTypeIfStateless(response, is_stateless_request);
+  return response;
+}
+
 json generateInitializeResponse(const json& session_id, absl::string_view server_name,
                                 absl::string_view protocol_version) {
   absl::string_view negotiated_protocol_version = McpConstants::MCP_VERSION_2025_11_25;
@@ -1125,13 +1147,19 @@ McpJsonRestBridgeFilter::encodeHeaders(Http::ResponseHeaderMap& response_headers
 
   const int response_code = getResponseCode(response_headers);
   const bool is_error = response_code >= static_cast<int>(Http::Code::BadRequest);
+  if (mcp_operation_ == McpOperation::ToolsCall) {
+    is_sse_response_ = isSseContentType(response_headers.getContentTypeValue());
+  }
   if (end_stream) {
     // Backend returned a headers-only response (e.g., 204 No Content). Synthesize a JSON-RPC
     // response body so MCP clients don't hang waiting for a body that will never arrive.
     std::string synthetic;
     if (mcp_operation_ == McpOperation::ToolsCall) {
       json response =
-          translateJsonRestResponseToJsonRpc("", *session_id_, is_error, is_stateless_request_);
+          is_sse_response_
+              ? translateSseResponseToJsonRpc("", *session_id_, is_error, is_stateless_request_)
+              : translateJsonRestResponseToJsonRpc("", *session_id_, is_error,
+                                                   is_stateless_request_);
 
       synthetic = response.dump();
       setResponseMetadata(is_error ? BridgeStatus::ResponseHttpStatusError : BridgeStatus::Ok,
@@ -1172,7 +1200,6 @@ McpJsonRestBridgeFilter::encodeHeaders(Http::ResponseHeaderMap& response_headers
   // (final size is unknown), and let the headers flow through immediately so
   // the client can start receiving data without waiting for the full body.
   if (mcp_operation_ == McpOperation::ToolsCall && text_content_streaming_enabled_) {
-    is_sse_response_ = isSseContentType(response_headers.getContentTypeValue());
     setResponseMetadata(is_error ? BridgeStatus::ResponseHttpStatusError : BridgeStatus::Ok,
                         response_code);
     // Overwrite response code to 200 OK unless it is 401 or 403. Non-200 responses
@@ -1243,7 +1270,6 @@ Http::FilterDataStatus McpJsonRestBridgeFilter::encodeData(Buffer::Instance& dat
   if (!end_stream) {
     return Http::FilterDataStatus::StopIterationNoBuffer;
   }
-  // TODO(guoyilin42): Add SSE response support for non-streaming path using the buffered body.
   encodeJsonRpcData(encoder_callbacks_->responseHeaders());
   data.add(response_body_str_);
   response_body_str_.clear();
@@ -1773,8 +1799,9 @@ void McpJsonRestBridgeFilter::encodeJsonRpcData(Http::ResponseHeaderMapOptRef re
     break;
   }
   case McpOperation::ToolsCall: {
-    // The tool call response is in JSON REST format. Translates it to JSON-RPC.
-    if (!utf8_range::IsStructurallyValid(absl::string_view(json_ptr, total_size))) {
+    // The tool call response is in JSON REST or SSE format. Translate it to JSON-RPC.
+    absl::string_view response_body_view(json_ptr, total_size);
+    if (!utf8_range::IsStructurallyValid(response_body_view)) {
       ENVOY_STREAM_LOG(
           warn,
           "API backend returns an invalid UTF-8 payload response. Returns error back to client.",
@@ -1787,9 +1814,13 @@ void McpJsonRestBridgeFilter::encodeJsonRpcData(Http::ResponseHeaderMapOptRef re
       setResponseMetadata(BridgeStatus::ResponseToolsCallInvalidUtf8,
                           getResponseCode(response_headers));
     } else {
-      bool is_error = getResponseCode(response_headers) >= static_cast<int>(Http::Code::BadRequest);
-      json response = translateJsonRestResponseToJsonRpc(
-          absl::string_view(json_ptr, total_size), *session_id_, is_error, is_stateless_request_);
+      const bool is_error =
+          getResponseCode(response_headers) >= static_cast<int>(Http::Code::BadRequest);
+      json response = is_sse_response_
+                          ? translateSseResponseToJsonRpc(response_body_view, *session_id_,
+                                                          is_error, is_stateless_request_)
+                          : translateJsonRestResponseToJsonRpc(response_body_view, *session_id_,
+                                                               is_error, is_stateless_request_);
 
       response_body_str_ = response.dump();
       if (is_error) {
