@@ -2,6 +2,7 @@
 
 #include "envoy/extensions/load_balancing_policies/load_aware_locality/v3/load_aware_locality.pb.h"
 #include "envoy/server/factory_context.h"
+#include "envoy/server/upstream_factory_context.h"
 #include "envoy/upstream/load_balancer.h"
 
 #include "source/extensions/load_balancing_policies/common/factory_base.h"
@@ -30,6 +31,20 @@ public:
   absl::StatusOr<Upstream::LoadBalancerConfigPtr>
   loadConfig(Server::Configuration::ServerFactoryContext& context,
              const Protobuf::Message& config) override;
+
+  // Loads the child through createLoadBalancerConfig so a child that registers an init target
+  // (e.g. a dynamic module) holds cluster warming as it would at top level.
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+  createLoadBalancerConfig(Server::Configuration::UpstreamFactoryContext& context,
+                           const Protobuf::Message& config) override;
+
+private:
+  // The child is loaded through createLoadBalancerConfig when upstream_context is set, otherwise
+  // through loadConfig.
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+  createConfigInternal(Server::Configuration::ServerFactoryContext& context,
+                       OptRef<Server::Configuration::UpstreamFactoryContext> upstream_context,
+                       const Protobuf::Message& config);
 };
 
 DECLARE_FACTORY(Factory);

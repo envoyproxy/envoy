@@ -10,6 +10,7 @@
 #include "source/extensions/load_balancing_policies/load_aware_locality/config.h"
 #include "source/extensions/load_balancing_policies/load_aware_locality/load_aware_locality_lb.h"
 
+#include "test/mocks/server/factory_context.h"
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/mocks/upstream/priority_set.h"
@@ -78,6 +79,24 @@ public:
   loadConfig(Server::Configuration::ServerFactoryContext&, const Protobuf::Message&) override {
     return absl::InvalidArgumentError("failing child loadConfig");
   }
+};
+
+// Records the upstream context its config is loaded with, as a child that registers a cluster init
+// target would use it.
+class UpstreamContextRecordingFactory : public Upstream::MockTypedLoadBalancerFactory {
+public:
+  std::string name() const override {
+    return "envoy.load_balancing_policies.load_aware_locality_test_upstream_context";
+  }
+
+  absl::StatusOr<Upstream::LoadBalancerConfigPtr>
+  createLoadBalancerConfig(Server::Configuration::UpstreamFactoryContext& context,
+                           const Protobuf::Message&) override {
+    upstream_context_ = &context;
+    return std::make_unique<EmptyLoadBalancerConfig>();
+  }
+
+  Server::Configuration::UpstreamFactoryContext* upstream_context_{};
 };
 
 class RejectingEndpointValidationConfig : public Upstream::LoadBalancerConfig {
@@ -340,6 +359,18 @@ TEST(LoadAwareLocalityConfigTest, SupportedChildLoadConfigErrorIsPropagated) {
   EXPECT_FALSE(result.ok());
   EXPECT_EQ(result.status().code(), absl::StatusCode::kInvalidArgument);
   EXPECT_THAT(result.status().message(), testing::HasSubstr("failing child loadConfig"));
+}
+
+TEST(LoadAwareLocalityConfigTest, CreateLoadBalancerConfigPassesUpstreamContextToChild) {
+  NiceMock<Server::Configuration::MockUpstreamFactoryContext> context;
+  UpstreamContextRecordingFactory child_factory;
+  Registry::InjectFactory<Upstream::TypedLoadBalancerFactory> registered_factory(child_factory);
+
+  Factory factory;
+  auto result = factory.createLoadBalancerConfig(
+      context, loadAwareConfig({typedExtensionConfig(child_factory.name(), Protobuf::Struct{})}));
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_EQ(&context, child_factory.upstream_context_);
 }
 
 TEST(LoadAwareLocalityConfigTest, EndpointValidationDelegatesToChildConfig) {
