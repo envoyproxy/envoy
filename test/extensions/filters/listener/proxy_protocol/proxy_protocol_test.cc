@@ -73,6 +73,53 @@ TEST(ConfigTest, AllVersionsCannotBeDisallowed) {
                ProtoValidationException);
 }
 
+class TestListenerFilterBuffer : public Network::ListenerFilterBuffer {
+public:
+  TestListenerFilterBuffer(const std::vector<uint8_t>& data, size_t length)
+      : data_(data), length_(length) {}
+
+  // Network::ListenerFilterBuffer
+  const Buffer::ConstRawSlice rawSlice() const override { return {data_.data(), length_}; }
+  bool drain(uint64_t) override { return true; }
+
+private:
+  const std::vector<uint8_t>& data_;
+  const size_t length_;
+};
+
+// The size of the buffer depends on the received data and not on the length in the v2 header.
+TEST(MaxReadBytesTest, FollowsReceivedDataOfV2Header) {
+  // An ipv4/tcp header that declares the maximum length.
+  std::vector<uint8_t> data{0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49,
+                            0x54, 0x0a, 0x21, 0x11, 0xff, 0xff, 0x01, 0x02, 0x03, 0x04,
+                            0x00, 0x01, 0x01, 0x02, 0x03, 0x05, 0x00, 0x02};
+  const size_t length_with_address = data.size();
+  data.resize(16 + 0xffff);
+
+  Stats::TestUtil::TestStore stats_store;
+  NiceMock<Network::MockListenerFilterCallbacks> callbacks;
+  Filter filter(std::make_shared<Config>(
+      *stats_store.rootScope(),
+      envoy::extensions::filters::listener::proxy_protocol::v3::ProxyProtocol()));
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter.onAccept(callbacks));
+
+  const size_t initial_max_read_bytes = filter.maxReadBytes();
+  ASSERT_LT(length_with_address, initial_max_read_bytes);
+  TestListenerFilterBuffer partial_buffer(data, length_with_address);
+  EXPECT_EQ(Network::FilterStatus::StopIteration, filter.onData(partial_buffer));
+  EXPECT_EQ(initial_max_read_bytes, filter.maxReadBytes());
+
+  size_t received = initial_max_read_bytes;
+  while (received < data.size()) {
+    TestListenerFilterBuffer full_buffer(data, received);
+    EXPECT_EQ(Network::FilterStatus::StopIteration, filter.onData(full_buffer));
+    ASSERT_GT(filter.maxReadBytes(), received);
+    EXPECT_LE(filter.maxReadBytes(), 2 * received);
+    received = filter.maxReadBytes();
+  }
+  EXPECT_EQ(data.size(), received);
+}
+
 // Build again on the basis of the connection_handler_test.cc
 class ProxyProtocolTest : public testing::TestWithParam<Network::Address::IpVersion>,
                           public Network::ListenerConfig,

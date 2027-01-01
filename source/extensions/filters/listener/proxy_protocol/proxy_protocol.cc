@@ -299,14 +299,6 @@ ReadOrParseState Filter::parseBuffer(Network::ListenerFilterBuffer& buffer) {
     }
   }
 
-  // After parse the header, the extensions size is discovered. Then extend the buffer
-  // size to receive the extensions.
-  if (proxy_protocol_header_.value().wholeHeaderLength() > max_proxy_protocol_len_) {
-    max_proxy_protocol_len_ = proxy_protocol_header_.value().wholeHeaderLength();
-    // The expected header size is changed, waiting for more data.
-    return ReadOrParseState::TryAgainLater;
-  }
-
   if (proxy_protocol_header_.has_value()) {
     const ReadOrParseState read_ext_state = readExtensions(buffer);
     if (read_ext_state != ReadOrParseState::Done) {
@@ -709,12 +701,18 @@ bool Filter::parseTlvs(const uint8_t* buf, size_t len) {
 
 ReadOrParseState Filter::readExtensions(Network::ListenerFilterBuffer& buffer) {
   auto raw_slice = buffer.rawSlice();
+  const size_t whole_header_length = proxy_protocol_header_.value().wholeHeaderLength();
   // waiting for more data if there is no enough data for extensions.
-  if (raw_slice.len_ < (proxy_protocol_header_.value().wholeHeaderLength())) {
+  if (raw_slice.len_ < whole_header_length) {
     ENVOY_LOG(
         trace,
         "waiting for more data to read extensions. Buffer length: {}, extension header length {}",
-        raw_slice.len_, proxy_protocol_header_.value().wholeHeaderLength());
+        raw_slice.len_, whole_header_length);
+    // The header can declare up to 64KiB of extensions. Extend the buffer only when it is full, so
+    // that its size depends on the received data and not on the declared length.
+    if (raw_slice.len_ >= max_proxy_protocol_len_) {
+      max_proxy_protocol_len_ = std::min<size_t>(whole_header_length, 2 * raw_slice.len_);
+    }
     return ReadOrParseState::TryAgainLater;
   }
 
