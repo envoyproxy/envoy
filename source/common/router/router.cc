@@ -3001,7 +3001,7 @@ void Filter::maybeProcessOrcaLoadReport(const Envoy::Http::HeaderMap& headers_or
       const absl::Status status =
           data->onOrcaLoadReport(*orca_load_report, callbacks_->streamInfo());
       if (!status.ok()) {
-        ENVOY_LOG_PERIODIC(error, std::chrono::seconds(10),
+        ENVOY_LOG_PERIODIC(warn, std::chrono::seconds(10),
                            "LB policy onOrcaLoadReport failed: {} for load report {}",
                            status.message(), orca_load_report->DebugString());
       }
