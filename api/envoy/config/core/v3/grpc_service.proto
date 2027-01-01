@@ -151,7 +151,7 @@ message GrpcService {
             "envoy.api.v2.core.GrpcService.GoogleGrpc.CallCredentials."
             "ServiceAccountJWTAccessCredentials";
 
-        string json_key = 1;
+        string json_key = 1 [(udpa.annotations.sensitive) = true];
 
         uint64 token_lifetime_seconds = 2;
       }
@@ -160,7 +160,7 @@ message GrpcService {
         option (udpa.annotations.versioning).previous_message_type =
             "envoy.api.v2.core.GrpcService.GoogleGrpc.CallCredentials.GoogleIAMCredentials";
 
-        string authorization_token = 1;
+        string authorization_token = 1 [(udpa.annotations.sensitive) = true];
 
         string authority_selector = 2;
       }
@@ -232,7 +232,7 @@ message GrpcService {
 
         // Access token credentials.
         // https://grpc.io/grpc/cpp/namespacegrpc.html#ad3a80da696ffdaea943f0f858d7a360d.
-        string access_token = 1;
+        string access_token = 1 [(udpa.annotations.sensitive) = true];
 
         // Google Compute Engine credentials.
         // https://grpc.io/grpc/cpp/namespacegrpc.html#a6beb3ac70ff94bd2ebbd89b8f21d1f61
@@ -240,7 +240,7 @@ message GrpcService {
 
         // Google refresh token credentials.
         // https://grpc.io/grpc/cpp/namespacegrpc.html#a96901c997b91bc6513b08491e0dca37c.
-        string google_refresh_token = 3;
+        string google_refresh_token = 3 [(udpa.annotations.sensitive) = true];
 
         // Service Account JWT Access credentials.
         // https://grpc.io/grpc/cpp/namespacegrpc.html#a92a9f959d6102461f66ee973d8e9d3aa.

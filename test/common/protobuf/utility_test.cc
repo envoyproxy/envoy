@@ -9,6 +9,7 @@
 #include "envoy/config/cluster/v3/filter.pb.validate.h"
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/core/v3/extension.pb.h"
+#include "envoy/config/core/v3/grpc_service.pb.h"
 #include "envoy/type/v3/percent.pb.h"
 
 #include "source/common/common/base64.h"
@@ -768,6 +769,45 @@ insensitive_repeated_message:
 
   MessageUtil::redact(actual);
   EXPECT_TRUE(TestUtility::protoEqual(expected, actual));
+}
+
+// The secrets in the call credentials of a Google gRPC service are redacted.
+TEST_F(ProtobufUtilityTest, RedactGoogleGrpcCallCredentials) {
+  envoy::config::core::v3::GrpcService actual, expected;
+  TestUtility::loadFromYaml(R"EOF(
+google_grpc:
+  target_uri: example.com
+  stat_prefix: example
+  call_credentials:
+    - access_token: secret
+    - google_refresh_token: secret
+    - service_account_jwt_access:
+        json_key: secret
+        token_lifetime_seconds: 60
+    - google_iam:
+        authorization_token: secret
+        authority_selector: selector
+)EOF",
+                            actual);
+
+  TestUtility::loadFromYaml(R"EOF(
+google_grpc:
+  target_uri: example.com
+  stat_prefix: example
+  call_credentials:
+    - access_token: '[redacted]'
+    - google_refresh_token: '[redacted]'
+    - service_account_jwt_access:
+        json_key: '[redacted]'
+        token_lifetime_seconds: 60
+    - google_iam:
+        authorization_token: '[redacted]'
+        authority_selector: selector
+)EOF",
+                            expected);
+
+  MessageUtil::redact(actual);
+  EXPECT_THAT(actual, ProtoEq(expected));
 }
 
 // Messages packed into `Any` should be treated the same as normal messages.
