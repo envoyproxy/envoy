@@ -161,6 +161,13 @@ Checks reuse their connection by default (:ref:`reuse_connection
 new socket for each check, and TCP checks with no expected bytes, which close their connection.
 Dynamic module checks manage their own connections.
 
+An upstream may close a connection that has been idle for some time. If that time is about as long
+as the interval, a check can be sent just as the upstream closes the connection. The check then
+fails, although the host is healthy, and with an :ref:`unhealthy_threshold
+<envoy_v3_api_field_config.core.v3.HealthCheck.unhealthy_threshold>` of 1 the host becomes
+unhealthy. To avoid this, make the upstream's idle timeout longer than the interval, or set
+``reuse_connection`` to false.
+
 Where checks are sent
 ---------------------
 
