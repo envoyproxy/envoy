@@ -14692,6 +14692,43 @@ virtual_hosts:
   }
 }
 
+TEST_F(RouteMatcherTest, RetryPolicyRestoreRequestHeadersOnRetryConfig) {
+  const std::string yaml = R"EOF(
+virtual_hosts:
+- name: local_service
+  domains: ["*"]
+  routes:
+  - match: { prefix: "/restore" }
+    route:
+      cluster: www2
+      retry_policy:
+        retry_on: "5xx"
+        restore_request_headers_on_retry: true
+  - match: { prefix: "/" }
+    route:
+      cluster: www2
+      retry_policy:
+        retry_on: "5xx"
+)EOF";
+
+  factory_context_.cluster_manager_.initializeClusters({"www2"}, {});
+  TestConfigImpl config(parseRouteConfigurationFromYaml(yaml), factory_context_, true,
+                        creation_status_);
+  ASSERT_TRUE(creation_status_.ok()) << creation_status_.message();
+
+  Http::TestRequestHeaderMapImpl restore_headers = genHeaders("www.lyft.com", "/restore", "GET");
+  EXPECT_TRUE(config.route(restore_headers, 0)
+                  ->routeEntry()
+                  ->retryPolicy()
+                  ->restoreRequestHeadersOnRetry());
+
+  Http::TestRequestHeaderMapImpl default_headers = genHeaders("www.lyft.com", "/default", "GET");
+  EXPECT_FALSE(config.route(default_headers, 0)
+                   ->routeEntry()
+                   ->retryPolicy()
+                   ->restoreRequestHeadersOnRetry());
+}
+
 } // namespace
 } // namespace Router
 } // namespace Envoy

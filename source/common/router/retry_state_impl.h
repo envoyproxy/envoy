@@ -35,6 +35,12 @@ public:
   ~RetryStateImpl() override;
 
   /**
+   * Strips internal retry control headers that are consumed by the router and must not be
+   * propagated upstream.
+   */
+  static void stripRetryHeaders(Http::RequestHeaderMap& request_headers);
+
+  /**
    * Returns the RetryPolicy extracted from the x-envoy-retry-on header.
    * @param config is the value of the header.
    * @return std::pair<uint32_t, bool> the uint32_t is a bitset representing the
