@@ -28,6 +28,13 @@ public:
           filter_config,
       Server::Configuration::ServerFactoryContext& context,
       Server::Configuration::ExtraFactoryContext& extra_context) override;
+
+  absl::StatusOr<Router::RouteSpecificFilterConfigConstSharedPtr>
+  createRouteSpecificFilterConfigTyped(
+      const envoy::extensions::filters::http::rate_limit_quota::v3::RateLimitQuotaOverride&
+          override_config,
+      Server::Configuration::ServerFactoryContext& context,
+      ProtobufMessage::ValidationVisitor& validation_visitor) override;
 };
 
 } // namespace RateLimitQuota

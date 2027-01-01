@@ -144,6 +144,9 @@ message RateLimitQuotaOverride {
   // E.g., "envoy".
   //
   // If empty, inherits the value from the less specific definition.
+  //
+  // Overriding the domain is not yet supported. A configuration that sets this field is rejected,
+  // or ignored entirely if it is marked optional.
   string domain = 1;
 
   // The match tree to use for grouping incoming requests into buckets.

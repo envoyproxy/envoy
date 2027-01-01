@@ -32,6 +32,7 @@ envoy_extension_cc_test(
     deps = [
         ":client_test_utils",
         "//source/common/http:message_lib",
+        "//source/extensions/filters/http/rate_limit_quota",
         "//source/extensions/filters/http/rate_limit_quota:config",
         "//test/mocks/server:factory_context_mocks",
         "@envoy_api//envoy/extensions/filters/http/rate_limit_quota/v3:pkg_cc_proto",

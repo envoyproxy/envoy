@@ -34,6 +34,22 @@ using DenyResponseSettings = envoy::extensions::filters::http::rate_limit_quota:
     RateLimitQuotaBucketSettings::DenyResponseSettings;
 
 /**
+ * Virtual host or route level override, built from a RateLimitQuotaOverride.
+ */
+class RateLimitQuotaPerRouteConfig : public Router::RouteSpecificFilterConfig {
+public:
+  explicit RateLimitQuotaPerRouteConfig(Matcher::MatchTreeSharedPtr<Http::HttpMatchingData> matcher)
+      : matcher_(std::move(matcher)) {}
+
+  // Null if the override does not set bucket_matchers, in which case they are
+  // inherited from the less specific definition.
+  const Matcher::MatchTreeSharedPtr<Http::HttpMatchingData>& matcher() const { return matcher_; }
+
+private:
+  const Matcher::MatchTreeSharedPtr<Http::HttpMatchingData> matcher_;
+};
+
+/**
  * Possible async results for a limit call.
  */
 enum class RateLimitStatus {
@@ -79,6 +95,9 @@ private:
   Http::FilterHeadersStatus processCachedBucket(const DenyResponseSettings& deny_response_settings,
                                                 CachedBucket& cached_bucket);
   bool shouldAllowRequest(const CachedBucket& cached_bucket);
+  // Replace the filter level matcher with the most specific virtual host or
+  // route level override of it, if there is one.
+  void applyRouteOverrides();
   // Handle the first Matcher that's marked with keep_matching as a preview.
   void handlePreviewMatch(const Matcher::ActionConstSharedPtr& skipped_action);
   // Record the usage of a bucket, including bucket creation if hitting a new bucket.
