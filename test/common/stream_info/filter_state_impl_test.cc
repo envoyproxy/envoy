@@ -1,4 +1,5 @@
 #include <functional>
+#include <memory>
 #include <string>
 #include <type_traits>
 
@@ -647,6 +648,175 @@ TEST_F(FilterStateImplTest, IndexedFilterStateUtilities) {
             FilterState::nameToIndex("envoy.network.network_namespace"));
   EXPECT_EQ("envoy.network.network_namespace",
             FilterState::indexToName(FilterStateIndex::NetworkNamespace));
+}
+
+TEST_F(FilterStateImplTest, EnsureParentMaterializesParentOnceAndReturnsNullAtTopSpan) {
+  FilterStateImpl fc(FilterState::LifeSpan::FilterChain);
+  EXPECT_EQ(nullptr, fc.parent());
+
+  FilterStateSharedPtr req = fc.ensureParent();
+  ASSERT_NE(nullptr, req);
+  EXPECT_EQ(FilterState::LifeSpan::Request, req->lifeSpan());
+  EXPECT_EQ(req.get(), fc.parent().get());
+  EXPECT_EQ(req.get(), fc.ensureParent().get());
+
+  FilterStateImpl top(FilterState::LifeSpan::TopSpan);
+  EXPECT_EQ(nullptr, top.ensureParent());
+}
+
+TEST_F(FilterStateImplTest, LocalLookupHelpersDoNotTraverseParentAndPreserveNullValues) {
+  auto parent = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Request);
+  parent->setData("parent_only", std::make_shared<SimpleType>(1), FilterState::LifeSpan::Request);
+  parent->setIndexedData(FilterStateIndex::LocalReplyOwner, std::make_shared<SimpleType>(2),
+                         FilterState::LifeSpan::Request);
+
+  FilterStateImpl child(parent, FilterState::LifeSpan::FilterChain);
+  EXPECT_FALSE(child.hasLocalData());
+  EXPECT_FALSE(child.hasLocalDataWithName("parent_only"));
+  EXPECT_FALSE(child.hasLocalIndexedData(FilterStateIndex::LocalReplyOwner));
+  EXPECT_EQ(std::nullopt, child.getLocalDataReadOnlyGeneric("parent_only"));
+  EXPECT_EQ(std::nullopt, child.getLocalDataSharedMutableGeneric("parent_only"));
+  EXPECT_EQ(std::nullopt,
+            child.getLocalIndexedDataReadOnlyGeneric(FilterStateIndex::LocalReplyOwner));
+  EXPECT_EQ(std::nullopt,
+            child.getLocalIndexedDataSharedMutableGeneric(FilterStateIndex::LocalReplyOwner));
+  bool is_canonical = true;
+  EXPECT_EQ(std::nullopt, child.getLocalIndexedDataReadOnlyCanonical(
+                              FilterStateIndex::LocalReplyOwner, is_canonical));
+  EXPECT_EQ(std::nullopt, child.getLocalIndexedDataMutableCanonical(
+                              FilterStateIndex::LocalReplyOwner, is_canonical));
+
+  child.setData("child_only", std::make_shared<SimpleType>(3), FilterState::LifeSpan::FilterChain);
+  child.setData("child_null", nullptr, FilterState::LifeSpan::FilterChain);
+  child.setIndexedData<FilterStateIndex::UpstreamServerName>(
+      std::make_shared<Network::UpstreamServerName>("local.example.com"),
+      FilterState::LifeSpan::FilterChain);
+  child.setIndexedData(FilterStateIndex::OriginalConnectPort, nullptr,
+                       FilterState::LifeSpan::FilterChain);
+
+  EXPECT_TRUE(child.hasLocalData());
+  EXPECT_TRUE(child.hasLocalDataWithName("child_only"));
+  EXPECT_TRUE(child.hasLocalDataWithName("child_null"));
+  EXPECT_TRUE(
+      child.hasLocalDataWithName(FilterState::indexToName(FilterStateIndex::UpstreamServerName)));
+  EXPECT_TRUE(child.hasLocalIndexedData(FilterStateIndex::UpstreamServerName));
+  EXPECT_TRUE(child.hasLocalIndexedData(FilterStateIndex::OriginalConnectPort));
+
+  auto local_ro = child.getLocalDataReadOnlyGeneric("child_only");
+  ASSERT_TRUE(local_ro.has_value());
+  EXPECT_EQ(3, dynamic_cast<const SimpleType*>(*local_ro)->access());
+
+  // Local canonical lookup reports canonical status accurately.
+  bool ro_canonical = false;
+  auto local_canon_ro = child.getLocalIndexedDataReadOnlyCanonical(
+      FilterStateIndex::UpstreamServerName, ro_canonical);
+  ASSERT_TRUE(local_canon_ro.has_value());
+  EXPECT_TRUE(ro_canonical);
+  EXPECT_EQ("local.example.com",
+            static_cast<const Network::UpstreamServerName*>(*local_canon_ro)->value());
+
+  bool mut_canonical = false;
+  auto local_canon_mut = child.getLocalIndexedDataMutableCanonical(
+      FilterStateIndex::UpstreamServerName, mut_canonical);
+  ASSERT_TRUE(local_canon_mut.has_value());
+  EXPECT_TRUE(mut_canonical);
+
+  // Locally stored nullptr returns an engaged optional holding nullptr (not std::nullopt).
+  auto local_null_ro = child.getLocalDataReadOnlyGeneric("child_null");
+  ASSERT_TRUE(local_null_ro.has_value());
+  EXPECT_EQ(nullptr, *local_null_ro);
+  auto local_null_mut = child.getLocalDataSharedMutableGeneric("child_null");
+  ASSERT_TRUE(local_null_mut.has_value());
+  EXPECT_EQ(nullptr, *local_null_mut);
+
+  auto local_idx_null =
+      child.getLocalIndexedDataReadOnlyGeneric(FilterStateIndex::OriginalConnectPort);
+  ASSERT_TRUE(local_idx_null.has_value());
+  EXPECT_EQ(nullptr, *local_idx_null);
+  bool null_canonical = true;
+  auto local_idx_null_canon = child.getLocalIndexedDataReadOnlyCanonical(
+      FilterStateIndex::OriginalConnectPort, null_canonical);
+  ASSERT_TRUE(local_idx_null_canon.has_value());
+  EXPECT_FALSE(null_canonical);
+  EXPECT_EQ(nullptr, *local_idx_null_canon);
+}
+
+TEST_F(FilterStateImplTest, MoveLocalIntoTransfersLocalEntriesEmptiesSourceAndIsReentrancySafe) {
+  auto parent = std::make_shared<FilterStateImpl>(FilterState::LifeSpan::Request);
+  parent->setData("req_key", std::make_shared<SimpleType>(20), FilterState::LifeSpan::Request);
+  parent->setIndexedData(FilterStateIndex::LocalReplyOwner, std::make_shared<SimpleType>(50),
+                         FilterState::LifeSpan::Request);
+
+  FilterStateImpl source(parent, FilterState::LifeSpan::FilterChain);
+  source.setData("fc_key", std::make_shared<SimpleType>(10), FilterState::LifeSpan::FilterChain,
+                 StreamSharingMayImpactPooling::SharedWithUpstreamConnection);
+  source.setIndexedData<FilterStateIndex::UpstreamServerName>(
+      std::make_shared<Network::UpstreamServerName>("canonical.example.com"),
+      FilterState::LifeSpan::FilterChain,
+      StreamSharingMayImpactPooling::SharedWithUpstreamConnection);
+  source.setIndexedData(FilterStateIndex::OriginalConnectPort, std::make_shared<SimpleType>(40),
+                        FilterState::LifeSpan::FilterChain);
+
+  // Self-move is a safe no-op.
+  source.moveLocalInto(source);
+  EXPECT_TRUE(source.hasLocalDataWithName("fc_key"));
+
+  FilterStateImpl target(FilterState::LifeSpan::FilterChain);
+  source.moveLocalInto(target);
+
+  // Only local entries moved; parent Request entries were NOT copied and source is now empty.
+  EXPECT_FALSE(source.hasLocalData());
+  EXPECT_FALSE(source.hasLocalDataWithName("fc_key"));
+  EXPECT_FALSE(source.hasLocalIndexedData(FilterStateIndex::UpstreamServerName));
+  EXPECT_EQ(10, target.getDataReadOnly<SimpleType>("fc_key")->access());
+  EXPECT_TRUE(isCanonicalReadOnly(target, FilterStateIndex::UpstreamServerName));
+  EXPECT_EQ("canonical.example.com",
+            target.getIndexedDataReadOnly<FilterStateIndex::UpstreamServerName>()->value());
+  EXPECT_FALSE(isCanonicalReadOnly(target, FilterStateIndex::OriginalConnectPort));
+  EXPECT_EQ(
+      40,
+      target.getIndexedDataReadOnly<SimpleType>(FilterStateIndex::OriginalConnectPort)->access());
+  EXPECT_FALSE(target.hasDataWithName("req_key"));
+  EXPECT_FALSE(target.hasIndexedData(FilterStateIndex::LocalReplyOwner));
+  EXPECT_EQ(2u, target.objectsSharedWithUpstreamConnection()->size());
+
+  // Moving a FilterChain entry onto a target holding that key at Request triggers
+  // FilterStateAccessViolation while still emptying source.
+  FilterStateImpl conflict_source(FilterState::LifeSpan::FilterChain);
+  conflict_source.setData("fc_key", std::make_shared<SimpleType>(77),
+                          FilterState::LifeSpan::FilterChain);
+  FilterStateImpl conflict_target(FilterState::LifeSpan::FilterChain);
+  conflict_target.setData("fc_key", std::make_shared<SimpleType>(99),
+                          FilterState::LifeSpan::Request);
+  EXPECT_ENVOY_BUG(conflict_source.moveLocalInto(conflict_target), "FilterStateAccessViolation");
+#if defined(NDEBUG) || defined(ENVOY_CONFIG_COVERAGE)
+  EXPECT_FALSE(conflict_source.hasLocalData());
+#endif
+
+  // Guard against re-entrant destructors: an overwritten object's destructor observing source sees
+  // it already empty.
+  class ReentrantDestructorObject : public FilterState::Object {
+  public:
+    ReentrantDestructorObject(FilterStateImpl& src, bool& observed_empty)
+        : src_(src), observed_empty_(observed_empty) {}
+    ~ReentrantDestructorObject() override { observed_empty_ = !src_.hasLocalData(); }
+
+  private:
+    FilterStateImpl& src_;
+    bool& observed_empty_;
+  };
+
+  FilterStateImpl reentrant_source(FilterState::LifeSpan::FilterChain);
+  FilterStateImpl reentrant_target(FilterState::LifeSpan::FilterChain);
+  bool observed_empty = false;
+  reentrant_target.setData(
+      "reentrant", std::make_shared<ReentrantDestructorObject>(reentrant_source, observed_empty),
+      FilterState::LifeSpan::FilterChain);
+  reentrant_source.setData("reentrant", std::make_shared<SimpleType>(123),
+                           FilterState::LifeSpan::FilterChain);
+  reentrant_source.moveLocalInto(reentrant_target);
+  EXPECT_TRUE(observed_empty);
+  EXPECT_EQ(123, reentrant_target.getDataReadOnly<SimpleType>("reentrant")->access());
 }
 
 TEST_F(FilterStateImplTest, ClearData) {
