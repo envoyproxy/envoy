@@ -91,6 +91,8 @@ private:
   Network::ReadFilterCallbacks* read_callbacks_{};
   Event::TimerPtr delay_timer_ = nullptr;
   bool is_rejected_{false};
+  // True if onNewConnection() counted this connection and the close event has not yet undone it.
+  bool counted_{false};
 };
 
 } // namespace ConnectionLimitFilter

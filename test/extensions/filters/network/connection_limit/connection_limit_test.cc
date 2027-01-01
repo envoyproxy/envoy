@@ -205,6 +205,112 @@ delay: 0s
   t1.join();
 }
 
+// Closing a counted connection releases its slot, and a repeated close event is a no-op.
+TEST_F(ConnectionLimitFilterTest, CloseReleasesConnection) {
+  initialize(R"EOF(
+stat_prefix: connection_limit_stats
+max_connections: 1
+delay: 0s
+)EOF");
+
+  ActiveFilter active_filter1(config_);
+  EXPECT_EQ(Network::FilterStatus::Continue, active_filter1.filter_.onNewConnection());
+  active_filter1.filter_.onEvent(Network::ConnectionEvent::RemoteClose);
+  active_filter1.filter_.onEvent(Network::ConnectionEvent::LocalClose);
+  EXPECT_EQ(0, TestUtility::findGauge(stats_store_,
+                                      "connection_limit.connection_limit_stats.active_connections")
+                   ->value());
+
+  // The released slot can be used by a new connection.
+  ActiveFilter active_filter2(config_);
+  EXPECT_EQ(Network::FilterStatus::Continue, active_filter2.filter_.onNewConnection());
+  EXPECT_EQ(1, TestUtility::findGauge(stats_store_,
+                                      "connection_limit.connection_limit_stats.active_connections")
+                   ->value());
+}
+
+// Closing a connection rejected for being over the limit keeps the accounting balanced.
+TEST_F(ConnectionLimitFilterTest, CloseRejectedConnection) {
+  initialize(R"EOF(
+stat_prefix: connection_limit_stats
+max_connections: 1
+delay: 0s
+)EOF");
+
+  ActiveFilter active_filter1(config_);
+  EXPECT_EQ(Network::FilterStatus::Continue, active_filter1.filter_.onNewConnection());
+
+  ActiveFilter active_filter2(config_);
+  EXPECT_CALL(active_filter2.read_filter_callbacks_.connection_,
+              close(Network::ConnectionCloseType::NoFlush, "over_connection_limit"));
+  EXPECT_EQ(Network::FilterStatus::StopIteration, active_filter2.filter_.onNewConnection());
+  active_filter2.filter_.onEvent(Network::ConnectionEvent::LocalClose);
+  EXPECT_EQ(1, TestUtility::findGauge(stats_store_,
+                                      "connection_limit.connection_limit_stats.active_connections")
+                   ->value());
+
+  active_filter1.filter_.onEvent(Network::ConnectionEvent::RemoteClose);
+  EXPECT_EQ(0, TestUtility::findGauge(stats_store_,
+                                      "connection_limit.connection_limit_stats.active_connections")
+                   ->value());
+}
+
+// Regression test for https://github.com/envoyproxy/envoy/issues/50320: closing a connection that
+// was accepted while the filter was runtime disabled must not decrement the connection count.
+TEST_F(ConnectionLimitFilterTest, RuntimeDisabledCloseDoesNotUnderflow) {
+  initialize(R"EOF(
+stat_prefix: connection_limit_stats
+max_connections: 1
+delay: 0s
+runtime_enabled:
+  default_value: true
+  runtime_key: foo_key
+)EOF");
+
+  // A connection accepted while disabled is not counted, so its close must not be either.
+  ActiveFilter active_filter1(config_);
+  EXPECT_CALL(runtime_.snapshot_, getBoolean("foo_key", true)).WillOnce(Return(false));
+  EXPECT_EQ(Network::FilterStatus::Continue, active_filter1.filter_.onNewConnection());
+  active_filter1.filter_.onEvent(Network::ConnectionEvent::RemoteClose);
+  EXPECT_EQ(0, TestUtility::findGauge(stats_store_,
+                                      "connection_limit.connection_limit_stats.active_connections")
+                   ->value());
+
+  // Once re-enabled, the listener still accepts connections up to the limit.
+  ActiveFilter active_filter2(config_);
+  EXPECT_CALL(runtime_.snapshot_, getBoolean("foo_key", true)).WillOnce(Return(true));
+  EXPECT_EQ(Network::FilterStatus::Continue, active_filter2.filter_.onNewConnection());
+  EXPECT_EQ(1, TestUtility::findGauge(stats_store_,
+                                      "connection_limit.connection_limit_stats.active_connections")
+                   ->value());
+  EXPECT_EQ(0, TestUtility::findCounter(
+                   stats_store_, "connection_limit.connection_limit_stats.limited_connections")
+                   ->value());
+}
+
+// Regression test for https://github.com/envoyproxy/envoy/issues/50320: a connection closed
+// before onNewConnection() ran (e.g. an earlier read filter returned StopIteration) must not
+// decrement the connection count.
+TEST_F(ConnectionLimitFilterTest, CloseWithoutNewConnectionDoesNotUnderflow) {
+  initialize(R"EOF(
+stat_prefix: connection_limit_stats
+max_connections: 1
+delay: 0s
+)EOF");
+
+  ActiveFilter active_filter1(config_);
+  active_filter1.filter_.onEvent(Network::ConnectionEvent::LocalClose);
+  EXPECT_EQ(0, TestUtility::findGauge(stats_store_,
+                                      "connection_limit.connection_limit_stats.active_connections")
+                   ->value());
+
+  ActiveFilter active_filter2(config_);
+  EXPECT_EQ(Network::FilterStatus::Continue, active_filter2.filter_.onNewConnection());
+  EXPECT_EQ(1, TestUtility::findGauge(stats_store_,
+                                      "connection_limit.connection_limit_stats.active_connections")
+                   ->value());
+}
+
 // The filter's stats carry the stat prefix as an explicit tag.
 TEST_F(ConnectionLimitFilterTest, StatsAreTagged) {
   initialize(R"EOF(
