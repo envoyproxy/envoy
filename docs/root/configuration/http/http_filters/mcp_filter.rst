@@ -43,6 +43,28 @@ Within these patterns, the filter facilitates three essential functions:
 * **MCP Observability**: Extracts MCP attributes to populate dynamic metadata, which is then consumed by access logs or tracers for enhanced monitoring and debugging.
 * **MCP Multiplexing and Aggregation**: Acts as a unified endpoint that aggregates tools and resources originating from multiple backend services (Feature *Pending*).
 
+MCP Request Headers
+~~~~~~~~~~~~~~~~~~~
+
+For requests that use MCP protocol version ``2026-07-28``, the filter reads the ``Mcp-Method`` and
+``Mcp-Name`` request headers. Depending on
+:ref:`attribute_source <envoy_v3_api_field_extensions.filters.http.mcp.v3.Mcp.attribute_source>`,
+the filter compares them with the request body or uses them in place of it.
+
+The filter does not use a header that is malformed. A header is malformed when it:
+
+* Appears more than once in the request.
+* Is not valid UTF-8.
+* Is an ``Mcp-Name`` Base64 value (``=?base64?...?=``) that cannot be decoded, or that decodes to
+  bytes that are not valid UTF-8.
+
+When :ref:`traffic_mode <envoy_v3_api_field_extensions.filters.http.mcp.v3.Mcp.traffic_mode>` is
+``REJECT_NO_MCP``, a request with a malformed header is rejected with a ``400`` response that
+carries the MCP ``HeaderMismatch`` (``-32020``) JSON-RPC error. In ``PASS_THROUGH`` mode the
+request is not rejected: the filter increments the ``header_mismatch`` counter, ignores the
+malformed header (and ``Mcp-Name`` when ``Mcp-Method`` is malformed), and falls back to parsing the
+request body when that header attribute is needed.
+
 MCP Policy Enforcement Examples
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

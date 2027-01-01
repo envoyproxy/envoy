@@ -18,6 +18,8 @@
 #include "source/extensions/filters/http/common/pass_through_filter.h"
 #include "source/extensions/filters/http/mcp/mcp_json_parser.h"
 
+#include "absl/status/status.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace HttpFilters {
@@ -215,6 +217,11 @@ private:
   void sendHeaderMismatchReply(absl::string_view error_msg);
   void sendMethodNotAllowedReply(absl::string_view error_msg);
   bool needsBody();
+  // Reads the Mcp-Method and then the Mcp-Name request header into header_method_ and
+  // header_name_. Returns an error at the first header that is repeated, is not valid UTF-8, or
+  // carries malformed Base64. That header is left unset, as is Mcp-Name after an unusable
+  // Mcp-Method.
+  absl::Status readHeaderAttributes(const Http::RequestHeaderMap& headers);
   bool hasCompleteHeaderAttributes() const;
   bool headerAttributesMatch() const;
   bool verifyHeaderAttributes() const;
