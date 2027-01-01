@@ -40,9 +40,10 @@ public:
     std::shared_ptr<quic::CertificatePrivateKey> private_key_;
   };
 
-  // Returns the certificate and private key for `sni`. If `count_selection`, also increments the
-  // ssl.certificate.<cert_name>.selected counter of the certificate. The counter belongs to the
-  // server context, so it is incremented here, while the context is held.
+  // Returns the certificate and private key for `sni`. `cert_matched_sni` may be null. If
+  // `count_selection`, also increments the ssl.certificate.<cert_name>.selected counter of the
+  // certificate. The counter belongs to the server context, so it is incremented here, while the
+  // context is held.
   CertificateAndKey getTlsCertificateAndKey(absl::string_view sni, bool* cert_matched_sni,
                                             bool count_selection) const;
 
