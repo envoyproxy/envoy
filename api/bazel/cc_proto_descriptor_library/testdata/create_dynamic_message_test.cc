@@ -1,6 +1,5 @@
 #include <string>
 
-#include "absl/strings/escaping.h"
 #include "bazel/cc_proto_descriptor_library/create_dynamic_message.h"
 #include "bazel/cc_proto_descriptor_library/file_descriptor_info.h"
 #include "bazel/cc_proto_descriptor_library/testdata/test.pb.h"
@@ -59,9 +58,8 @@ TEST(TextFormatTranscoderTest, CreateDynamicMessageParseFailure) {
   auto* field = descriptor.mutable_message_type(0)->mutable_field(0);
   field->set_type(google::protobuf::FieldDescriptorProto::TYPE_MESSAGE);
   field->set_type_name(".testdata.dynamic_descriptors.Foo");
-  std::string serialized_descriptor;
-  ASSERT_TRUE(descriptor.SerializeToString(&serialized_descriptor));
-  const auto descriptor_bytes = absl::Base64Escape(serialized_descriptor);
+  std::string descriptor_bytes;
+  ASSERT_TRUE(descriptor.SerializeToString(&descriptor_bytes));
   const auto& original =
       protobuf::reflection::bazel_cc_proto_descriptor_library_testdata_test::kFileDescriptorInfo;
   const cc_proto_descriptor_library::internal::FileDescriptorInfo descriptor_info{

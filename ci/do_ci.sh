@@ -353,6 +353,7 @@ function bazel_envoy_api_build() {
         test "${BAZEL_BUILD_OPTIONS[@]}" \
         --remote_download_minimal \
         -c fastbuild \
+        @envoy_api//bazel/cc_proto_descriptor_library/testdata:all \
         @envoy_api//test/... \
         @envoy_api//tools/...
     echo "Building API..."

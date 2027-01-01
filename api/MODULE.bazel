@@ -18,6 +18,7 @@ bazel_dep(name = "googleapis", version = "0.0.0-20261126-fc38bc19")
 bazel_dep(name = "googleapis-cc", version = "1.1.5")
 bazel_dep(name = "googleapis-go", version = "1.0.0")
 bazel_dep(name = "googleapis-java", version = "1.0.0")
+bazel_dep(name = "googletest", version = "1.18.0.bcr.1")
 bazel_dep(name = "grpc", version = "1.84.0.envoy")
 bazel_dep(name = "opentelemetry-proto", version = "1.8.0")
 bazel_dep(name = "platforms", version = "1.1.0")
@@ -40,7 +41,6 @@ bazel_dep(name = "zipkin-api", version = "1.0.0.bcr.1")
 ####################################################################################
 
 bazel_dep(name = "buildifier_prebuilt", version = "10.3.0.2", dev_dependency = True, repo_name = "buildifier")
-bazel_dep(name = "googletest", version = "1.18.0.bcr.1", dev_dependency = True)
 bazel_dep(name = "protoc-gen-jsonschema", version = "0.0.0-20230530-7680e49.envoy", dev_dependency = True)
 
 ####################################################################################

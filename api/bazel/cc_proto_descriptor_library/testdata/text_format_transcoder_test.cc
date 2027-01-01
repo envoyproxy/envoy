@@ -3,7 +3,6 @@
 
 #include <string>
 
-#include "absl/strings/escaping.h"
 #include "absl/strings/substitute.h"
 #include "bazel/cc_proto_descriptor_library/file_descriptor_info.h"
 #include "bazel/cc_proto_descriptor_library/testdata/test-extension.pb.h"
@@ -62,6 +61,14 @@ void StringErrorCollector::RecordWarning(int line, ColumnNumber column, absl::st
   RecordError(line, column, message);
 }
 
+// Envoy's top-level .bazelrc strips log messages by setting ABSL_MIN_LOG_LEVEL. The process still
+// dies, but without the message, so only check the message when it's compiled in.
+#ifdef ABSL_MIN_LOG_LEVEL
+#define EXPECT_DEBUG_DEATH_WITH_LOG(statement, message) EXPECT_DEBUG_DEATH(statement, "")
+#else
+#define EXPECT_DEBUG_DEATH_WITH_LOG(statement, message) EXPECT_DEBUG_DEATH(statement, message)
+#endif
+
 using ::testing::Eq;
 using ::testing::Test;
 
@@ -82,15 +89,15 @@ bar: "hello world"
 TEST(TextFormatTranscoderTest, InvalidDescriptorsAreNotRegistered) {
   const auto& original =
       protobuf::reflection::bazel_cc_proto_descriptor_library_testdata_test::kFileDescriptorInfo;
-  std::string descriptor_bytes;
-  ASSERT_TRUE(absl::Base64Unescape(original.file_descriptor_bytes_base64, &descriptor_bytes));
-  for (const auto& invalid_bytes : {std::string(original.file_descriptor_bytes_base64) + "!",
-                                    absl::Base64Escape(descriptor_bytes + "\x80")}) {
+  // A truncated descriptor, and one with a trailing byte that isn't a valid tag.
+  const std::string descriptor_bytes(original.file_descriptor_bytes);
+  for (const auto& invalid_bytes :
+       {descriptor_bytes.substr(0, descriptor_bytes.size() - 1), descriptor_bytes + "\x80"}) {
     cc_proto_descriptor_library::TextFormatTranscoder reserializer(false);
     const cc_proto_descriptor_library::internal::FileDescriptorInfo invalid_descriptor{
         original.file_name, invalid_bytes, original.deps};
-    EXPECT_DEBUG_DEATH(reserializer.loadFileDescriptors(invalid_descriptor),
-                       "Failed to parse embedded file descriptor for: .*test\\.proto");
+    EXPECT_DEBUG_DEATH_WITH_LOG(reserializer.loadFileDescriptors(invalid_descriptor),
+                                "Failed to parse embedded file descriptor for: .*test\\.proto");
 
     testdata::dynamic_descriptors::Foo concrete_message;
     std::string error_text;
@@ -114,14 +121,13 @@ TEST(TextFormatTranscoderTest, UnbuildableDescriptorsAreNotRegistered) {
   auto* field = descriptor.mutable_message_type(0)->mutable_field(0);
   field->set_type(google::protobuf::FieldDescriptorProto::TYPE_MESSAGE);
   field->set_type_name(".testdata.dynamic_descriptors.DoesNotExist");
-  std::string serialized_descriptor;
-  ASSERT_TRUE(descriptor.SerializeToString(&serialized_descriptor));
-  const auto descriptor_bytes = absl::Base64Escape(serialized_descriptor);
+  std::string descriptor_bytes;
+  ASSERT_TRUE(descriptor.SerializeToString(&descriptor_bytes));
   const cc_proto_descriptor_library::internal::FileDescriptorInfo unbuildable_descriptor{
       original.file_name, descriptor_bytes, original.deps};
   cc_proto_descriptor_library::TextFormatTranscoder reserializer(false);
-  EXPECT_DEBUG_DEATH(reserializer.loadFileDescriptors(unbuildable_descriptor),
-                     "Failed to build embedded file descriptor for: .*test\\.proto");
+  EXPECT_DEBUG_DEATH_WITH_LOG(reserializer.loadFileDescriptors(unbuildable_descriptor),
+                              "Failed to build embedded file descriptor for: .*test\\.proto");
 
   testdata::dynamic_descriptors::Foo concrete_message;
   std::string error_text;

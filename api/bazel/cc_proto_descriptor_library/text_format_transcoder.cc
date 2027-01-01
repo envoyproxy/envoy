@@ -5,7 +5,6 @@
 
 #include "absl/log/absl_log.h"
 #include "absl/memory/memory.h"
-#include "absl/strings/escaping.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "bazel/cc_proto_descriptor_library/file_descriptor_info.h"
@@ -62,10 +61,7 @@ void TextFormatTranscoder::loadFileDescriptors(
   }
 
   google::protobuf::FileDescriptorProto file_descriptor_proto;
-  std::string file_descriptor_bytes;
-  if (!absl::Base64Unescape(file_descriptor_info.file_descriptor_bytes_base64,
-                            &file_descriptor_bytes) ||
-      !file_descriptor_proto.ParseFromString(file_descriptor_bytes)) {
+  if (!file_descriptor_proto.ParseFromString(file_descriptor_info.file_descriptor_bytes)) {
     // Embedded descriptors are generated at build time, so a failure here is a build bug, not a
     // runtime condition. Fail loudly in debug builds, and skip rather than register garbage in
     // release builds.
