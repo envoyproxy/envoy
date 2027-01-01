@@ -143,7 +143,9 @@ void ScopedConfigImpl::addOrUpdateRoutingScopes(
       scoped_route_info_by_key_.reserve(scoped_route_info_by_key_.size() + net_added);
     }
   }
-  for (auto& scoped_route_info : scoped_route_infos) {
+  // Remove old entries for all updated scopes before inserting new ones so key swaps or
+  // key handoffs within the same batch do not erase a newly inserted key.
+  for (const auto& scoped_route_info : scoped_route_infos) {
     const auto iter = scoped_route_info_by_name_.find(scoped_route_info->scopeName());
     if (iter != scoped_route_info_by_name_.end()) {
       ASSERT(scoped_route_info_by_key_.contains(iter->second->scopeKey().hash()));
@@ -151,6 +153,8 @@ void ScopedConfigImpl::addOrUpdateRoutingScopes(
       // Explicitly erase from _name_ map to avoid dangling string_view on overwrite.
       scoped_route_info_by_name_.erase(iter);
     }
+  }
+  for (const auto& scoped_route_info : scoped_route_infos) {
     scoped_route_info_by_name_.emplace(scoped_route_info->scopeName(), scoped_route_info);
     scoped_route_info_by_key_[scoped_route_info->scopeKey().hash()] = scoped_route_info;
   }

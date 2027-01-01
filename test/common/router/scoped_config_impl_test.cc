@@ -621,6 +621,91 @@ TEST_F(ScopedConfigImplTest, BulkAddAndInPlaceUpdateReservesCapacity) {
   EXPECT_EQ(scoped_config_impl_->getRouteConfig(key_b), scope_info_b_->routeConfig());
 }
 
+TEST_F(ScopedConfigImplTest, KeySwapAndKeyHandoffInSingleBatch) {
+  scoped_key_builder_impl_ = std::make_unique<ScopeKeyBuilderImpl>(std::move(key_builder_config_));
+  scoped_config_impl_ = std::make_unique<ScopedConfigImpl>();
+
+  auto scope_a_k1 = makeScopedRouteInfo(R"EOF(
+    name: scope_a
+    route_configuration_name: route_a
+    key:
+      fragments:
+        - string_key: k1
+        - string_key: x
+)EOF");
+  auto scope_b_k2 = makeScopedRouteInfo(R"EOF(
+    name: scope_b
+    route_configuration_name: route_b
+    key:
+      fragments:
+        - string_key: k2
+        - string_key: x
+)EOF");
+  scoped_config_impl_->addOrUpdateRoutingScopes({scope_a_k1, scope_b_k2});
+
+  auto key_1 = scoped_key_builder_impl_->computeScopeKey(TestRequestHeaderMapImpl{
+      {"foo_header", "bar=k1"},
+      {"bar_header", ";;x"},
+  });
+  auto key_2 = scoped_key_builder_impl_->computeScopeKey(TestRequestHeaderMapImpl{
+      {"foo_header", "bar=k2"},
+      {"bar_header", ";;x"},
+  });
+  auto key_3 = scoped_key_builder_impl_->computeScopeKey(TestRequestHeaderMapImpl{
+      {"foo_header", "bar=k3"},
+      {"bar_header", ";;x"},
+  });
+
+  // Swap keys between scope_a and scope_b in a single batch.
+  auto scope_a_k2 = makeScopedRouteInfo(R"EOF(
+    name: scope_a
+    route_configuration_name: route_a
+    key:
+      fragments:
+        - string_key: k2
+        - string_key: x
+)EOF");
+  auto scope_b_k1 = makeScopedRouteInfo(R"EOF(
+    name: scope_b
+    route_configuration_name: route_b
+    key:
+      fragments:
+        - string_key: k1
+        - string_key: x
+)EOF");
+  scoped_config_impl_->addOrUpdateRoutingScopes({scope_a_k2, scope_b_k1});
+  EXPECT_EQ(scoped_config_impl_->getRouteConfig(key_2), scope_a_k2->routeConfig());
+  EXPECT_EQ(scoped_config_impl_->getRouteConfig(key_1), scope_b_k1->routeConfig());
+
+  // Reverse-ordered handoff: new scope_c takes k1 while existing scope_b moves k1 -> k3.
+  auto scope_c_k1 = makeScopedRouteInfo(R"EOF(
+    name: scope_c
+    route_configuration_name: route_c
+    key:
+      fragments:
+        - string_key: k1
+        - string_key: x
+)EOF");
+  auto scope_b_k3 = makeScopedRouteInfo(R"EOF(
+    name: scope_b
+    route_configuration_name: route_b
+    key:
+      fragments:
+        - string_key: k3
+        - string_key: x
+)EOF");
+  scoped_config_impl_->addOrUpdateRoutingScopes({scope_c_k1, scope_b_k3});
+  EXPECT_EQ(scoped_config_impl_->getRouteConfig(key_1), scope_c_k1->routeConfig());
+  EXPECT_EQ(scoped_config_impl_->getRouteConfig(key_3), scope_b_k3->routeConfig());
+  EXPECT_EQ(scoped_config_impl_->getRouteConfig(key_2), scope_a_k2->routeConfig());
+
+  // Removing scope_a must succeed cleanly and leave scope_b and scope_c intact.
+  scoped_config_impl_->removeRoutingScopes({"scope_a"});
+  EXPECT_EQ(scoped_config_impl_->getRouteConfig(key_2), nullptr);
+  EXPECT_EQ(scoped_config_impl_->getRouteConfig(key_1), scope_c_k1->routeConfig());
+  EXPECT_EQ(scoped_config_impl_->getRouteConfig(key_3), scope_b_k3->routeConfig());
+}
+
 } // namespace
 } // namespace Router
 } // namespace Envoy

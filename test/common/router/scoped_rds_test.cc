@@ -3276,6 +3276,278 @@ key:
   EXPECT_THAT(getScopedRouteMap(), UnorderedElementsAre(Key("foo_scope1_v2"), Key("foo_scope2")));
 }
 
+TEST_P(ScopedRdsPartialAcceptanceTest, PartiallyFailedDynamicRdsException) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.srds_partial_acceptance",
+                               partialAcceptanceEnabled() ? "true" : "false"}});
+
+  server_factory_context_.cluster_manager_.initializeClusters({"baz"}, {});
+  setup();
+
+  EXPECT_CALL(
+      server_factory_context_.cluster_manager_.subscription_factory_,
+      subscriptionFromConfigSource(
+          _,
+          Eq(Grpc::Common::typeUrl(
+              envoy::config::route::v3::RouteConfiguration().GetDescriptor()->full_name())),
+          _, _, _, _))
+      .WillRepeatedly(testing::Invoke([](const envoy::config::core::v3::ConfigSource&, absl::string_view,
+                                Stats::Scope&, Envoy::Config::SubscriptionCallbacks&,
+                                Envoy::Config::OpaqueResourceDecoderSharedPtr,
+                                const Envoy::Config::SubscriptionOptions&)
+                                 -> absl::StatusOr<Envoy::Config::SubscriptionPtr> {
+        return absl::InvalidArgumentError(
+            "Missing config source specifier in envoy::config::core::v3::ConfigSource");
+      }));
+
+  constexpr absl::string_view inline_tmpl = R"EOF(
+name: $0
+route_configuration:
+  name: $0_routes
+  virtual_hosts:
+    - name: virtual_host
+      domains: ["*"]
+      routes:
+        - match: { prefix: "/" }
+          route: { cluster: baz }
+key:
+  fragments:
+    - string_key: $1
+)EOF";
+  constexpr absl::string_view bad_rds_yaml = R"EOF(
+name: bad_rds_scope
+route_configuration_name: bad_rds_routes
+key:
+  fragments:
+    - string_key: key-bad
+)EOF";
+
+  auto worker_route_config = [this](absl::string_view key) {
+    return getScopedRdsProvider()->config<ScopedConfigImpl>()->getRouteConfig(
+        scope_key_builder_->computeScopeKey(
+            TestRequestHeaderMapImpl{{"Addr", absl::StrCat("x-foo-key;", key)}}));
+  };
+
+  context_init_manager_.initialize(init_watcher_);
+
+  const auto valid_scope = parseScopedRouteConfigurationFromYaml(
+      absl::Substitute(inline_tmpl, "valid_scope", "key-valid"));
+  const auto bad_rds_scope = parseScopedRouteConfigurationFromYaml(std::string(bad_rds_yaml));
+  const auto other_scope = parseScopedRouteConfigurationFromYaml(
+      absl::Substitute(inline_tmpl, "other_scope", "key-other"));
+  const auto decoded = TestUtility::decodeResources({valid_scope, bad_rds_scope, other_scope});
+
+  if (partialAcceptanceEnabled()) {
+    const absl::Status status = srds_subscription_->onConfigUpdate(decoded.refvec_, {}, "1");
+    EXPECT_FALSE(status.ok());
+    EXPECT_THAT(status.message(), testing::HasSubstr("Missing config source specifier"));
+    ASSERT_THAT(worker_route_config("key-valid"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-valid")->name(), "valid_scope_routes");
+    ASSERT_THAT(worker_route_config("key-other"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-other")->name(), "other_scope_routes");
+    EXPECT_THAT(worker_route_config("key-bad"), IsNull());
+    EXPECT_EQ(2UL, all_scopes_.value());
+  } else {
+    EXPECT_THROW(std::ignore = srds_subscription_->onConfigUpdate(decoded.refvec_, {}, "1"),
+                 EnvoyException);
+  }
+}
+
+TEST_F(ScopedRdsTest, PartialAcceptanceKeyHandoffFailedOwnerBothOrders) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.srds_partial_acceptance", "true"}});
+  server_factory_context_.cluster_manager_.initializeClusters({"baz"}, {});
+  setup();
+
+  constexpr absl::string_view scope_tmpl = R"EOF(
+name: $0
+route_configuration:
+  name: $0_routes
+  virtual_hosts:
+    - name: virtual_host
+      domains: ["*"]
+      routes:
+        - match: { prefix: "/" }
+          route: { cluster: $1 }
+key:
+  fragments:
+    - string_key: $2
+)EOF";
+
+  auto worker_route_config = [this](absl::string_view key) {
+    return getScopedRdsProvider()->config<ScopedConfigImpl>()->getRouteConfig(
+        scope_key_builder_->computeScopeKey(
+            TestRequestHeaderMapImpl{{"Addr", absl::StrCat("x-foo-key;", key)}}));
+  };
+
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+
+  // Seed scope_a -> key-1.
+  const auto scope_a_k1 =
+      parseScopedRouteConfigurationFromYaml(absl::Substitute(scope_tmpl, "scope_a", "baz", "key-1"));
+  {
+    const auto decoded = TestUtility::decodeResources({scope_a_k1});
+    EXPECT_OK(srds_subscription_->onConfigUpdate(decoded.refvec_, {}, "1"));
+  }
+  ASSERT_THAT(worker_route_config("key-1"), testing::Not(IsNull()));
+  EXPECT_EQ(worker_route_config("key-1")->name(), "scope_a_routes");
+
+  const auto bad_a_k2 = parseScopedRouteConfigurationFromYaml(
+      absl::Substitute(scope_tmpl, "scope_a", "unknown_cluster", "key-2"));
+  const auto valid_b_k1 =
+      parseScopedRouteConfigurationFromYaml(absl::Substitute(scope_tmpl, "scope_b", "baz", "key-1"));
+  const auto valid_c_k3 =
+      parseScopedRouteConfigurationFromYaml(absl::Substitute(scope_tmpl, "scope_c", "baz", "key-3"));
+
+  // Order A: [scope_a (key-1 -> key-2, fails), scope_b (key-1, valid), scope_c (key-3, valid)].
+  {
+    const auto decoded = TestUtility::decodeResources({bad_a_k2, valid_b_k1, valid_c_k3});
+    const absl::Status status = srds_subscription_->onConfigUpdate(decoded.refvec_, {}, "2");
+    EXPECT_FALSE(status.ok());
+    EXPECT_THAT(status.message(),
+                testing::HasSubstr("scope key conflict found, first scope is 'scope_a', second scope is 'scope_b'"));
+    EXPECT_THAT(getScopedRouteMap(), UnorderedElementsAre(Key("scope_a"), Key("scope_c")));
+    ASSERT_THAT(worker_route_config("key-1"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-1")->name(), "scope_a_routes");
+    ASSERT_THAT(worker_route_config("key-3"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-3")->name(), "scope_c_routes");
+    EXPECT_THAT(worker_route_config("key-2"), IsNull());
+  }
+
+  // Order B: [scope_b (key-1, valid), scope_a (key-1 -> key-2, fails), scope_d (key-4, valid)].
+  const auto valid_d_k4 =
+      parseScopedRouteConfigurationFromYaml(absl::Substitute(scope_tmpl, "scope_d", "baz", "key-4"));
+  {
+    const auto decoded = TestUtility::decodeResources({valid_b_k1, bad_a_k2, valid_d_k4});
+    const absl::Status status = srds_subscription_->onConfigUpdate(decoded.refvec_, {}, "3");
+    EXPECT_FALSE(status.ok());
+    EXPECT_THAT(status.message(),
+                testing::HasSubstr("scope key conflict found, first scope is 'scope_a', second scope is 'scope_b'"));
+    EXPECT_THAT(getScopedRouteMap(),
+                UnorderedElementsAre(Key("scope_a"), Key("scope_c"), Key("scope_d")));
+    ASSERT_THAT(worker_route_config("key-1"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-1")->name(), "scope_a_routes");
+    ASSERT_THAT(worker_route_config("key-4"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-4")->name(), "scope_d_routes");
+  }
+
+  // Recovery push: fix scope_a to valid key-2 and re-send {scope_a, scope_b}.
+  const auto valid_a_k2 =
+      parseScopedRouteConfigurationFromYaml(absl::Substitute(scope_tmpl, "scope_a", "baz", "key-2"));
+  {
+    const auto decoded = TestUtility::decodeResources({valid_a_k2, valid_b_k1});
+    EXPECT_OK(srds_subscription_->onConfigUpdate(decoded.refvec_, {}, "4"));
+    ASSERT_THAT(worker_route_config("key-2"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-2")->name(), "scope_a_routes");
+    ASSERT_THAT(worker_route_config("key-1"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-1")->name(), "scope_b_routes");
+  }
+
+  // Removing scope_a must cleanly vacate key-2 without hitting ASSERT or harming scope_b.
+  Protobuf::RepeatedPtrField<std::string> removed;
+  *removed.Add() = "scope_a";
+  EXPECT_OK(srds_subscription_->onConfigUpdate({}, removed, "5"));
+  EXPECT_THAT(worker_route_config("key-2"), IsNull());
+  ASSERT_THAT(worker_route_config("key-1"), testing::Not(IsNull()));
+  EXPECT_EQ(worker_route_config("key-1")->name(), "scope_b_routes");
+}
+
+TEST_F(ScopedRdsTest, PartialAcceptanceTransitiveKeyChainAndKeySwap) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.srds_partial_acceptance", "true"}});
+  server_factory_context_.cluster_manager_.initializeClusters({"baz"}, {});
+  setup();
+
+  constexpr absl::string_view scope_tmpl = R"EOF(
+name: $0
+route_configuration:
+  name: $0_routes
+  virtual_hosts:
+    - name: virtual_host
+      domains: ["*"]
+      routes:
+        - match: { prefix: "/" }
+          route: { cluster: $1 }
+key:
+  fragments:
+    - string_key: $2
+)EOF";
+
+  auto worker_route_config = [this](absl::string_view key) {
+    return getScopedRdsProvider()->config<ScopedConfigImpl>()->getRouteConfig(
+        scope_key_builder_->computeScopeKey(
+            TestRequestHeaderMapImpl{{"Addr", absl::StrCat("x-foo-key;", key)}}));
+  };
+
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+
+  // Seed scope_a -> key-1, scope_b -> key-2.
+  {
+    const auto decoded = TestUtility::decodeResources({
+        parseScopedRouteConfigurationFromYaml(absl::Substitute(scope_tmpl, "scope_a", "baz", "key-1")),
+        parseScopedRouteConfigurationFromYaml(absl::Substitute(scope_tmpl, "scope_b", "baz", "key-2")),
+    });
+    EXPECT_OK(srds_subscription_->onConfigUpdate(decoded.refvec_, {}, "1"));
+  }
+
+  // 1. Transitive 3-scope chain where root fails:
+  //    [scope_c(key-2, valid), scope_b(key-1, valid), scope_a(key-3, invalid)].
+  {
+    const auto decoded = TestUtility::decodeResources({
+        parseScopedRouteConfigurationFromYaml(absl::Substitute(scope_tmpl, "scope_c", "baz", "key-2")),
+        parseScopedRouteConfigurationFromYaml(absl::Substitute(scope_tmpl, "scope_b", "baz", "key-1")),
+        parseScopedRouteConfigurationFromYaml(
+            absl::Substitute(scope_tmpl, "scope_a", "unknown_cluster", "key-3")),
+    });
+    const absl::Status status = srds_subscription_->onConfigUpdate(decoded.refvec_, {}, "2");
+    EXPECT_FALSE(status.ok());
+    EXPECT_THAT(getScopedRouteMap(), UnorderedElementsAre(Key("scope_a"), Key("scope_b")));
+    ASSERT_THAT(worker_route_config("key-1"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-1")->name(), "scope_a_routes");
+    ASSERT_THAT(worker_route_config("key-2"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-2")->name(), "scope_b_routes");
+    EXPECT_THAT(worker_route_config("key-3"), IsNull());
+  }
+
+  // 2. Two-scope key swap where one fails: [scope_a(key-2, valid), scope_b(key-1, invalid)].
+  {
+    const auto decoded = TestUtility::decodeResources({
+        parseScopedRouteConfigurationFromYaml(absl::Substitute(scope_tmpl, "scope_a", "baz", "key-2")),
+        parseScopedRouteConfigurationFromYaml(
+            absl::Substitute(scope_tmpl, "scope_b", "unknown_cluster", "key-1")),
+    });
+    const absl::Status status = srds_subscription_->onConfigUpdate(decoded.refvec_, {}, "3");
+    EXPECT_FALSE(status.ok());
+    ASSERT_THAT(worker_route_config("key-1"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-1")->name(), "scope_a_routes");
+    ASSERT_THAT(worker_route_config("key-2"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-2")->name(), "scope_b_routes");
+  }
+
+  // 3. Valid two-scope key swap: [scope_a(key-2, valid), scope_b(key-1, valid)].
+  {
+    const auto decoded = TestUtility::decodeResources({
+        parseScopedRouteConfigurationFromYaml(absl::Substitute(scope_tmpl, "scope_a", "baz", "key-2")),
+        parseScopedRouteConfigurationFromYaml(absl::Substitute(scope_tmpl, "scope_b", "baz", "key-1")),
+    });
+    EXPECT_OK(srds_subscription_->onConfigUpdate(decoded.refvec_, {}, "4"));
+    ASSERT_THAT(worker_route_config("key-2"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-2")->name(), "scope_a_routes");
+    ASSERT_THAT(worker_route_config("key-1"), testing::Not(IsNull()));
+    EXPECT_EQ(worker_route_config("key-1")->name(), "scope_b_routes");
+  }
+
+  // Removing scope_a must vacate key-2 and leave scope_b active on key-1 without ASSERT.
+  Protobuf::RepeatedPtrField<std::string> removed;
+  *removed.Add() = "scope_a";
+  EXPECT_OK(srds_subscription_->onConfigUpdate({}, removed, "5"));
+  EXPECT_THAT(worker_route_config("key-2"), IsNull());
+  ASSERT_THAT(worker_route_config("key-1"), testing::Not(IsNull()));
+  EXPECT_EQ(worker_route_config("key-1")->name(), "scope_b_routes");
+}
+
 } // namespace
 } // namespace Router
 } // namespace Envoy
