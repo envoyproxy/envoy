@@ -20,5 +20,5 @@ envoy.code.check>=0.6.10
 frozendict>=2.5.1
 jinja2
 packaging
-protobuf>=7.37.0rc3
+protobuf>=8.38.0rc1
 pyyaml
