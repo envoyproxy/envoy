@@ -224,10 +224,6 @@ func (f *FilterNewNilFilterFactory) Create(shared.HttpFilterHandle) shared.HttpF
 // createDataKey is the shared data key a SetDataOnCreate filter stores in Create.
 const createDataKey = "create_data"
 
-// createDataAddress holds the value SetData wrote under createDataKey, which the reader filter
-// points the key back at. Every SetDataOnCreate Create overwrites it before it returns or panics.
-var createDataAddress atomic.Value
-
 // SetDataOnCreateConfigFactory builds a filter factory whose Create stores shared data and then
 // returns nil, panics or returns a filter, as outcome says.
 type SetDataOnCreateConfigFactory struct {
@@ -247,9 +243,6 @@ type SetDataOnCreateFilterFactory struct {
 
 func (f *SetDataOnCreateFilterFactory) Create(handle shared.HttpFilterHandle) shared.HttpFilter {
 	handle.SetData(createDataKey, "stored by Create")
-	address, _ := handle.GetMetadataString(shared.MetadataSourceTypeDynamic,
-		"composer.shared_data", createDataKey)
-	createDataAddress.Store(address.ToString())
 	switch f.outcome {
 	case "nil":
 		return nil
@@ -285,18 +278,26 @@ type FailedCreateDataReaderFilter struct {
 
 func (f *FailedCreateDataReaderFilter) OnResponseHeaders(headers shared.HeaderMap,
 	_ bool) shared.HeadersStatus {
+	// SetData keeps the data out of the stream's dynamic metadata.
 	key := "blank"
 	if value, found := f.handle.GetMetadataString(shared.MetadataSourceTypeDynamic,
 		"composer.shared_data", createDataKey); found && value.ToUnsafeString() != "" {
 		key = "set"
 	}
-	// Point the key back at the address SetData wrote, so GetData finds the data only while the
-	// SDK still holds it.
-	address, _ := createDataAddress.Load().(string)
-	f.handle.SetMetadata("composer.shared_data", createDataKey, address)
+	// A value any filter writes into the old metadata key names no data for GetData, and neither
+	// does an object stored under the old key name, as another Go module could store one.
+	f.handle.SetMetadata("composer.shared_data", createDataKey, "0")
+	f.handle.SetFilterStateObject("composer.shared_data."+createDataKey, "forged",
+		shared.FilterStateLifeSpanFilterChain)
 	data := "absent"
-	if f.handle.GetData(createDataKey) != nil {
+	if value, ok := f.handle.GetData(createDataKey).(string); ok && value == "stored by Create" {
 		data = "present"
+	}
+	// A second SetData of a key replaces the value.
+	f.handle.SetData("overwrite", "first")
+	f.handle.SetData("overwrite", "second")
+	if value, ok := f.handle.GetData("overwrite").(string); !ok || value != "second" {
+		data = "not overwritten"
 	}
 	headers.Set("create-data-key", key)
 	headers.Set("create-data", data)
