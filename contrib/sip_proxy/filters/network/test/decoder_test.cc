@@ -644,6 +644,84 @@ TEST_F(SipDecoderTest, DecodeContentLengthLongerThanBuffer) {
   EXPECT_EQ(0U, store_.counter("test.response").value());
 }
 
+TEST_F(SipDecoderTest, IgnoresMessageWithoutTransactionId) {
+  initializeFilter(yaml);
+
+  // No Via header.
+  buffer_.add("ACK sip:User.0000@tas01.defult.svc.cluster.local SIP/2.0\x0d\x0a"
+              "Call-ID: 1-3193@11.0.0.10\x0d\x0a"
+              "Content-Length: 0\x0d\x0a"
+              "\x0d\x0a");
+  // No branch parameter.
+  buffer_.add("ACK sip:User.0000@tas01.defult.svc.cluster.local SIP/2.0\x0d\x0a"
+              "Via: SIP/2.0/TCP 11.0.0.10:15060\x0d\x0a"
+              "Content-Length: 0\x0d\x0a"
+              "\x0d\x0a");
+  EXPECT_EQ(filter_->onData(buffer_, false), Network::FilterStatus::StopIteration);
+  EXPECT_EQ(0U, store_.counter("test.request").value());
+  EXPECT_EQ(0U, stats_.request_active_.value());
+
+  // The next message is still handled.
+  buffer_.add("ACK sip:User.0000@tas01.defult.svc.cluster.local SIP/2.0\x0d\x0a"
+              "Via: SIP/2.0/TCP 11.0.0.10:15060;branch=z9hG4bK-3193-1-0\x0d\x0a"
+              "Content-Length: 0\x0d\x0a"
+              "\x0d\x0a");
+  EXPECT_EQ(filter_->onData(buffer_, false), Network::FilterStatus::StopIteration);
+  EXPECT_EQ(1U, store_.counter("test.request").value());
+  EXPECT_EQ(1U, stats_.request_active_.value());
+}
+
+TEST_F(SipDecoderTest, DecodeNegativeContentLength) {
+  initializeFilter(yaml);
+
+  buffer_.add("ACK sip:User.0000@tas01.defult.svc.cluster.local SIP/2.0\x0d\x0a"
+              "Via: SIP/2.0/TCP 11.0.0.10:15060;branch=z9hG4bK-3193-1-0\x0d\x0a"
+              "Content-Length: -4\x0d\x0a"
+              "\x0d\x0a");
+  EXPECT_EQ(filter_->onData(buffer_, false), Network::FilterStatus::StopIteration);
+  EXPECT_EQ(1U, store_.counter("test.request").value());
+  EXPECT_EQ(1U, stats_.request_active_.value());
+}
+
+TEST_F(SipDecoderTest, BodyIsNotDecodedAsHeader) {
+  NiceMock<MockDecoderCallbacks> callbacks;
+  NiceMock<MockDecoderEventHandler> handler;
+  Decoder decoder(callbacks);
+
+  // The body follows "\n\r\n" and does not end with "\r\n".
+  const std::string body = "P-Nokia-Cookie-IP-Mapping: S1F1=10.0.0.1";
+  const std::string message =
+      absl::StrCat("SIP/2.0 200 OK\x0d\x0a"
+                   "Via: SIP/2.0/TCP 11.0.0.10:15060;branch=z9hG4bK-3193-1-0\x0d\x0a"
+                   "Content-Length: ",
+                   body.size(), "\x0a\x0d\x0a", body);
+  buffer_.add(message);
+
+  MessageMetadataSharedPtr metadata;
+  EXPECT_CALL(callbacks, newDecoderEventHandler(testing::_))
+      .WillOnce([&](MessageMetadataSharedPtr m) -> DecoderEventHandler& {
+        metadata = m;
+        return handler;
+      });
+  decoder.onData(buffer_);
+
+  ASSERT_NE(nullptr, metadata);
+  EXPECT_FALSE(metadata->pCookieIpMap().has_value());
+  EXPECT_TRUE(metadata->operationList().empty());
+
+  Buffer::OwnedImpl output;
+  EncoderImpl().encode(metadata, output);
+  EXPECT_EQ(message, output.toString());
+}
+
+TEST_F(SipDecoderTest, MetadataWithoutHeaders) {
+  MessageMetadata metadata;
+  metadata.setMethodType(MethodType::Ack);
+  metadata.parseHeader(HeaderType::Route);
+  EXPECT_TRUE(metadata.header(HeaderType::Route).empty());
+  EXPECT_EQ("", metadata.traContext()["from_header"]);
+}
+
 TEST_F(SipDecoderTest, HeaderTest) {
   StateNameValues stateNameValues_;
   EXPECT_EQ("Done", stateNameValues_.name(State::Done));
