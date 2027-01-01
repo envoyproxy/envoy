@@ -1177,12 +1177,11 @@ void ParentHistogramImpl::incRefCount() { ref_count_.fetch_add(1, std::memory_or
 
 bool ParentHistogramImpl::decRefCount() {
   if (shutting_down_) {
-    // When shutting down, we cannot reference thread_local_store_, as
-    // histograms can outlive the store. So we decrement the ref-count without
-    // the stores' lock. We will not be removing the object from the store's
-    // histogram map in this scenario, as the set was cleared during shutdown,
-    // and will not be repopulated in histogramFromStatNameWithTags after
-    // initiating shutdown.
+    // Once shutdown begins, histogram_set_ has been cleared under hist_mutex_
+    // and will not be repopulated, so decrement the ref-count without taking
+    // hist_mutex_. Parent histograms must still be destroyed before the store,
+    // because ~ParentHistogramImpl() uses thread_local_store_ and its symbol
+    // table.
     return ref_count_.fetch_sub(1, std::memory_order_acq_rel) == 1;
   }
 

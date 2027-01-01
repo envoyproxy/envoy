@@ -1,3 +1,5 @@
+#include <thread>
+
 #include "test/exe/main_common_test_base.h"
 
 #include "gtest/gtest.h"
@@ -14,9 +16,11 @@ protected:
     static constexpr uint64_t BytesPerChunk = 10000;
 
     StreamingAdminRequest(std::function<void()>& get_headers_hook,
-                          std::function<void()>& next_chunk_hook)
+                          std::function<void()>& next_chunk_hook,
+                          std::function<void()>& destroy_hook)
         : chunk_(BytesPerChunk, 'a'), get_headers_hook_(get_headers_hook),
-          next_chunk_hook_(next_chunk_hook) {}
+          next_chunk_hook_(next_chunk_hook), destroy_hook_(destroy_hook) {}
+    ~StreamingAdminRequest() override { destroy_hook_(); }
     Http::Code start(Http::ResponseHeaderMap&) override {
       get_headers_hook_();
       return Http::Code::OK;
@@ -32,6 +36,7 @@ protected:
     uint64_t chunks_remaining_{NumChunks};
     std::function<void()>& get_headers_hook_;
     std::function<void()>& next_chunk_hook_;
+    std::function<void()> destroy_hook_;
   };
 
   AdminStreamingTest() : AdminRequestTestBase(Network::Address::IpVersion::v4) {
@@ -41,7 +46,8 @@ protected:
     admin.addStreamingHandler(
         std::string(StreamingEndpoint), "streaming api",
         [this](Server::AdminStream&) -> Server::Admin::RequestPtr {
-          return std::make_unique<StreamingAdminRequest>(get_headers_hook_, next_chunk_hook_);
+          return std::make_unique<StreamingAdminRequest>(get_headers_hook_, next_chunk_hook_,
+                                                         destroy_hook_);
         },
         true, false);
   }
@@ -145,6 +151,7 @@ protected:
   // handler.
   std::function<void()> get_headers_hook_ = []() {};
   std::function<void()> next_chunk_hook_ = []() {};
+  std::function<void()> destroy_hook_ = []() {};
 };
 
 TEST_F(AdminStreamingTest, RequestGetStatsAndQuit) {
@@ -367,6 +374,33 @@ TEST_F(AdminStreamingTest, TimeoutGettingResponse) {
   resume_.Notify();
   pause_point_.WaitForNotification();
   EXPECT_TRUE(quitAndWait());
+}
+
+// Termination runs on the main thread while the server is still alive, and releases the request
+// there so a response released afterwards no longer holds the request's stats.
+TEST_F(AdminStreamingTest, TerminateReleasesRequestOnMainThread) {
+  std::thread::id main_thread_id;
+  absl::Notification main_synced;
+  main_common_->dispatcherForTest().post([&main_thread_id, &main_synced]() {
+    main_thread_id = std::this_thread::get_id();
+    main_synced.Notify();
+  });
+  main_synced.WaitForNotification();
+
+  std::thread::id destroyed_thread_id;
+  absl::Notification request_destroyed;
+  destroy_hook_ = [&destroyed_thread_id, &request_destroyed]() {
+    destroyed_thread_id = std::this_thread::get_id();
+    request_destroyed.Notify();
+  };
+
+  AdminResponseSharedPtr response = streamingResponse();
+  waitForHeaders(response);
+  EXPECT_FALSE(request_destroyed.HasBeenNotified());
+  EXPECT_TRUE(quitAndWait());
+  EXPECT_TRUE(request_destroyed.HasBeenNotified());
+  EXPECT_EQ(main_thread_id, destroyed_thread_id);
+  response.reset();
 }
 
 } // namespace Envoy
