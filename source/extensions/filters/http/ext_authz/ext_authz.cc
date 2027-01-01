@@ -135,24 +135,25 @@ Http::Code zeroHttpCode() {
   return static_cast<Http::Code>(0);
 }
 
-absl::StatusOr<std::optional<Http::Utility::QueryParamsMulti>> modifyQueryParameters(
+// Returns the path with the modified query parameters, or nullopt if there is nothing to modify.
+absl::StatusOr<std::optional<std::string>> modifyQueryParameters(
     const Http::RequestHeaderMap& request_headers,
     const std::vector<std::pair<std::string, std::string>>& query_parameters_to_set,
     const std::vector<std::string>& query_parameters_to_remove, bool validate_mutations) {
   if (query_parameters_to_set.empty() && query_parameters_to_remove.empty()) {
-    return std::optional<Http::Utility::QueryParamsMulti>();
+    return std::optional<std::string>();
   }
 
-  if (request_headers.Path() == nullptr) {
+  const auto path = request_headers.Path();
+  if (path == nullptr) {
     if (validate_mutations) {
       return absl::InvalidArgumentError("Query parameter mutations on a path-less request.");
     }
-    return std::optional<Http::Utility::QueryParamsMulti>();
+    return std::optional<std::string>();
   }
 
   Http::Utility::QueryParamsMulti modified_query_parameters =
-      Http::Utility::QueryParamsMulti::parseQueryString(
-          request_headers.Path()->value().getStringView());
+      Http::Utility::QueryParamsMulti::parseQueryString(path->value().getStringView());
 
   for (const auto& [key, value] : query_parameters_to_set) {
     if (validate_mutations &&
@@ -167,7 +168,7 @@ absl::StatusOr<std::optional<Http::Utility::QueryParamsMulti>> modifyQueryParame
     modified_query_parameters.remove(key);
   }
 
-  return std::optional<Http::Utility::QueryParamsMulti>(std::move(modified_query_parameters));
+  return std::optional<std::string>(modified_query_parameters.replaceQueryString(path->value()));
 }
 
 } // namespace
@@ -1036,25 +1037,22 @@ void Filter::onComplete(Filters::Common::ExtAuthz::ResponsePtr&& response) {
                              response->response_headers_to_overwrite_if_exists.end()};
     }
 
-    auto status_or_query_parameters =
+    const auto status_or_new_path =
         modifyQueryParameters(*request_headers_, response->query_parameters_to_set,
                               response->query_parameters_to_remove, config_->validateMutations());
-    if (!status_or_query_parameters.ok()) {
+    if (!status_or_new_path.ok()) {
       ENVOY_STREAM_LOG(trace, "Rejected query parameter mutations: {}", *decoder_callbacks_,
-                       status_or_query_parameters.status().message());
+                       status_or_new_path.status().message());
       rejectResponse();
       updateEffect(Effect::InvalidMutationRejected);
       return;
     }
 
-    auto& modified_query_parameters = status_or_query_parameters.value();
-    if (modified_query_parameters.has_value()) {
-      const auto new_path =
-          modified_query_parameters->replaceQueryString(request_headers_->Path()->value());
+    if (const auto& new_path = status_or_new_path.value(); new_path.has_value()) {
       ENVOY_STREAM_LOG(
           trace, "ext_authz filter modified query parameter(s), using new path for request: {}",
-          *decoder_callbacks_, new_path);
-      request_headers_->setPath(new_path);
+          *decoder_callbacks_, *new_path);
+      request_headers_->setPath(*new_path);
       if (!headersWithinLimits(*request_headers_)) {
         stats_.request_header_limits_reached_.inc();
         updateEffect(Effect::MutationRejectedSizeLimitExceeded);

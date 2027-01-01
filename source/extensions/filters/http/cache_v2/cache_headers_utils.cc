@@ -234,7 +234,7 @@ std::ostream& operator<<(std::ostream& os, const ResponseCacheControl& response_
   return os << "{" << absl::StrJoin(fields, ", ") << "}";
 }
 
-SystemTime CacheHeadersUtils::httpTime(const Http::HeaderEntry* header_entry) {
+SystemTime CacheHeadersUtils::httpTime(Http::HeaderEntryOptConstRef header_entry) {
   if (!header_entry) {
     return {};
   }
@@ -285,15 +285,16 @@ Seconds CacheHeadersUtils::calculateAge(const Http::ResponseHeaderMap& response_
 
 void CacheHeadersUtils::injectValidationHeaders(
     Http::RequestHeaderMap& request_headers, const Http::ResponseHeaderMap& old_response_headers) {
-  const Http::HeaderEntry* etag_header = old_response_headers.getInline(CacheCustomHeaders::etag());
-  const Http::HeaderEntry* last_modified_header =
+  const auto etag_header = old_response_headers.getInline(CacheCustomHeaders::etag());
+  const auto last_modified_header =
       old_response_headers.getInline(CacheCustomHeaders::lastModified());
 
   if (etag_header) {
     absl::string_view etag = etag_header->value().getStringView();
     request_headers.setInline(CacheCustomHeaders::ifNoneMatch(), etag);
   }
-  if (DateUtil::timePointValid(CacheHeadersUtils::httpTime(last_modified_header))) {
+  if (last_modified_header != nullptr &&
+      DateUtil::timePointValid(CacheHeadersUtils::httpTime(last_modified_header))) {
     // Valid Last-Modified header exists.
     absl::string_view last_modified = last_modified_header->value().getStringView();
     request_headers.setInline(CacheCustomHeaders::ifModifiedSince(), last_modified);
@@ -316,8 +317,8 @@ bool CacheHeadersUtils::shouldUpdateCachedEntry(const Http::ResponseHeaderMap& n
   // and assuming a single cached response per key:
   // If the 304 response contains a strong validator (etag) that does not match the cached response,
   // the cached response should not be updated.
-  const Http::HeaderEntry* response_etag = new_headers.getInline(CacheCustomHeaders::etag());
-  const Http::HeaderEntry* cached_etag = old_headers.getInline(CacheCustomHeaders::etag());
+  const auto response_etag = new_headers.getInline(CacheCustomHeaders::etag());
+  const auto cached_etag = old_headers.getInline(CacheCustomHeaders::etag());
   return !response_etag || (cached_etag && cached_etag->value().getStringView() ==
                                                response_etag->value().getStringView());
 }

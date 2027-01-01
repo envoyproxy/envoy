@@ -24,7 +24,7 @@ namespace Http {
  */
 #define DEFINE_INLINE_HEADER_FUNCS(name)                                                           \
 public:                                                                                            \
-  const HeaderEntry* name() const override { return getInline(HeaderHandles::get().name); }        \
+  HeaderEntryOptConstRef name() const override { return getInline(HeaderHandles::get().name); }    \
   size_t remove##name() override { return removeInline(HeaderHandles::get().name); }               \
   absl::string_view get##name##Value() const override {                                            \
     return getInlineValue(HeaderHandles::get().name);                                              \
@@ -442,7 +442,7 @@ public:
   // the Handle type is different for each interface, which is why these functions live here vs.
   // inside HeaderMapImpl.
   using Handle = CustomInlineHeaderRegistry::Handle<Interface::header_map_type>;
-  const HeaderEntry* getInline(Handle handle) const override {
+  HeaderEntryOptConstRef getInline(Handle handle) const override {
     ASSERT(handle.it_->second < inlineHeadersSize());
     return constInlineHeaders()[handle.it_->second];
   }

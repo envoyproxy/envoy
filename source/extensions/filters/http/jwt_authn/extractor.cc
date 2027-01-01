@@ -110,7 +110,7 @@ public:
       : JwtLocationBase(token, issuer_checker), param_(param) {}
 
   void removeJwt(Http::RequestHeaderMap& headers) const override {
-    const Http::HeaderEntry* path_entry = headers.Path();
+    const auto path_entry = headers.Path();
     if (path_entry == nullptr) {
       return;
     }

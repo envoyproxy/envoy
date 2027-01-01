@@ -114,14 +114,15 @@ Http::FilterHeadersStatus FileServerFilter::decodeHeaders(RequestHeaderMap& head
                                        std::nullopt, "file_server_rejected_non_normalized_path");
     return Http::FilterHeadersStatus::StopIteration;
   }
-  if (!headers.Method()) {
+  const auto method = headers.Method();
+  if (method == nullptr) {
     decoder_callbacks_->sendLocalReply(Http::Code::BadRequest,
                                        CodeUtility::toString(Http::Code::BadRequest), nullptr,
                                        std::nullopt, "file_server_rejected_missing_method");
     return Http::FilterHeadersStatus::StopIteration;
   }
-  if (headers.Method()->value() != Http::Headers::get().MethodValues.Head &&
-      headers.Method()->value() != Http::Headers::get().MethodValues.Get) {
+  if (method->value() != Http::Headers::get().MethodValues.Head &&
+      method->value() != Http::Headers::get().MethodValues.Get) {
     decoder_callbacks_->sendLocalReply(Http::Code::MethodNotAllowed,
                                        CodeUtility::toString(Http::Code::MethodNotAllowed), nullptr,
                                        std::nullopt, "file_server_rejected_method");
@@ -135,7 +136,7 @@ Http::FilterHeadersStatus FileServerFilter::decodeHeaders(RequestHeaderMap& head
   }
   // Parse range header, if present, into start and end (otherwise or on error, 0,0)
   auto [start, end] = parseRangeHeader(headers);
-  is_head_ = headers.Method()->value() == Http::Headers::get().MethodValues.Head;
+  is_head_ = method->value() == Http::Headers::get().MethodValues.Head;
   file_streamer_.begin(*config, decoder_callbacks_->dispatcher(), start, end,
                        std::move(*file_path));
   return Http::FilterHeadersStatus::StopIteration;

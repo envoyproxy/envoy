@@ -592,7 +592,7 @@ TEST_P(HttpUpstreamRequestEncoderTest, RequestIdGeneratedWhenEnabled) {
 
   EXPECT_CALL(this->encoder_, encodeHeaders(_, false))
       .WillOnce([&](const Http::RequestHeaderMap& headers, bool) {
-        const auto* rid = headers.RequestId();
+        const auto rid = headers.RequestId();
         EXPECT_NE(rid, nullptr);
         if (rid != nullptr) {
           EXPECT_FALSE(rid->value().empty());
@@ -953,7 +953,7 @@ TEST_F(CombinedUpstreamTest, CombinedUpstreamGeneratesRequestIdWhenEnabled) {
   this->setup();
   auto* headers = this->upstream_->downstreamHeaders();
   ASSERT_NE(headers, nullptr);
-  const auto* rid = headers->RequestId();
+  const auto rid = headers->RequestId();
   EXPECT_NE(rid, nullptr);
   if (rid != nullptr) {
     EXPECT_FALSE(rid->value().empty());

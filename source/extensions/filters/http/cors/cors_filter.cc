@@ -93,7 +93,7 @@ Http::FilterHeadersStatus CorsFilter::decodeHeaders(Http::RequestHeaderMap& head
     return Http::FilterHeadersStatus::Continue;
   }
 
-  const Http::HeaderEntry* origin = headers.getInline(origin_handle.handle());
+  const auto origin = headers.getInline(origin_handle.handle());
   if (origin == nullptr || origin->value().empty()) {
     return Http::FilterHeadersStatus::Continue;
   }

@@ -92,14 +92,15 @@ void KeySources::Source::removeKey(Http::RequestHeaderMap& headers) const {
     headers.remove(header);
   } else if (query_source_) {
     // No :path means there is no query string to strip the key from (for example CONNECT requests).
-    if (headers.Path() == nullptr) {
+    const auto path = headers.Path();
+    if (path == nullptr) {
       return;
     }
     auto params =
         Http::Utility::QueryParamsMulti::parseAndDecodeQueryString(headers.getPathValue());
     absl::string_view key = absl::get<std::string>(source_);
     params.remove(key);
-    headers.setPath(params.replaceQueryString(headers.Path()->value()));
+    headers.setPath(params.replaceQueryString(path->value()));
   } else {
     Http::Utility::removeCookieValue(headers, absl::get<std::string>(source_));
   }

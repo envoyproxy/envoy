@@ -858,7 +858,7 @@ void JsonTranscoderFilter::doTrailers(Http::ResponseHeaderOrTrailerMap& headers_
 
   if (!is_trailers_only_response) {
     // Copy the grpc-message header if it exists.
-    const Http::HeaderEntry* grpc_message_header = headers_or_trailers.GrpcMessage();
+    const auto grpc_message_header = headers_or_trailers.GrpcMessage();
     if (grpc_message_header) {
       response_headers_->setGrpcMessage(grpc_message_header->value().getStringView());
     }

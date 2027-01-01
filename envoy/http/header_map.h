@@ -10,6 +10,7 @@
 #include <type_traits>
 #include <vector>
 
+#include "envoy/common/checked_optref.h"
 #include "envoy/common/optref.h"
 #include "envoy/common/pure.h"
 #include "envoy/common/union_string.h"
@@ -103,6 +104,9 @@ public:
 private:
   void value(const char*); // Do not allow auto conversion to std::string
 };
+
+// A header that may be missing. It has to be tested before use.
+using HeaderEntryOptConstRef = CheckedOptRef<const HeaderEntry>;
 
 /**
  * The following defines all default request headers that Envoy allows direct access to inside of
@@ -214,13 +218,15 @@ private:
  * The following functions are defined for each inline header above.
 
  * E.g., for path we have:
- * Path() -> returns the header entry if it exists or nullptr.
+ * Path() -> returns the header entry if it exists or nullptr. The result has to be tested before
+ * use, see CheckedOptRef.
+ * getPathValue() -> returns the header value, or an empty string if the header doesn't exist.
  * removePath() -> removes the header if it exists.
  * setPath(path_string) -> sets the header value to the string path_string by copying the data.
  *
  */
 #define DEFINE_INLINE_HEADER(name)                                                                 \
-  virtual const HeaderEntry* name() const PURE;                                                    \
+  virtual HeaderEntryOptConstRef name() const PURE;                                                \
   virtual size_t remove##name() PURE;                                                              \
   virtual absl::string_view get##name##Value() const PURE;                                         \
   virtual void set##name(absl::string_view value) PURE;
@@ -640,7 +646,7 @@ public:
   static constexpr CustomInlineHeaderRegistry::Type header_map_type = type;
   using Handle = CustomInlineHeaderRegistry::Handle<header_map_type>;
 
-  virtual const HeaderEntry* getInline(Handle handle) const PURE;
+  virtual HeaderEntryOptConstRef getInline(Handle handle) const PURE;
   virtual void appendInline(Handle handle, absl::string_view data,
                             absl::string_view delimiter) PURE;
   virtual void setReferenceInline(Handle, absl::string_view value) PURE;

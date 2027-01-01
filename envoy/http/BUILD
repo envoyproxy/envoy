@@ -176,6 +176,8 @@ envoy_cc_library(
     deps = [
         ":header_formatter_interface",
         ":lower_case_string",
+        "//envoy/common:checked_optref_lib",
+        "//envoy/common:optref_lib",
         "//envoy/common:union_string",
         "//envoy/stream_info:filter_state_interface",
         "//source/common/common:assert_lib",

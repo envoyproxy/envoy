@@ -48,6 +48,21 @@ _WINDOWS_FASTBUILD_BUILD = Label("//bazel:windows_fastbuild_build")
 _WINDOWS_OPT_BUILD = Label("//bazel:windows_opt_build")
 _WINDOWS_X86_64 = Label("//bazel:windows_x86_64")
 
+# Folders of this repository in which using an Envoy::CheckedOptRef, such as `headers.Path()`, without
+# testing it is an error. `--per_file_copt=<regex>@-Wno-consumed` turns it off for private code there.
+_CHECKED_OPTREF_PACKAGES = [
+    "source/extensions/filters/http",
+]
+
+def _checked_optref_copts(test):
+    if test or native.repo_name() != Label("//bazel").repo_name:
+        return []
+    package = native.package_name() + "/"
+    for checked in _CHECKED_OPTREF_PACKAGES:
+        if package.startswith(checked + "/"):
+            return ["-Wconsumed"]
+    return []
+
 # Compute the final copts based on various options.
 def envoy_copts(test = False):
     posix_options = [
@@ -114,7 +129,7 @@ def envoy_copts(test = False):
                    "-Wno-nullability-completeness",
                    "-Wrange-loop-analysis",
                    "-Wno-nullability-completeness",
-               ],
+               ] + _checked_optref_copts(test),
                _GCC_BUILD: [
                    "-Wno-maybe-uninitialized",
                    # Don't disable overloaded-virtual here; just fix it with `using` if it comes up,

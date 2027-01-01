@@ -222,7 +222,8 @@ void Mutations::mutateRequestHeaders(Http::RequestHeaderMap& headers,
   request_mutations_->evaluateHeaders(headers, context, stream_info);
   mutateRequestCookies(headers);
 
-  if (query_query_parameter_mutations_.empty() || headers.Path() == nullptr) {
+  const auto path = headers.Path();
+  if (query_query_parameter_mutations_.empty() || path == nullptr) {
     return;
   }
 
@@ -232,7 +233,7 @@ void Mutations::mutateRequestHeaders(Http::RequestHeaderMap& headers,
   for (const auto& mutation : query_query_parameter_mutations_) {
     mutation->mutateQueryParameter(params, context, stream_info);
   }
-  headers.setPath(params.replaceQueryString(headers.Path()->value()));
+  headers.setPath(params.replaceQueryString(path->value()));
 }
 
 void Mutations::mutateResponseHeaders(Http::ResponseHeaderMap& headers,

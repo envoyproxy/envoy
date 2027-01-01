@@ -165,7 +165,7 @@ ProtoApiScrubberFilter::decodeHeaders(Envoy::Http::RequestHeaderMap& headers, bo
 
   filter_config_.stats().total_requests_checked_.inc();
   is_valid_grpc_request_ = true;
-  absl::string_view path = headers.Path()->value().getStringView();
+  absl::string_view path = headers.getPathValue();
   if (absl::Status status = validateMethodName(path); !status.ok()) {
     filter_config_.stats().invalid_method_name_.inc();
     rejectRequest(static_cast<Envoy::Grpc::Status::GrpcStatus>(status.code()), status.message(),

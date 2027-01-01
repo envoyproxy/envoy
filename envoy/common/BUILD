@@ -35,6 +35,13 @@ envoy_basic_cc_library(
 )
 
 envoy_basic_cc_library(
+    name = "checked_optref_lib",
+    hdrs = [
+        "checked_optref.h",
+    ],
+)
+
+envoy_basic_cc_library(
     name = "optref_lib",
     hdrs = [
         "optref.h",

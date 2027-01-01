@@ -89,7 +89,7 @@ Envoy::Http::FilterHeadersStatus Filter::decodeHeaders(Envoy::Http::RequestHeade
   }
 
   // Grpc::Common::isGrpcRequestHeaders above already ensures the existence of ":path" header.
-  auto proto_path = grpcPathToProtoPath(headers.Path()->value().getStringView());
+  auto proto_path = grpcPathToProtoPath(headers.getPathValue());
   if (!proto_path.ok()) {
     ENVOY_STREAM_LOG(info, "failed to convert gRPC path to protobuf path: {}", *decoder_callbacks_,
                      proto_path.status().ToString());

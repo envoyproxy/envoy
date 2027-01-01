@@ -331,7 +331,8 @@ bool Common::parseBufferInstance(Buffer::InstancePtr&& buffer, Protobuf::Message
   return proto.ParseFromZeroCopyStream(&stream);
 }
 
-std::optional<Common::RequestNames> Common::resolveServiceAndMethod(const Http::HeaderEntry* path) {
+std::optional<Common::RequestNames>
+Common::resolveServiceAndMethod(Http::HeaderEntryOptConstRef path) {
   std::optional<RequestNames> request_names;
   if (path == nullptr) {
     return request_names;

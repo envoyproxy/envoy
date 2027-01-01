@@ -998,7 +998,7 @@ namespace Http {
  * All of the inline header functions that just pass through to the child header map.
  */
 #define DEFINE_TEST_INLINE_HEADER_FUNCS(name)                                                      \
-  const HeaderEntry* name() const override { return header_map_->name(); }                         \
+  HeaderEntryOptConstRef name() const override { return header_map_->name(); }                     \
   size_t remove##name() override {                                                                 \
     const size_t headers_removed = header_map_->remove##name();                                    \
     header_map_->verifyByteSizeInternalForTest();                                                  \
@@ -1179,7 +1179,7 @@ public:
   }
 
   using Handle = typename CustomInlineHeaderRegistry::Handle<Interface::header_map_type>;
-  const HeaderEntry* getInline(Handle handle) const override {
+  HeaderEntryOptConstRef getInline(Handle handle) const override {
     return header_map_->getInline(handle);
   }
   void appendInline(Handle handle, absl::string_view data, absl::string_view delimiter) override {
