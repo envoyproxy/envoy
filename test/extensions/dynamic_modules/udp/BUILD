@@ -52,12 +52,14 @@ envoy_extension_cc_test(
         "coverage": {"link": "linux_x64_small"},
     },
     deps = [
+        "//source/common/network:io_socket_error_lib",
         "//source/common/stats:isolated_store_lib",
         "//source/extensions/filters/udp/dynamic_modules:filter_lib",
         "//test/extensions/dynamic_modules:util",
         "//test/mocks/network:network_mocks",
         "//test/mocks/server:overload_manager_mocks",
         "//test/test_common:status_utility_lib",
+        "//test/test_common:test_runtime_lib",
         "//test/test_common:utility_lib",
     ],
 )
