@@ -407,9 +407,9 @@ re:
   for_each_n: for_each_n\(
   histogram_si_suffix: (?<=HISTOGRAM\()[a-zA-Z0-9_]+_(b|kb|mb|ns|us|ms|s)(?=,)
   line_number: ^(\d+)[a|c|d]?\d*(?:,\d+[a|c|d]?\d*)?$
-  # The luaL_check*()/luaL_opt*() argument readers raise the Lua error themselves. See the
-  # lua_raising_arg_read path list below for why that is banned.
-  lua_raising_arg_read: \bluaL_(check(any|int|integer|number|string|lstring|type)|opt(int|integer|number|string|lstring))\s*\(
+  # The luaL_check*()/luaL_opt*() helpers raise the Lua error themselves. See the
+  # lua_raising_arg_read path list above for why that is banned.
+  lua_raising_arg_read: \bluaL_(check(any|option|stack|type|udata)|(check|opt)(int(eger)?|long|number|l?string))\s*\(
   mangled_protobuf_name: envoy::[a-z0-9_:]+::[A-Z][a-z]\w*_\w*_[A-Z]{2}
   maintainers: .*github.com.(.*)\)\)
   old_mock_method: MOCK_METHOD\d

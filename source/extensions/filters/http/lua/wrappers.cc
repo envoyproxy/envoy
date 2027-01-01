@@ -1,5 +1,7 @@
 #include "source/extensions/filters/http/lua/wrappers.h"
 
+#include <cmath>
+
 #include "envoy/registry/registry.h"
 
 #include "source/common/common/logger.h"
@@ -52,7 +54,8 @@ absl::StatusOr<int> HeaderMapWrapper::luaAdd(lua_State* state) {
   const absl::StatusOr<absl::string_view> value =
       Filters::Common::Lua::checkStringOrError(state, 3, "add");
   RETURN_IF_NOT_OK_REF(value.status());
-  headers_.addCopy(Envoy::Http::LowerCaseString(*key), *value);
+  headers_.addCopy(Envoy::Http::LowerCaseString(Filters::Common::Lua::truncateAtNul(*key)),
+                   Filters::Common::Lua::truncateAtNul(*value));
   return 0;
 }
 
@@ -61,8 +64,8 @@ absl::StatusOr<int> HeaderMapWrapper::luaGet(lua_State* state) {
       Filters::Common::Lua::checkStringOrError(state, 2, "get");
   RETURN_IF_NOT_OK_REF(key.status());
   const Envoy::Http::HeaderUtility::GetAllOfHeaderAsStringResult value =
-      Envoy::Http::HeaderUtility::getAllOfHeaderAsString(headers_,
-                                                         Envoy::Http::LowerCaseString(*key));
+      Envoy::Http::HeaderUtility::getAllOfHeaderAsString(
+          headers_, Envoy::Http::LowerCaseString(Filters::Common::Lua::truncateAtNul(*key)));
   if (value.result().has_value()) {
     lua_pushlstring(state, value.result().value().data(), value.result().value().size());
     return 1;
@@ -78,11 +81,13 @@ absl::StatusOr<int> HeaderMapWrapper::luaGetAtIndex(lua_State* state) {
   const absl::StatusOr<lua_Number> index_arg =
       Filters::Common::Lua::checkNumberOrError(state, 3, "getAtIndex");
   RETURN_IF_NOT_OK_REF(index_arg.status());
-  const int index = static_cast<int>(*index_arg);
   const Envoy::Http::HeaderMap::GetResult header_value =
-      headers_.get(Envoy::Http::LowerCaseString(*key));
-  if (index >= 0 && header_value.size() > static_cast<uint64_t>(index)) {
-    absl::string_view value = header_value[index]->value().getStringView();
+      headers_.get(Envoy::Http::LowerCaseString(Filters::Common::Lua::truncateAtNul(*key)));
+  // Range-check the index as a number before converting it, so that NaN, infinities and values
+  // that do not fit in an integer are out of range rather than undefined. NaN fails both checks.
+  const lua_Number index = std::trunc(*index_arg);
+  if (index >= 0 && index < static_cast<lua_Number>(header_value.size())) {
+    absl::string_view value = header_value[static_cast<size_t>(index)]->value().getStringView();
     lua_pushlstring(state, value.data(), value.size());
     return 1;
   }
@@ -94,7 +99,7 @@ absl::StatusOr<int> HeaderMapWrapper::luaGetNumValues(lua_State* state) {
       Filters::Common::Lua::checkStringOrError(state, 2, "getNumValues");
   RETURN_IF_NOT_OK_REF(key.status());
   const Envoy::Http::HeaderMap::GetResult header_value =
-      headers_.get(Envoy::Http::LowerCaseString(*key));
+      headers_.get(Envoy::Http::LowerCaseString(Filters::Common::Lua::truncateAtNul(*key)));
   lua_pushnumber(state, header_value.size());
   return 1;
 }
@@ -126,9 +131,9 @@ absl::StatusOr<int> HeaderMapWrapper::luaReplace(lua_State* state) {
   const absl::StatusOr<absl::string_view> value =
       Filters::Common::Lua::checkStringOrError(state, 3, "replace");
   RETURN_IF_NOT_OK_REF(value.status());
-  const Envoy::Http::LowerCaseString lower_key(*key);
+  const Envoy::Http::LowerCaseString lower_key(Filters::Common::Lua::truncateAtNul(*key));
 
-  headers_.setCopy(lower_key, *value);
+  headers_.setCopy(lower_key, Filters::Common::Lua::truncateAtNul(*value));
 
   return 0;
 }
@@ -139,7 +144,7 @@ absl::StatusOr<int> HeaderMapWrapper::luaRemove(lua_State* state) {
   const absl::StatusOr<absl::string_view> key =
       Filters::Common::Lua::checkStringOrError(state, 2, "remove");
   RETURN_IF_NOT_OK_REF(key.status());
-  headers_.remove(Envoy::Http::LowerCaseString(*key));
+  headers_.remove(Envoy::Http::LowerCaseString(Filters::Common::Lua::truncateAtNul(*key)));
   return 0;
 }
 

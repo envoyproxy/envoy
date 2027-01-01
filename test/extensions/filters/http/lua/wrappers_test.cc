@@ -140,6 +140,65 @@ TEST_F(LuaHeaderMapWrapperTest, GetAtIndex) {
   wrapper.reset();
 }
 
+TEST_F(LuaHeaderMapWrapperTest, GetAtIndexOutOfRange) {
+  const std::string SCRIPT{R"EOF(
+        function callMe(object)
+          for _, index in ipairs({0/0, 1/0, -1/0, 1e20, -1e20, 2}) do
+            if object:getAtIndex("x-test", index) == nil then
+              testPrint("nil_value")
+            end
+          end
+          -- The fractional part is dropped, as the old integer conversion did.
+          testPrint(object:getAtIndex("x-test", 1.5))
+          testPrint(object:getAtIndex("x-test", -0.5))
+        end
+      )EOF"};
+
+  InSequence s;
+  setup(SCRIPT);
+
+  Http::TestRequestHeaderMapImpl headers{{"x-test", "foo"}, {"x-test", "bar"}};
+  auto wrapper = createWrapperRef(headers, []() { return true; });
+  EXPECT_CALL(printer_, testPrint("nil_value")).Times(6);
+  EXPECT_CALL(printer_, testPrint("bar"));
+  EXPECT_CALL(printer_, testPrint("foo"));
+  EXPECT_OK(start("callMe"));
+  wrapper.reset();
+}
+
+TEST_F(LuaHeaderMapWrapperTest, HeaderNamesAndValuesTruncatedAtNul) {
+  const std::string SCRIPT{R"EOF(
+      function callMe(object)
+        object:add("x-key\0junk", "value\0junk")
+        testPrint(object:get("x-key\0other"))
+        testPrint(object:getNumValues("x-key\0other"))
+        testPrint(object:getAtIndex("x-key\0other", 0))
+
+        object:replace("x-key\0junk", "replaced\0junk")
+        testPrint(object:get("x-key"))
+
+        object:remove("x-key\0junk")
+        if object:get("x-key") == nil then
+          testPrint("removed")
+        end
+      end
+    )EOF"};
+
+  InSequence s;
+  setup(SCRIPT);
+
+  Http::TestRequestHeaderMapImpl headers;
+  auto wrapper = createWrapperRef(headers, []() { return true; });
+  EXPECT_CALL(printer_, testPrint("value"));
+  EXPECT_CALL(printer_, testPrint("1"));
+  EXPECT_CALL(printer_, testPrint("value"));
+  EXPECT_CALL(printer_, testPrint("replaced"));
+  EXPECT_CALL(printer_, testPrint("removed"));
+  EXPECT_OK(start("callMe"));
+  EXPECT_FALSE(headers.has("x-key"));
+  wrapper.reset();
+}
+
 // Test modifiable methods.
 TEST_F(LuaHeaderMapWrapperTest, ModifiableMethods) {
   const std::string SCRIPT{R"EOF(
