@@ -25,17 +25,6 @@ namespace Extensions {
 namespace NetworkFilters {
 namespace MongoProxy {
 
-class DynamicMetadataKeys {
-public:
-  const std::string OperationInsert{"insert"};
-  const std::string OperationQuery{"query"};
-  // TODO: Parse out the delete/update operation from the commands
-  const std::string OperationUpdate{"update"};
-  const std::string OperationDelete{"delete"};
-};
-
-using DynamicMetadataKeysSingleton = ConstSingleton<DynamicMetadataKeys>;
-
 AccessLog::AccessLog(const std::string& file_name, Envoy::AccessLog::AccessLogManager& log_manager,
                      TimeSource& time_source)
     : time_source_(time_source) {
@@ -80,7 +69,7 @@ ProxyFilter::ProxyFilter(Runtime::Loader& runtime, AccessLogSharedPtr access_log
 
 ProxyFilter::~ProxyFilter() { ASSERT(!delay_timer_); }
 
-void ProxyFilter::setDynamicMetadata(std::string operation, std::string resource) {
+void ProxyFilter::setDynamicMetadata(const Operations& operations) {
   Protobuf::Struct metadata(
       (*read_callbacks_->connection()
             .streamInfo()
@@ -88,8 +77,9 @@ void ProxyFilter::setDynamicMetadata(std::string operation, std::string resource
             .mutable_filter_metadata())[NetworkFilterNames::get().MongoProxy]);
   auto& fields = *metadata.mutable_fields();
   // TODO(rshriram): reverse the resource string (table.db)
-  auto& operations = *fields[resource].mutable_list_value();
-  operations.add_values()->set_string_value(operation);
+  for (const auto& [resource, operation] : operations) {
+    fields[resource].mutable_list_value()->add_values()->set_string_value(operation);
+  }
 
   read_callbacks_->connection().streamInfo().setDynamicMetadata(
       NetworkFilterNames::get().MongoProxy, metadata);
@@ -107,8 +97,8 @@ void ProxyFilter::decodeInsert(InsertMessagePtr&& message) {
   tryInjectDelay();
 
   if (emit_dynamic_metadata_) {
-    setDynamicMetadata(DynamicMetadataKeysSingleton::get().OperationInsert,
-                       message->fullCollectionName());
+    setDynamicMetadata(
+        {{message->fullCollectionName(), DynamicMetadataKeysSingleton::get().OperationInsert}});
   }
 
   stats_.op_insert_.inc();
@@ -128,8 +118,8 @@ void ProxyFilter::decodeQuery(QueryMessagePtr&& message) {
   tryInjectDelay();
 
   if (emit_dynamic_metadata_) {
-    setDynamicMetadata(DynamicMetadataKeysSingleton::get().OperationQuery,
-                       message->fullCollectionName());
+    setDynamicMetadata(
+        {{message->fullCollectionName(), DynamicMetadataKeysSingleton::get().OperationQuery}});
   }
 
   stats_.op_query_.inc();
@@ -321,6 +311,22 @@ void ProxyFilter::decodeCommandReply(CommandReplyMessagePtr&& message) {
   stats_.op_command_reply_.inc();
   logMessage(*message, true);
   ENVOY_LOG(debug, "decoded COMMANDREPLY: {}", message->toString(true));
+}
+
+void ProxyFilter::decodeMsg(MsgMessagePtr&& message) {
+  const MsgMessageInfo info(*message);
+  if (info.isCommand()) {
+    tryInjectDelay();
+
+    if (emit_dynamic_metadata_) {
+      setDynamicMetadata(info.operations());
+    }
+  }
+
+  stats_.op_msg_.inc();
+  // As with the other messages, only summarize the replies.
+  logMessage(*message, info.isCommand());
+  ENVOY_LOG(debug, "decoded MSG: {}", message->toString(true));
 }
 
 bool ProxyFilter::shouldDrainClose() {

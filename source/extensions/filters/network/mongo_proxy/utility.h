@@ -1,13 +1,31 @@
 #pragma once
 
+#include <set>
 #include <string>
+#include <utility>
 
+#include "source/common/singleton/const_singleton.h"
 #include "source/extensions/filters/network/mongo_proxy/codec.h"
 
 namespace Envoy {
 namespace Extensions {
 namespace NetworkFilters {
 namespace MongoProxy {
+
+class DynamicMetadataKeys {
+public:
+  const std::string OperationInsert{"insert"};
+  const std::string OperationQuery{"query"};
+  const std::string OperationUpdate{"update"};
+  const std::string OperationDelete{"delete"};
+};
+
+using DynamicMetadataKeysSingleton = ConstSingleton<DynamicMetadataKeys>;
+
+/**
+ * Pairs of a resource ("db.collection") and an operation on it. @see DynamicMetadataKeys.
+ */
+using Operations = std::set<std::pair<std::string, std::string>>;
 
 /**
  * Parses a query into information that can be used for stat gathering.
@@ -68,6 +86,32 @@ private:
   int32_t max_time_{0};
   QueryType type_{QueryType::ScatterGet};
   std::string command_;
+};
+
+/**
+ * Parses the command of an OP_MSG message into the operations it performs.
+ */
+class MsgMessageInfo {
+public:
+  MsgMessageInfo(const MsgMessage& message);
+
+  /**
+   * @return true if the message is a command, false if it is a reply.
+   */
+  bool isCommand() const { return is_command_; }
+
+  /**
+   * @return the operations of the command. If the command does not access the documents of a
+   *         collection, this is a query of "db.$cmd", which is the collection that OP_QUERY uses to
+   *         send a command.
+   */
+  const Operations& operations() const { return operations_; }
+
+private:
+  void parseBulkWrite(const MsgMessage& message);
+
+  bool is_command_{};
+  Operations operations_;
 };
 
 } // namespace MongoProxy

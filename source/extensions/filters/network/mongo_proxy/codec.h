@@ -23,7 +23,6 @@ class Message {
 public:
   enum class OpCode {
     Reply = 1,
-    Msg = 1000,
     Update = 2001,
     Insert = 2002,
     Query = 2004,
@@ -31,7 +30,8 @@ public:
     Delete = 2006,
     KillCursors = 2007,
     Command = 2010,
-    CommandReply = 2011
+    CommandReply = 2011,
+    Msg = 2013
   };
 
   virtual ~Message() = default;
@@ -188,6 +188,40 @@ public:
 using CommandReplyMessagePtr = std::unique_ptr<CommandReplyMessage>;
 
 /**
+ * Mongo OP_MSG message. It carries both the commands and their replies.
+ */
+class MsgMessage : public virtual Message {
+public:
+  struct Flags {
+    // clang-format off
+    static constexpr uint32_t ChecksumPresent = 0x1 << 0;
+    static constexpr uint32_t MoreToCome      = 0x1 << 1;
+    static constexpr uint32_t ExhaustAllowed  = 0x1 << 16;
+    // clang-format on
+  };
+
+  /**
+   * A section of kind 1. It is an array of the command that is sent outside of the body, for
+   * example the "documents" of an insert command.
+   */
+  struct DocumentSequence {
+    std::string identifier_;
+    std::list<Bson::DocumentSharedPtr> documents_;
+  };
+
+  virtual bool operator==(const MsgMessage& rhs) const PURE;
+
+  virtual uint32_t flags() const PURE;
+  virtual void flags(uint32_t flags) PURE;
+  virtual const Bson::Document* body() const PURE;
+  virtual void body(Bson::DocumentSharedPtr&& body) PURE;
+  virtual const std::list<DocumentSequence>& documentSequences() const PURE;
+  virtual std::list<DocumentSequence>& documentSequences() PURE;
+};
+
+using MsgMessagePtr = std::unique_ptr<MsgMessage>;
+
+/**
  * General callbacks for dispatching decoded mongo messages to a sink.
  */
 class DecoderCallbacks {
@@ -201,6 +235,7 @@ public:
   virtual void decodeReply(ReplyMessagePtr&& message) PURE;
   virtual void decodeCommand(CommandMessagePtr&& message) PURE;
   virtual void decodeCommandReply(CommandReplyMessagePtr&& message) PURE;
+  virtual void decodeMsg(MsgMessagePtr&& message) PURE;
 };
 
 /**
@@ -229,6 +264,7 @@ public:
   virtual void encodeReply(const ReplyMessage& message) PURE;
   virtual void encodeCommand(const CommandMessage& message) PURE;
   virtual void encodeCommandReply(const CommandReplyMessage& message) PURE;
+  virtual void encodeMsg(const MsgMessage& message) PURE;
 };
 
 } // namespace MongoProxy

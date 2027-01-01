@@ -33,6 +33,7 @@ following statistics:
   op_get_more, Counter, Number of OP_GET_MORE messages
   op_insert, Counter, Number of OP_INSERT messages
   op_kill_cursors, Counter, Number of OP_KILL_CURSORS messages
+  op_msg, Counter, Number of OP_MSG messages
   op_query, Counter, Number of OP_QUERY messages
   op_query_tailable_cursor, Counter, Number of OP_QUERY with tailable cursor flag set
   op_query_no_cursor_timeout, Counter, Number of OP_QUERY with no cursor timeout flag set
@@ -49,6 +50,9 @@ following statistics:
   cx_destroy_local_with_active_rq, Counter, Connections destroyed locally with an active query
   cx_destroy_remote_with_active_rq, Counter, Connections destroyed remotely with an active query
   cx_drain_close, Counter, Connections gracefully closed on reply boundaries during server drain
+
+The clients of MongoDB 3.6 and later send their commands as OP_MSG messages. For these, only *op_msg*
+is counted. All statistics of queries and commands below are limited to OP_QUERY messages.
 
 Scatter gets
 ^^^^^^^^^^^^
@@ -197,3 +201,26 @@ a list of operations performed on the collection.
 
   key, string, The resource name in *db.collection* format.
   value, array, A list of strings representing the operations executed on the resource (insert/update/query/delete).
+
+The operations of the commands in OP_MSG messages are:
+
+.. csv-table::
+  :header: Command, Operations
+  :widths: 2, 1
+
+  "find, getMore, aggregate, count, distinct, mapReduce", query
+  insert, insert
+  update, update
+  delete, delete
+  findAndModify, "query, and either update or delete"
+  bulkWrite, "insert, update and delete, on the collection of each write"
+
+Any other command is a query of the resource *db.$cmd*, like all commands in OP_QUERY messages.
+
+.. note::
+
+  The resource is the collection that the command names. Other collections that an aggregation
+  uses in its pipeline, for example in the stages *$lookup* and *$out*, are not included.
+
+  The filter does not decode compressed messages. The first one ends the decoding of the connection
+  and is counted in *decoding_error*.

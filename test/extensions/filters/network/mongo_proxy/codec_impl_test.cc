@@ -7,10 +7,13 @@
 
 #include "test/test_common/printers.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
+#include "test/test_common/utility.h"
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using testing::_;
 using testing::Eq;
 using testing::NiceMock;
 using testing::Pointee;
@@ -31,6 +34,7 @@ public:
   void decodeCommandReply(CommandReplyMessagePtr&& message) override {
     decodeCommandReply_(message);
   }
+  void decodeMsg(MsgMessagePtr&& message) override { decodeMsg_(message); }
 
   MOCK_METHOD(void, decodeGetMore_, (GetMoreMessagePtr & message));
   MOCK_METHOD(void, decodeInsert_, (InsertMessagePtr & message));
@@ -39,6 +43,7 @@ public:
   MOCK_METHOD(void, decodeReply_, (ReplyMessagePtr & message));
   MOCK_METHOD(void, decodeCommand_, (CommandMessagePtr & message));
   MOCK_METHOD(void, decodeCommandReply_, (CommandReplyMessagePtr & message));
+  MOCK_METHOD(void, decodeMsg_, (MsgMessagePtr & message));
 };
 
 class MongoCodecImplTest : public testing::Test {
@@ -47,6 +52,16 @@ public:
   EncoderImpl encoder_{output_};
   NiceMock<TestDecoderCallbacks> callbacks_;
   DecoderImpl decoder_{callbacks_, 100};
+
+  // Add an OP_MSG message with the flags and the raw sections to the output.
+  void addMsg(uint32_t flags, const std::string& sections) {
+    Bson::BufferHelper::writeInt32(output_, 20 + sections.size());
+    Bson::BufferHelper::writeInt32(output_, 1);
+    Bson::BufferHelper::writeInt32(output_, 0);
+    Bson::BufferHelper::writeInt32(output_, 2013);
+    Bson::BufferHelper::writeInt32(output_, flags);
+    output_.add(sections);
+  }
 };
 
 TEST_F(MongoCodecImplTest, QueryEqual) {
@@ -442,6 +457,142 @@ TEST_F(MongoCodecImplTest, CommandReply) {
   encoder_.encodeCommandReply(commandReply);
   EXPECT_CALL(callbacks_, decodeCommandReply_(Pointee(Eq(commandReply))));
   decoder_.onData(output_);
+}
+
+TEST_F(MongoCodecImplTest, MsgEqual) {
+  {
+    MsgMessageImpl m1(0, 0);
+    MsgMessageImpl m2(1, 1);
+    EXPECT_FALSE(m1 == m2);
+  }
+
+  {
+    MsgMessageImpl m1(0, 0);
+    m1.body(Bson::DocumentImpl::create()->addString("hello", "world"));
+    MsgMessageImpl m2(0, 0);
+    EXPECT_FALSE(m1 == m2);
+    m2.body(Bson::DocumentImpl::create()->addString("world", "hello"));
+    EXPECT_FALSE(m1 == m2);
+  }
+
+  {
+    MsgMessageImpl m1(0, 0);
+    m1.documentSequences().push_back({"documents", {Bson::DocumentImpl::create()}});
+    MsgMessageImpl m2(0, 0);
+    EXPECT_FALSE(m1 == m2);
+    m2.documentSequences().push_back({"updates", {Bson::DocumentImpl::create()}});
+    EXPECT_FALSE(m1 == m2);
+    m2.documentSequences().front() = {"documents", {}};
+    EXPECT_FALSE(m1 == m2);
+    m2.documentSequences().front() = {"documents",
+                                      {Bson::DocumentImpl::create()->addInt32("a", 1)}};
+    EXPECT_FALSE(m1 == m2);
+    m2.documentSequences().front() = {"documents", {Bson::DocumentImpl::create()}};
+    EXPECT_TRUE(m1 == m2);
+  }
+}
+
+TEST_F(MongoCodecImplTest, Msg) {
+  MsgMessageImpl insert(15, 0);
+  insert.flags(MsgMessage::Flags::MoreToCome);
+  insert.body(Bson::DocumentImpl::create()->addString("insert", "test")->addString("$db", "db"));
+  insert.documentSequences().push_back({"documents",
+                                        {Bson::DocumentImpl::create()->addInt32("a", 1),
+                                         Bson::DocumentImpl::create()->addInt32("a", 2)}});
+  insert.documentSequences().push_back({"em\"pty", {}});
+
+  // The checksum at the end is not a part of the next message.
+  MsgMessageImpl reply(16, 15);
+  reply.flags(MsgMessage::Flags::ChecksumPresent);
+  reply.body(Bson::DocumentImpl::create()->addDouble("ok", 1.0));
+
+  for (const bool full : {true, false}) {
+    EXPECT_OK(Json::Factory::loadFromString(insert.toString(full)).status());
+    EXPECT_OK(Json::Factory::loadFromString(reply.toString(full)).status());
+  }
+
+  encoder_.encodeMsg(insert);
+  encoder_.encodeMsg(reply);
+  encoder_.encodeMsg(insert);
+  EXPECT_CALL(callbacks_, decodeMsg_(Pointee(Eq(insert)))).Times(2);
+  EXPECT_CALL(callbacks_, decodeMsg_(Pointee(Eq(reply))));
+  decoder_.onData(output_);
+  EXPECT_EQ(0, output_.length());
+}
+
+// The sections may be in any order.
+TEST_F(MongoCodecImplTest, MsgBodyAfterSequence) {
+  MsgMessageImpl message(1, 0);
+  message.body(Bson::DocumentImpl::create());
+  message.documentSequences().push_back({"a", {Bson::DocumentImpl::create()}});
+
+  addMsg(0, std::string("\x1\xb\0\0\0a\0\x5\0\0\0\0", 12) + std::string("\0\x5\0\0\0\0", 6));
+  EXPECT_CALL(callbacks_, decodeMsg_(Pointee(Eq(message))));
+  decoder_.onData(output_);
+}
+
+TEST_F(MongoCodecImplTest, MsgPartial) {
+  MsgMessageImpl message(1, 0);
+  message.body(Bson::DocumentImpl::create()->addString("ping", "test"));
+  encoder_.encodeMsg(message);
+
+  Buffer::OwnedImpl data;
+  data.move(output_, output_.length() - 1);
+  EXPECT_CALL(callbacks_, decodeMsg_(_)).Times(0);
+  decoder_.onData(data);
+
+  data.move(output_);
+  EXPECT_CALL(callbacks_, decodeMsg_(Pointee(Eq(message))));
+  decoder_.onData(data);
+}
+
+TEST_F(MongoCodecImplTest, InvalidMsg) {
+  const std::string body("\0\x5\0\0\0\0", 6);
+  const std::vector<std::pair<uint32_t, std::string>> test_cases = {
+      // No body.
+      {0, ""},
+      {0, std::string("\x1\x6\0\0\0\0", 6)},
+      // No checksum.
+      {MsgMessage::Flags::ChecksumPresent, ""},
+      // The checksum is a part of the section.
+      {MsgMessage::Flags::ChecksumPresent, body},
+      // Two bodies.
+      {0, body + body},
+      // Unknown kind.
+      {0, body + std::string("\x2\x4\0\0\0", 5)},
+      // Truncated length of a section.
+      {0, body + std::string("\x1\x4\0", 3)},
+      // The length of a section is too small, negative, and too large.
+      {0, body + std::string("\x1\x3\0\0\0", 5)},
+      {0, body + std::string("\x1\xff\xff\xff\xff", 5)},
+      {0, body + std::string("\x1\x7\0\0\0a\0", 7).substr(0, 6)},
+      // The identifier does not end in the section.
+      {0, body + std::string("\x1\x5\0\0\0a", 6)},
+      // The document does not end in the section.
+      {0, body + std::string("\x1\xa\0\0\0a\0\x5\0\0\0", 11)},
+  };
+
+  for (const auto& [flags, sections] : test_cases) {
+    addMsg(flags, sections);
+    // The data of the next message must not be used.
+    addMsg(0, body);
+    EXPECT_CALL(callbacks_, decodeMsg_(_)).Times(0);
+    EXPECT_THROW(decoder_.onData(output_), EnvoyException);
+    output_.drain(output_.length());
+  }
+
+  EXPECT_THROW(encoder_.encodeMsg(MsgMessageImpl(1, 0)), EnvoyException);
+}
+
+TEST_F(MongoCodecImplTest, MsgDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.mongo_proxy_decode_op_msg", "false"}});
+
+  MsgMessageImpl message(1, 0);
+  message.body(Bson::DocumentImpl::create());
+  encoder_.encodeMsg(message);
+  EXPECT_CALL(callbacks_, decodeMsg_(_)).Times(0);
+  EXPECT_THROW_WITH_MESSAGE(decoder_.onData(output_), EnvoyException, "invalid mongo op 2013");
 }
 
 } // namespace MongoProxy
