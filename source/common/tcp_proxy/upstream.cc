@@ -292,7 +292,17 @@ void HttpUpstream::resetEncoder(Network::ConnectionEvent event, bool inform_down
   }
   request_encoder_->getStream().removeCallbacks(*this);
   if (!write_half_closed_ || !read_half_closed_) {
-    request_encoder_->getStream().resetStream(Http::StreamResetReason::LocalReset);
+    // If the request side already encoded end_stream and only the response side is still open,
+    // the tunnel is being torn down after a clean downstream close, not aborted. Reset with
+    // NO_ERROR so the peer does not report a transport error. Client codec sessions otherwise
+    // always encode a local reset as INTERNAL_ERROR (see reasonToReset).
+    const bool no_error_reset =
+        write_half_closed_ && !read_half_closed_ &&
+        Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.tcp_tunnel_client_no_error_reset_after_end_stream");
+    request_encoder_->getStream().resetStream(no_error_reset
+                                                  ? Http::StreamResetReason::LocalResetNoError
+                                                  : Http::StreamResetReason::LocalReset);
   }
   request_encoder_ = nullptr;
   // If we did not receive a valid CONNECT response yet we treat this as a pool

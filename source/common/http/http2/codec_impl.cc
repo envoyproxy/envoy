@@ -184,6 +184,7 @@ int reasonToReset(StreamResetReason reason, bool response_end_stream_sent) {
   case StreamResetReason::ConnectError:
     return OGHTTP2_CONNECT_ERROR;
   case StreamResetReason::RemoteResetNoError:
+  case StreamResetReason::LocalResetNoError:
     return OGHTTP2_NO_ERROR;
   case StreamResetReason::ProtocolError:
     return OGHTTP2_PROTOCOL_ERROR;
