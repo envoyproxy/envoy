@@ -51,6 +51,7 @@
 #include "source/common/network/utility.h"
 #include "source/common/router/config_impl.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/stats/prefix_utility.h"
 #include "source/common/stats/timespan_impl.h"
 #include "source/common/stream_info/utility.h"
 
@@ -268,6 +269,14 @@ const ResponseHeaderMap& ConnectionManagerImpl::continueHeader() {
 void ConnectionManagerImpl::initializeReadFilterCallbacks(Network::ReadFilterCallbacks& callbacks) {
   read_callbacks_ = &callbacks;
   dispatcher_ = &callbacks.connection().dispatcher();
+  if (config_->emitPerWorkerStats() && dispatcher_->workerId().has_value()) {
+    const auto prefix =
+        Stats::workerStatPrefix(stats_.scope_.symbolTable(), {}, dispatcher_->name());
+    Stats::LiteScopeHelper helper(stats_.scope_, prefix.baseName(), prefix.tags(), prefix.name());
+    Stats::StatNameManagedStorage request_counter_name("downstream_rq_total",
+                                                       stats_.scope_.symbolTable());
+    per_worker_request_counter_ = helper.counterFromStatName(request_counter_name.statName());
+  }
   if (max_requests_during_dispatch_ != UINT32_MAX) {
     deferred_request_processing_callback_ =
         dispatcher_->createSchedulableCallback([this]() -> void { onDeferredRequestProcessing(); });
@@ -1187,6 +1196,9 @@ ConnectionManagerImpl::ActiveStream::ActiveStream(ConnectionManagerImpl& connect
                                connection_manager_.read_callbacks_->connection().dispatcher());
 
   connection_manager_.stats_.named_.downstream_rq_total_.inc();
+  if (connection_manager_.per_worker_request_counter_) {
+    connection_manager_.per_worker_request_counter_->inc();
+  }
   connection_manager_.stats_.named_.downstream_rq_active_.inc();
   if (connection_manager_.codec_->protocol() == Protocol::Http2) {
     connection_manager_.stats_.named_.downstream_rq_http2_total_.inc();

@@ -90,6 +90,24 @@ the following statistics:
    ``downstream_cx_total``, Counter, Total connections
    ``downstream_rq_total``, Counter, Total requests
 
+.. _config_http_conn_man_stats_per_worker:
+
+Per worker statistics
+---------------------
+
+When :ref:`emit_per_worker_stats
+<envoy_v3_api_field_extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.emit_per_worker_stats>`
+is enabled, the connection manager also emits statistics rooted at
+``http.<stat_prefix>.worker_<id>.``. These statistics include the ``envoy.worker_id`` tag and
+are created only for workers that handle a connection for the connection manager. They are disabled
+by default to avoid additional statistics memory usage and exported time series.
+
+.. csv-table::
+   :header: Name, Type, Description
+   :widths: 1, 1, 2
+
+   ``downstream_rq_total``, Counter, Total requests started on this worker. Incremented when a stream is created even if it is reset before completion.
+
 .. _config_http_conn_man_stats_per_listener:
 
 Per listener statistics
