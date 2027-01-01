@@ -82,9 +82,10 @@ public:
    * across main-thread callbacks or with no stats lock held, capture them in a
    * `Stats::StatSnapshot` or `Stats::StoreSnapshot`.
    *
-   * Implementations must pass only stats that they, or their scopes, hold a
-   * counted reference to until f_stat returns, as f_stat may take another
-   * reference; see `Stats::StatSnapshot`.
+   * f_stat may take another counted reference to a stat, as
+   * `Stats::StatSnapshot` does. Implementations must therefore pass only stats
+   * that already have a counted reference, whoever holds it, and must prevent
+   * the last one from being dropped until f_stat returns.
    *
    * @param f_size functor that is provided the current number of all
    * stats. Note that this is called only once, prior to any calls to f_stat.
