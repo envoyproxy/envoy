@@ -265,6 +265,20 @@ TEST_F(AllocatorTest, RefCountCrossThreadFinalRelease) {
   }
 }
 
+// StatMerger::mergeGauges() checks a gauge's import mode before it writes the parent value, so
+// another thread can make the gauge NeverImport between the check and the write.
+TEST_F(AllocatorTest, NeverImportGaugeIgnoresLateParentValue) {
+  GaugeSharedPtr gauge =
+      alloc_.makeGauge(makeStat("gauge"), StatName(), {}, Gauge::ImportMode::Uninitialized);
+  gauge->set(7);
+  gauge->setParentValue(3);
+  EXPECT_EQ(10, gauge->value());
+
+  gauge->mergeImportMode(Gauge::ImportMode::NeverImport);
+  gauge->setParentValue(5);
+  EXPECT_EQ(7, gauge->value());
+}
+
 TEST_F(AllocatorTest, HiddenGauge) {
   GaugeSharedPtr uninitialized_gauge =
       alloc_.makeGauge(makeStat("uninitialized"), StatName(), {}, Gauge::ImportMode::Uninitialized);
