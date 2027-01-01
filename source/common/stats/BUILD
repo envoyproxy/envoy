@@ -18,9 +18,11 @@ envoy_cc_library(
     deps = [
         ":metric_impl_lib",
         ":stat_merger_lib",
+        ":symbol_table_lib",
         "//envoy/stats:sink_interface",
         "//source/common/common:assert_lib",
         "//source/common/common:hash_lib",
+        "//source/common/common:non_copyable",
         "//source/common/common:thread_annotations",
         "//source/common/common:thread_lib",
         "//source/common/common:thread_synchronizer_lib",
