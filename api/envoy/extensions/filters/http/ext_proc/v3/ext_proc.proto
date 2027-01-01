@@ -98,7 +98,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // <arch_overview_advanced_filter_state_sharing>` object in a namespace matching the filter
 // name.
 //
-// [#next-free-field: 29]
+// [#next-free-field: 30]
 message ExternalProcessor {
   // Describes the route cache action to be taken when an external processor response
   // is received in response to request headers.
@@ -399,6 +399,29 @@ message ExternalProcessor {
   // If not specified, all body data passed in a given encodeData() or decodeData() call will be sent in a single chunk.
   google.protobuf.UInt32Value max_streamed_body_chunk_size = 28
       [(validate.rules).uint32 = {gte: 1024}];
+
+  // If true, the filter processes the body of a tunneled stream as
+  // :ref:`STREAMED <envoy_v3_api_enum_value_extensions.filters.http.ext_proc.v3.ProcessingMode.BodySendMode.STREAMED>`
+  // when its body mode is ``BUFFERED`` or ``BUFFERED_PARTIAL``. A tunneled request is a ``CONNECT``
+  // request or an upgrade request, and a tunneled response is a ``101`` answer to an upgrade request
+  // or a ``200`` answer to a ``CONNECT`` request. The body of such a stream never ends, so a buffered
+  // body mode holds the stream until a timeout. The field applies to the body mode whichever way it
+  // is set, by this config, by a per-route
+  // :ref:`processing_mode <envoy_v3_api_field_extensions.filters.http.ext_proc.v3.ExtProcOverrides.processing_mode>`
+  // or by a processor's ``mode_override``, and it has no per-route override itself. The external
+  // processor then receives every chunk of that body, for as long as the tunnel lasts, without
+  // ``end_of_stream``, and must answer each one within
+  // :ref:`message_timeout <envoy_v3_api_field_extensions.filters.http.ext_proc.v3.ExternalProcessor.message_timeout>`.
+  // As for any ``STREAMED`` body, the ``content-length`` header is removed unless
+  // :ref:`allow_content_length_header <envoy_v3_api_field_extensions.filters.http.ext_proc.v3.ExternalProcessor.allow_content_length_header>`
+  // is set. The ``protocol_config`` of the stream's first message shows the response body mode
+  // before the response arrives, so it shows ``STREAMED`` for a response only when the response
+  // headers are that first message.
+  // It has no effect in
+  // :ref:`observability_mode <envoy_v3_api_field_extensions.filters.http.ext_proc.v3.ExternalProcessor.observability_mode>`.
+  //
+  // Defaults to false.
+  bool stream_tunneled_body = 29;
 }
 
 // ExtProcHttpService is used for HTTP communication between the filter and the external processing service.

@@ -595,7 +595,20 @@ void ProcessorState::clearAsyncState(Grpc::Status::GrpcStatus call_status) {
   continueIfNecessary();
 }
 
-void ProcessorState::setBodyMode(ProcessingMode_BodySendMode body_mode) { body_mode_ = body_mode; }
+void ProcessorState::setBodyMode(ProcessingMode_BodySendMode body_mode) {
+  if (body_is_tunnel_ &&
+      (body_mode == ProcessingMode::BUFFERED || body_mode == ProcessingMode::BUFFERED_PARTIAL)) {
+    // A tunnel's body never ends, so a mode that waits for the end of the body would hold the
+    // stream until a timeout.
+    body_mode = ProcessingMode::STREAMED;
+  }
+  body_mode_ = body_mode;
+}
+
+void ProcessorState::setBodyIsTunnel() {
+  body_is_tunnel_ = true;
+  setBodyMode(body_mode_);
+}
 
 void ProcessorState::continueIfNecessary() {
   if (paused_) {

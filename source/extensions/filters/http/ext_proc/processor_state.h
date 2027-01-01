@@ -121,6 +121,9 @@ public:
   void setCompleteBodyAvailable(bool d) { complete_body_available_ = d; }
   bool hasNoBody() const { return no_body_; }
   void setHasNoBody(bool b) { no_body_ = b; }
+  // Marks this direction's body as a tunnel, such as an upgraded or CONNECT stream, whose body
+  // never ends. A body mode that waits for the end of the body is then processed as STREAMED.
+  void setBodyIsTunnel();
   bool bodyReplaced() const { return body_replaced_; }
   bool bodyReceived() const { return body_received_; }
   void setBodyReceived(bool b) { body_received_ = b; }
@@ -379,6 +382,8 @@ protected:
 
   // If true, then there is not going to be a body
   bool no_body_ : 1 = false;
+  // If true, the body is a tunnel that never ends, so it is never buffered to its end.
+  bool body_is_tunnel_ : 1 = false;
   // If true, then the filter received the complete body
   bool complete_body_available_ : 1 = false;
   // If true, the trailers is already sent to the server.

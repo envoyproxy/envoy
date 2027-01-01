@@ -378,6 +378,8 @@ public:
 
   bool keepContentLength() const { return allow_content_length_header_; }
 
+  bool streamTunneledBody() const { return stream_tunneled_body_; }
+
   bool emitClientSpan() const { return emit_client_span_; }
 
 private:
@@ -452,6 +454,7 @@ private:
   const bool graceful_grpc_close_ = false;
 
   const bool allow_content_length_header_ = false;
+  const bool stream_tunneled_body_ = false;
   const bool emit_client_span_ = true;
   const std::optional<uint32_t> max_streamed_body_chunk_size_;
 };
