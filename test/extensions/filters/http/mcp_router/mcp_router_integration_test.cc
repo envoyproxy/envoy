@@ -39,6 +39,13 @@ public:
   }
 
   void initializeFilter() {
+    configureFilter();
+    initialize();
+  }
+
+  // Sets up the two backends and the filters without initializing the server, so that a test can
+  // add config modifiers before calling initialize().
+  void configureFilter() {
     config_helper_.skipPortUsageValidation();
 
     // Add both clusters for MCP backends
@@ -157,8 +164,6 @@ public:
                 ->set_cluster("multicluster");
           }
         });
-
-    initialize();
   }
 
   // Sets up a single backend ("time" -> fake_upstreams_[0]) with the given header_forwarding
@@ -261,6 +266,103 @@ public:
         });
 
     initialize();
+  }
+
+  // Config modifiers for use between configureFilter() and initialize().
+
+  void enableLazyInitialization() {
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          for (auto& filter : *hcm.mutable_http_filters()) {
+            if (filter.name() == "envoy.filters.http.mcp_router") {
+              envoy::extensions::filters::http::mcp_router::v3::McpRouter router_config;
+              RELEASE_ASSERT(filter.typed_config().UnpackTo(&router_config), "");
+              router_config.set_lazy_initialization(true);
+              std::ignore = filter.mutable_typed_config()->PackFrom(router_config);
+            }
+          }
+        });
+  }
+
+  // Sets the request timeout of every backend in both config sources.
+  void setBackendTimeout(std::chrono::milliseconds timeout) {
+    const auto duration = Protobuf::util::TimeUtil::MillisecondsToDuration(timeout.count());
+    config_helper_.addConfigModifier(
+        [duration](
+            envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+                hcm) {
+          for (auto& filter : *hcm.mutable_http_filters()) {
+            if (filter.name() == "envoy.filters.http.mcp_router") {
+              envoy::extensions::filters::http::mcp_router::v3::McpRouter router_config;
+              RELEASE_ASSERT(filter.typed_config().UnpackTo(&router_config), "");
+              for (auto& server : *router_config.mutable_servers()) {
+                *server.mutable_mcp_cluster()->mutable_timeout() = duration;
+              }
+              std::ignore = filter.mutable_typed_config()->PackFrom(router_config);
+            }
+          }
+        });
+    config_helper_.addConfigModifier(
+        [duration](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+          for (auto& cluster : *bootstrap.mutable_static_resources()->mutable_clusters()) {
+            if (cluster.name() == "multicluster") {
+              envoy::extensions::clusters::mcp_multicluster::v3::ClusterConfig cluster_config;
+              RELEASE_ASSERT(cluster.cluster_type().typed_config().UnpackTo(&cluster_config), "");
+              for (auto& server : *cluster_config.mutable_servers()) {
+                *server.mutable_mcp_cluster()->mutable_timeout() = duration;
+              }
+              std::ignore =
+                  cluster.mutable_cluster_type()->mutable_typed_config()->PackFrom(cluster_config);
+            }
+          }
+        });
+  }
+
+  // Leaves a backend cluster without endpoints. The router then answers a request to it with a
+  // local reply ("no healthy upstream") from inside sendHeaders().
+  void removeEndpoints(const std::string& cluster_name) {
+    config_helper_.addConfigModifier(
+        [cluster_name](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+          for (auto& cluster : *bootstrap.mutable_static_resources()->mutable_clusters()) {
+            if (cluster.name() == cluster_name) {
+              cluster.mutable_load_assignment()->clear_endpoints();
+            }
+          }
+        });
+  }
+
+  IntegrationStreamDecoderPtr sendMcpRequest(const std::string& body) {
+    return codec_client_->makeRequestWithBody(
+        Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                       {":path", "/mcp"},
+                                       {":scheme", "http"},
+                                       {":authority", "host"},
+                                       {"accept", "application/json"},
+                                       {"accept", "text/event-stream"},
+                                       {"content-type", "application/json"}},
+        body);
+  }
+
+  // Checks that the server still serves: a ping on a new client connection is answered.
+  void expectPingServedOnNewConnection() {
+    codec_client_->close();
+    codec_client_ = makeHttpConnection(lookupPort("http"));
+    auto response = sendMcpRequest(R"({"jsonrpc":"2.0","method":"ping","id":99})");
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_EQ("200", response->headers().getStatusValue());
+    EXPECT_THAT(response->body(), testing::HasSubstr("\"id\":99"));
+  }
+
+  // Answers a backend request with response headers only, and then closes the backend connection.
+  // The router then resets the backend stream after it delivered the headers.
+  void sendHeadersAndCloseBackendConnection(FakeHttpConnectionPtr& connection,
+                                            FakeStream& request) {
+    request.encodeHeaders(
+        Http::TestResponseHeaderMapImpl{{":status", "200"}, {"content-type", "application/json"}},
+        false);
+    ASSERT_TRUE(connection->close());
+    ASSERT_TRUE(connection->waitForDisconnect());
   }
 
   void TearDown() override {
@@ -3262,6 +3364,214 @@ TEST_P(McpRouterIntegrationTest, InitializeWithoutSessionIdsAndSubsequentToolsLi
   // Aggregated tools from both backends should be present.
   EXPECT_THAT(list_response->body(), testing::HasSubstr("time__get_time"));
   EXPECT_THAT(list_response->body(), testing::HasSubstr("tools__calc"));
+}
+
+// The backend sends the response headers of a resources/read and then closes its connection. The
+// router resets the backend stream, which already delivered headers, and the filter answers the
+// client with an error from inside that reset callback. This ends the downstream stream and
+// destroys the filter, and with it the MultiStream that is delivering the reset.
+TEST_P(McpRouterIntegrationTest, ResourcesReadBackendResetAfterHeaders) {
+  initializeFilter();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = sendMcpRequest(
+      R"({"jsonrpc":"2.0","method":"resources/read","id":21,"params":{"uri":"time+file://current_time"}})");
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, time_backend_connection_));
+  ASSERT_TRUE(time_backend_connection_->waitForNewStream(*dispatcher_, time_backend_request_));
+  ASSERT_TRUE(time_backend_request_->waitForEndStream(*dispatcher_));
+  sendHeadersAndCloseBackendConnection(time_backend_connection_, *time_backend_request_);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  EXPECT_EQ("Stream reset", response->body());
+  test_server_->waitForCounter("http.config_test.mcp_router.rq_backend_failure", Eq(1));
+
+  expectPingServedOnNewConnection();
+}
+
+// The same for tools/call, which reports the reset through the streaming error path.
+TEST_P(McpRouterIntegrationTest, ToolCallBackendResetAfterHeaders) {
+  initializeFilter();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = sendMcpRequest(
+      R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"time__get_current_time","arguments":{}}})");
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, time_backend_connection_));
+  ASSERT_TRUE(time_backend_connection_->waitForNewStream(*dispatcher_, time_backend_request_));
+  ASSERT_TRUE(time_backend_request_->waitForEndStream(*dispatcher_));
+  sendHeadersAndCloseBackendConnection(time_backend_connection_, *time_backend_request_);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  EXPECT_EQ("Stream reset", response->body());
+
+  expectPingServedOnNewConnection();
+}
+
+// The request timeout of the backend fires after the backend sent the response headers.
+TEST_P(McpRouterIntegrationTest, ResourcesReadBackendTimeoutAfterHeaders) {
+  configureFilter();
+  setBackendTimeout(std::chrono::milliseconds(500));
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = sendMcpRequest(
+      R"({"jsonrpc":"2.0","method":"resources/read","id":21,"params":{"uri":"time+file://current_time"}})");
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, time_backend_connection_));
+  ASSERT_TRUE(time_backend_connection_->waitForNewStream(*dispatcher_, time_backend_request_));
+  ASSERT_TRUE(time_backend_request_->waitForEndStream(*dispatcher_));
+  time_backend_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"content-type", "application/json"}},
+      false);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  EXPECT_EQ("Stream reset", response->body());
+  test_server_->waitForCounter("cluster.mcp_time_backend.upstream_rq_timeout", testing::Ge(1));
+
+  expectPingServedOnNewConnection();
+}
+
+// In a fanout, the last backend to finish sends headers and then closes its connection. The
+// aggregated response is sent from inside that reset callback.
+TEST_P(McpRouterIntegrationTest, ToolsListFanoutBackendResetAfterHeaders) {
+  initializeFilter();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = sendMcpRequest(R"({"jsonrpc":"2.0","method":"tools/list","id":2})");
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, time_backend_connection_));
+  ASSERT_TRUE(time_backend_connection_->waitForNewStream(*dispatcher_, time_backend_request_));
+  ASSERT_TRUE(time_backend_request_->waitForEndStream(*dispatcher_));
+  ASSERT_TRUE(fake_upstreams_[1]->waitForHttpConnection(*dispatcher_, tools_backend_connection_));
+  ASSERT_TRUE(tools_backend_connection_->waitForNewStream(*dispatcher_, tools_backend_request_));
+  ASSERT_TRUE(tools_backend_request_->waitForEndStream(*dispatcher_));
+
+  time_backend_request_->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"content-type", "application/json"}},
+      false);
+  Buffer::OwnedImpl time_body(
+      R"({"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"get_current_time","description":"Time"}]}})");
+  time_backend_request_->encodeData(time_body, true);
+  // Make sure the time backend's response was processed before the tools backend goes away.
+  test_server_->waitForGauge("cluster.mcp_time_backend.upstream_rq_active", Eq(0));
+
+  sendHeadersAndCloseBackendConnection(tools_backend_connection_, *tools_backend_request_);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_THAT(response->body(), testing::HasSubstr("time__get_current_time"));
+  EXPECT_THAT(response->body(), testing::Not(testing::HasSubstr("tools__")));
+
+  expectPingServedOnNewConnection();
+}
+
+// With lazy initialization, the synthetic initialize request to the backend gets the response
+// headers and then the backend closes its connection.
+TEST_P(McpRouterIntegrationTest, LazyInitBackendResetAfterHeaders) {
+  configureFilter();
+  enableLazyInitialization();
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = sendMcpRequest(
+      R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"time__get_current_time","arguments":{}}})");
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, time_backend_connection_));
+  ASSERT_TRUE(time_backend_connection_->waitForNewStream(*dispatcher_, time_backend_request_));
+  ASSERT_TRUE(time_backend_request_->waitForEndStream(*dispatcher_));
+  EXPECT_THAT(time_backend_request_->body().toString(),
+              testing::HasSubstr("\"method\":\"initialize\""));
+  sendHeadersAndCloseBackendConnection(time_backend_connection_, *time_backend_request_);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  EXPECT_EQ("Failed to initialize backend 'time'", response->body());
+
+  expectPingServedOnNewConnection();
+}
+
+// The backend cluster has no endpoints, so the router answers the request with a local reply from
+// inside sendHeaders(), before the filter returns from starting the request.
+TEST_P(McpRouterIntegrationTest, ToolCallBackendWithoutEndpoints) {
+  configureFilter();
+  removeEndpoints("mcp_time_backend");
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = sendMcpRequest(
+      R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"time__get_current_time","arguments":{}}})");
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  EXPECT_EQ("Backend request failed", response->body());
+
+  expectPingServedOnNewConnection();
+}
+
+// The same with lazy initialization: the synthetic initialize request fails inside sendHeaders(),
+// before its body is sent.
+TEST_P(McpRouterIntegrationTest, LazyInitBackendWithoutEndpoints) {
+  configureFilter();
+  enableLazyInitialization();
+  removeEndpoints("mcp_time_backend");
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = sendMcpRequest(
+      R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"time__get_current_time","arguments":{}}})");
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  EXPECT_EQ("Failed to initialize backend 'time'", response->body());
+
+  expectPingServedOnNewConnection();
+}
+
+// Lazy initialization of a fanout where no backend cluster has endpoints: every initialize request
+// fails inside sendHeaders(), and the last one completes the initialization.
+TEST_P(McpRouterIntegrationTest, LazyInitFanoutBackendsWithoutEndpoints) {
+  configureFilter();
+  enableLazyInitialization();
+  removeEndpoints("mcp_time_backend");
+  removeEndpoints("mcp_tools_backend");
+  initialize();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = sendMcpRequest(R"({"jsonrpc":"2.0","method":"tools/list","id":2})");
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("500", response->headers().getStatusValue());
+  EXPECT_EQ("Failed to initialize backends", response->body());
+
+  expectPingServedOnNewConnection();
+}
+
+// The client closes its connection while a request waits for the backend. Destroying the filter
+// resets the backend stream. That reset must not run the request's completion callback, which
+// would send a response on the stream that is being destroyed.
+TEST_P(McpRouterIntegrationTest, ResourcesReadDownstreamCloseWhileWaitingForBackend) {
+  initializeFilter();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = sendMcpRequest(
+      R"({"jsonrpc":"2.0","method":"resources/read","id":21,"params":{"uri":"time+file://current_time"}})");
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, time_backend_connection_));
+  ASSERT_TRUE(time_backend_connection_->waitForNewStream(*dispatcher_, time_backend_request_));
+  ASSERT_TRUE(time_backend_request_->waitForEndStream(*dispatcher_));
+
+  codec_client_->close();
+  // The backend stream is reset, which closes the HTTP/1 backend connection.
+  ASSERT_TRUE(time_backend_connection_->waitForDisconnect());
+  test_server_->waitForGauge("cluster.mcp_time_backend.upstream_rq_active", Eq(0));
+
+  expectPingServedOnNewConnection();
+  // No completion callback ran for the reset delivered while the filter was destroyed.
+  EXPECT_EQ(0, test_server_->counter("http.config_test.mcp_router.rq_backend_failure")->value());
 }
 
 } // namespace

@@ -104,6 +104,9 @@ private:
   uint32_t active_streams_{0};
   std::weak_ptr<MuxDemux> muxdemux_;
   std::vector<CallbacksFacade> callbacks_facades_;
+  // Expires when the MultiStream is destroyed. Stream callbacks may release the MultiStream while
+  // a multicast is iterating over its streams.
+  const std::shared_ptr<bool> alive_{std::make_shared<bool>(true)};
 };
 
 // MuxDemux allows sending the same or different requests to multiple destinations.
@@ -127,7 +130,7 @@ public:
   // Error if the multiplexer was not in an idle state, or all streams failed to start.
   // Note releasing MultiStream object while it is not fully closed (i.e. the end_stream
   // was observed in both directions on all streams) will result in all still active streams being
-  // reset.
+  // reset. The MultiStream may be released from inside any of the stream callbacks.
   absl::StatusOr<std::unique_ptr<MultiStream>> multicast(const AsyncClient::StreamOptions& options,
                                                          absl::Span<const Callbacks> callbacks);
 
