@@ -13,10 +13,9 @@ Asynchronous load balancing is now in alpha for HTTP requests.  It is not yet su
 Asynchronous load balacing adds C++ APIs to allow c++ chooseHost calls to be asynchronous, to allow delegating host
 selection to consult a sidecar, do DNS resolution etc.
 
-The only other known limitation to asynchronous load balancing for HTTP, is the async client currently will not handle body data.
-This means it will not work for xDS requests, and will not necessarily work for streaming mirrored requests with bodies.
-If the host for the primary request and the body both arrive before the host for the mirrored request is selected,
-the body will not be buffered and the stream will be reset.
+The async client, which xDS, Envoy gRPC, request mirroring and many filters use, holds the request body and trailers
+it is sent while the host is selected, up to the stream's buffer limit, and sends them once the host is selected.
+A stream sent more than its buffer limit before the host is selected is reset.
 
 The subset load balancer does not currently support inner load balancers which are asynchronous.
 

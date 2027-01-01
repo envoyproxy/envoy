@@ -26,6 +26,7 @@
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stats/mocks.h"
 #include "test/mocks/upstream/cluster_manager.h"
+#include "test/test_common/logging.h"
 #include "test/test_common/printers.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/test_runtime.h"
@@ -2708,6 +2709,386 @@ TEST_F(AsyncClientImplTest, NonGrpcStreamRetainsHttp11Protocol) {
   response_decoder_->decodeHeaders(
       ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), false);
   response_decoder_->decodeData(*body, true);
+}
+
+class CancelTrackingHostSelectionHandle : public Upstream::AsyncHostSelectionHandle {
+public:
+  explicit CancelTrackingHostSelectionHandle(bool& cancelled) : cancelled_(cancelled) {}
+  void cancel() override { cancelled_ = true; }
+
+private:
+  bool& cancelled_;
+};
+
+// The cluster's load balancer selects the host asynchronously, so the router stops on the request
+// headers until the test completes the selection.
+class AsyncClientImplAsyncHostTest : public AsyncClientImplTest {
+public:
+  AsyncClientImplAsyncHostTest() {
+    ON_CALL(cm_.thread_local_cluster_, chooseHost(_))
+        .WillByDefault([this](Upstream::LoadBalancerContext* context) {
+          lb_context_ = context;
+          return Upstream::HostSelectionResponse{
+              nullptr, std::make_unique<CancelTrackingHostSelectionHandle>(cancelled_)};
+        });
+    // No upstream stream starts before the host is selected.
+    EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _)).Times(0);
+  }
+
+  void expectPoolReady() {
+    EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+        .WillOnce([this](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+                         const ConnectionPool::Instance::StreamOptions&) {
+          callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                stream_info_, {});
+          response_decoder_ = &decoder;
+          return nullptr;
+        });
+  }
+
+  void completeHostSelection(Upstream::HostConstSharedPtr host) {
+    ASSERT_NE(nullptr, lb_context_);
+    lb_context_->onAsyncHostSelection(std::move(host), "");
+  }
+
+  Upstream::LoadBalancerContext* lb_context_{};
+  bool cancelled_{};
+};
+
+TEST_F(AsyncClientImplAsyncHostTest, RequestBodyWaitsForHost) {
+  message_->body().add("test body");
+  AsyncClient::Request* request =
+      client_.send(std::move(message_), callbacks_, AsyncClient::RequestOptions());
+  ASSERT_NE(request, nullptr);
+  EXPECT_FALSE(cancelled_);
+
+  expectPoolReady();
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString("test body"), true));
+  completeHostSelection(cm_.thread_local_cluster_.lb_.host_);
+
+  expectSuccess(request, 200);
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), true);
+}
+
+TEST_F(AsyncClientImplAsyncHostTest, StreamDataAndTrailersWaitForHost) {
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  stream->sendHeaders(headers, false);
+  Buffer::OwnedImpl first("first ");
+  stream->sendData(first, false);
+  Buffer::OwnedImpl second("second");
+  stream->sendData(second, false);
+  TestRequestTrailerMapImpl trailers{{"some", "trailer"}};
+  stream->sendTrailers(trailers);
+  EXPECT_FALSE(cancelled_);
+
+  expectPoolReady();
+  {
+    InSequence s;
+    EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+    EXPECT_CALL(stream_encoder_, encodeData(BufferString("first second"), false));
+    EXPECT_CALL(stream_encoder_, encodeTrailers(HeaderMapEqualRef(&trailers)));
+  }
+  // ResponseToReplayedDataStopsTrailerReplay relies on this log line.
+  EXPECT_LOG_CONTAINS("debug", "router decoding trailers",
+                      completeHostSelection(cm_.thread_local_cluster_.lb_.host_));
+
+  expectResponseHeaders(stream_callbacks_, 200, true);
+  EXPECT_CALL(stream_callbacks_, onComplete());
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), true);
+}
+
+TEST_F(AsyncClientImplAsyncHostTest, StreamTrailersWithoutDataWaitForHost) {
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  stream->sendHeaders(headers, false);
+  TestRequestTrailerMapImpl trailers{{"some", "trailer"}};
+  stream->sendTrailers(trailers);
+
+  expectPoolReady();
+  {
+    InSequence s;
+    EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+    EXPECT_CALL(stream_encoder_, encodeTrailers(HeaderMapEqualRef(&trailers)));
+  }
+  completeHostSelection(cm_.thread_local_cluster_.lb_.host_);
+
+  expectResponseHeaders(stream_callbacks_, 200, true);
+  EXPECT_CALL(stream_callbacks_, onComplete());
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), true);
+}
+
+TEST_F(AsyncClientImplAsyncHostTest, ResponseToReplayedDataStopsTrailerReplay) {
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  stream->sendHeaders(headers, false);
+  Buffer::OwnedImpl data("test body");
+  stream->sendData(data, false);
+  TestRequestTrailerMapImpl trailers{{"some", "trailer"}};
+  stream->sendTrailers(trailers);
+
+  // The upstream answers the replayed data with a complete response, which completes the stream
+  // and destroys the router before the trailers replay, so the trailers never reach the router.
+  expectPoolReady();
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString("test body"), false))
+      .WillOnce([this](Buffer::Instance&, bool) {
+        response_decoder_->decodeHeaders(
+            ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), true);
+      });
+  EXPECT_CALL(stream_encoder_, encodeTrailers(_)).Times(0);
+  expectResponseHeaders(stream_callbacks_, 200, true);
+  EXPECT_CALL(stream_callbacks_, onComplete());
+  EXPECT_CALL(stream_callbacks_, onReset()).Times(0);
+  EXPECT_LOG_NOT_CONTAINS("debug", "router decoding trailers",
+                          completeHostSelection(cm_.thread_local_cluster_.lb_.host_));
+}
+
+TEST_F(AsyncClientImplAsyncHostTest, DataAfterHostSelectionGoesStraightToTheRouter) {
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  stream->sendHeaders(headers, false);
+  Buffer::OwnedImpl first("first ");
+  stream->sendData(first, false);
+
+  expectPoolReady();
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString("first "), false));
+  completeHostSelection(cm_.thread_local_cluster_.lb_.host_);
+
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString("second"), false));
+  Buffer::OwnedImpl second("second");
+  stream->sendData(second, false);
+  TestRequestTrailerMapImpl trailers{{"some", "trailer"}};
+  EXPECT_CALL(stream_encoder_, encodeTrailers(HeaderMapEqualRef(&trailers)));
+  stream->sendTrailers(trailers);
+
+  expectResponseHeaders(stream_callbacks_, 200, true);
+  EXPECT_CALL(stream_callbacks_, onComplete());
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), true);
+}
+
+TEST_F(AsyncClientImplAsyncHostTest, SendAfterHeldEndOfStreamIsIgnored) {
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  stream->sendHeaders(headers, false);
+  Buffer::OwnedImpl data("test body");
+  stream->sendData(data, true);
+  Buffer::OwnedImpl extra("extra");
+  stream->sendData(extra, true);
+  TestRequestTrailerMapImpl trailers{{"some", "trailer"}};
+  stream->sendTrailers(trailers);
+
+  expectPoolReady();
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString("test body"), true));
+  EXPECT_CALL(stream_encoder_, encodeTrailers(_)).Times(0);
+  completeHostSelection(cm_.thread_local_cluster_.lb_.host_);
+
+  expectResponseHeaders(stream_callbacks_, 200, true);
+  EXPECT_CALL(stream_callbacks_, onComplete());
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), true);
+}
+
+TEST_F(AsyncClientImplAsyncHostTest, DataOverBufferLimitResetsWhileWaitingForHost) {
+  AsyncClient::Stream* stream =
+      client_.start(stream_callbacks_, AsyncClient::StreamOptions().setBufferLimit(8));
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  stream->sendHeaders(headers, false);
+  Buffer::OwnedImpl first("1234");
+  stream->sendData(first, false);
+  // The held body may reach the limit exactly.
+  Buffer::OwnedImpl second("5678");
+  stream->sendData(second, false);
+  EXPECT_FALSE(cancelled_);
+
+  EXPECT_CALL(stream_callbacks_, onReset());
+  Buffer::OwnedImpl third("9");
+  stream->sendData(third, false);
+  EXPECT_TRUE(cancelled_);
+}
+
+TEST_F(AsyncClientImplAsyncHostTest, ZeroBufferLimitHoldsAnyBodyWhileWaitingForHost) {
+  AsyncClient::Stream* stream =
+      client_.start(stream_callbacks_, AsyncClient::StreamOptions().setBufferLimit(0));
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  stream->sendHeaders(headers, false);
+  const std::string body(2 * kDefaultDecoderBufferLimit, 'a');
+  Buffer::OwnedImpl data(body);
+  stream->sendData(data, true);
+  EXPECT_FALSE(cancelled_);
+
+  expectPoolReady();
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString(body), true));
+  completeHostSelection(cm_.thread_local_cluster_.lb_.host_);
+
+  expectResponseHeaders(stream_callbacks_, 200, true);
+  EXPECT_CALL(stream_callbacks_, onComplete());
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), true);
+}
+
+TEST_F(AsyncClientImplAsyncHostTest, ResetWhileBodyWaitsForHost) {
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  stream->sendHeaders(headers, false);
+  Buffer::OwnedImpl data("test body");
+  stream->sendData(data, true);
+
+  EXPECT_CALL(stream_callbacks_, onReset());
+  stream->reset();
+  EXPECT_TRUE(cancelled_);
+}
+
+TEST_F(AsyncClientImplAsyncHostTest, ResponseBeforeBodyReplaysCompletesStream) {
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  stream->sendHeaders(headers, false);
+  Buffer::OwnedImpl data("test body");
+  stream->sendData(data, true);
+  TestRequestTrailerMapImpl trailers{{"some", "trailer"}};
+  stream->sendTrailers(trailers);
+
+  // The upstream answers with a complete response as soon as it gets the request headers, which
+  // completes the stream before the router continues, so nothing pending is replayed.
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([this](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+                       const ConnectionPool::Instance::StreamOptions&) {
+        response_decoder_ = &decoder;
+        callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                              stream_info_, {});
+        return nullptr;
+      });
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false))
+      .WillOnce([this](const RequestHeaderMap&, bool) {
+        response_decoder_->decodeHeaders(
+            ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), true);
+        return Http::okStatus();
+      });
+  EXPECT_CALL(stream_encoder_, encodeData(_, _)).Times(0);
+  EXPECT_CALL(stream_encoder_, encodeTrailers(_)).Times(0);
+  expectResponseHeaders(stream_callbacks_, 200, true);
+  EXPECT_CALL(stream_callbacks_, onComplete());
+  EXPECT_CALL(stream_callbacks_, onReset()).Times(0);
+  completeHostSelection(cm_.thread_local_cluster_.lb_.host_);
+}
+
+// A buffered request's body is also the router's retry buffer, so holding it until the host is
+// selected must leave it in place for a retry.
+TEST_F(AsyncClientImplAsyncHostTest, HeldRequestBodyIsSentAgainOnRetry) {
+  ON_CALL(factory_context_.runtime_loader_.snapshot_, featureEnabled("upstream.use_retry", 100))
+      .WillByDefault(Return(true));
+  message_->headers().setReferenceEnvoyRetryOn(Headers::get().EnvoyRetryOnValues._5xx);
+  message_->body().add("test body");
+  AsyncClient::Request* request =
+      client_.send(std::move(message_), callbacks_, AsyncClient::RequestOptions());
+  ASSERT_NE(request, nullptr);
+
+  expectPoolReady();
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString("test body"), true));
+  completeHostSelection(cm_.thread_local_cluster_.lb_.host_);
+
+  // The retry selects its host synchronously.
+  EXPECT_CALL(cm_.thread_local_cluster_, chooseHost(_)).WillOnce([this] {
+    return Upstream::HostSelectionResponse{cm_.thread_local_cluster_.lb_.host_};
+  });
+  timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "503"}}), true);
+
+  expectPoolReady();
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString("test body"), true));
+  timer_->invokeCallback();
+
+  expectSuccess(request, 200);
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), true);
+}
+
+// Data sent while a retry awaits its host goes to the router, which buffers it for the retry, as
+// it does under the connection manager.
+TEST_F(AsyncClientImplAsyncHostTest, DataDuringRetryHostSelectionReachesRetry) {
+  ON_CALL(factory_context_.runtime_loader_.snapshot_, featureEnabled("upstream.use_retry", 100))
+      .WillByDefault(Return(true));
+  EXPECT_CALL(cm_.thread_local_cluster_, chooseHost(_)).WillOnce([this] {
+    return Upstream::HostSelectionResponse{cm_.thread_local_cluster_.lb_.host_};
+  });
+  expectPoolReady();
+  TestRequestHeaderMapImpl headers;
+  HttpTestUtility::addDefaultHeaders(headers);
+  headers.setReferenceEnvoyRetryOn(Headers::get().EnvoyRetryOnValues._5xx);
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString("first "), false));
+  AsyncClient::Stream* stream = client_.start(stream_callbacks_, AsyncClient::StreamOptions());
+  stream->sendHeaders(headers, false);
+  Buffer::OwnedImpl first("first ");
+  stream->sendData(first, false);
+
+  // The upstream fails the first attempt, and the retry selects its host asynchronously.
+  EXPECT_CALL(cm_.thread_local_cluster_, chooseHost(_))
+      .WillOnce([this](Upstream::LoadBalancerContext* context) {
+        lb_context_ = context;
+        return Upstream::HostSelectionResponse{
+            nullptr, std::make_unique<CancelTrackingHostSelectionHandle>(cancelled_)};
+      });
+  timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "503"}}), true);
+  timer_->invokeCallback();
+
+  Buffer::OwnedImpl second("second");
+  stream->sendData(second, true);
+  EXPECT_FALSE(cancelled_);
+
+  expectPoolReady();
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, false));
+  EXPECT_CALL(stream_encoder_, encodeData(BufferString("first second"), true));
+  completeHostSelection(cm_.thread_local_cluster_.lb_.host_);
+
+  expectResponseHeaders(stream_callbacks_, 200, true);
+  EXPECT_CALL(stream_callbacks_, onComplete());
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "200"}}), true);
+}
+
+TEST_F(AsyncClientImplAsyncHostTest, FailedHostSelectionSendsLocalReplyWithoutBody) {
+  message_->body().add("test body");
+  AsyncClient::Request* request =
+      client_.send(std::move(message_), callbacks_, AsyncClient::RequestOptions());
+  ASSERT_NE(request, nullptr);
+
+  EXPECT_CALL(stream_encoder_, encodeData(_, _)).Times(0);
+  expectSuccess(request, 503);
+  completeHostSelection(nullptr);
+}
+
+TEST_F(AsyncClientImplAsyncHostTest, RequestBodyResetsWhileWaitingForHostWithGuardOff) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.async_client_buffer_until_host_selected", "false"}});
+
+  message_->body().add("test body");
+  EXPECT_CALL(callbacks_, onFailure(_, AsyncClient::FailureReason::Reset));
+  EXPECT_EQ(nullptr, client_.send(std::move(message_), callbacks_, AsyncClient::RequestOptions()));
+  EXPECT_TRUE(cancelled_);
 }
 
 } // namespace

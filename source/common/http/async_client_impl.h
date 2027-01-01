@@ -198,7 +198,7 @@ private:
   OptRef<const Tracing::Config> tracingConfig() const override {
     return makeOptRef<const Tracing::Config>(tracing_config_);
   }
-  void continueDecoding() override {}
+  void continueDecoding() override;
   RequestTrailerMap& addDecodedTrailers() override { PANIC("not implemented"); }
   void addDecodedData(Buffer::Instance& data, bool) override {
     // This will only be used by internal router filter for buffering for retries.
@@ -336,6 +336,22 @@ private:
   bool send_xff_{true};
   bool send_internal_{true};
   bool router_destroyed_{false};
+
+  // Request data and trailers sent while the router stops on the request headers to await an
+  // asynchronous host selection. The connection manager holds them in that case, and this stream
+  // replays them when the router calls its continueDecoding() once the host is selected. A retry's
+  // host selection does not stop the router, so data sent then goes to the router, which buffers it
+  // for the retry.
+  const bool buffer_until_host_selected_{Runtime::runtimeFeatureEnabled(
+      "envoy.reloadable_features.async_client_buffer_until_host_selected")};
+  bool router_stopped_on_headers_{};
+  // The held data. It points at pending_request_body_, or at the stream's own decoding buffer when
+  // the caller sends that buffer, as AsyncRequestImpl does with its request body. That buffer is
+  // the router's retry buffer, so it is held in place rather than moved out.
+  Buffer::Instance* pending_request_data_{};
+  Buffer::InstancePtr pending_request_body_;
+  bool pending_request_end_stream_{};
+  bool pending_request_trailers_{};
 
   // Upstream override host for bypassing load balancer selection
   Upstream::LoadBalancerContext::OverrideHost upstream_override_host_;

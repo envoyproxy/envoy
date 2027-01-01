@@ -1694,10 +1694,6 @@ TEST_P(MultiplexedIntegrationTest, IdleTimeoutWithSimultaneousRequests) {
 
 // Test request mirroring / shadowing with an HTTP/2 downstream and a request with a body.
 TEST_P(MultiplexedIntegrationTest, RequestMirrorWithBody) {
-  // Request mirroring does not handle async load balancing unless a body buffer
-  // is configured.
-  async_lb_ = false;
-
   config_helper_.addConfigModifier(
       [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
               hcm) -> void {
@@ -1744,8 +1740,11 @@ TEST_P(MultiplexedIntegrationTest, RequestMirrorWithBody) {
   ASSERT_TRUE(fake_upstream_connection2->waitForDisconnect());
 }
 
-// Make sure that with async lb, things fail cleanly.
+// Make sure that with async lb and the async client resetting a stream that is sent data before
+// its host is selected, the mirror fails cleanly.
 TEST_P(MultiplexedIntegrationTest, RequestMirrorFailDueToAsyncLb) {
+  config_helper_.addRuntimeOverride(
+      "envoy.reloadable_features.async_client_buffer_until_host_selected", "false");
   config_helper_.addConfigModifier(
       [&](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
               hcm) -> void {
