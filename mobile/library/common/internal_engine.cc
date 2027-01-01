@@ -24,6 +24,7 @@
 #include "source/common/http/http_server_properties_cache_manager_impl.h"
 #include "source/common/network/io_socket_handle_impl.h"
 #include "source/common/runtime/runtime_features.h"
+#include "source/common/stats/store_snapshot.h"
 
 namespace Envoy {
 namespace {
@@ -610,15 +611,14 @@ Event::ProvisionalDispatcher& InternalEngine::dispatcher() const { return *main_
 Thread::PosixThreadFactory& InternalEngine::threadFactory() const { return *thread_factory_; }
 
 void statsAsText(const std::map<std::string, uint64_t>& all_stats,
-                 const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-                 Buffer::Instance& response) {
+                 Stats::RangeView<Stats::ParentHistogram> histograms, Buffer::Instance& response) {
   for (const auto& stat : all_stats) {
     response.addFragments({stat.first, ": ", absl::StrCat(stat.second), "\n"});
   }
   std::map<std::string, std::string> all_histograms;
-  for (const Stats::ParentHistogramSharedPtr& histogram : histograms) {
-    if (histogram->used()) {
-      all_histograms.emplace(histogram->name(), histogram->quantileSummary());
+  for (const Stats::ParentHistogram& histogram : histograms) {
+    if (histogram.used()) {
+      all_histograms.emplace(histogram.name(), histogram.quantileSummary());
     }
   }
   for (const auto& histogram : all_histograms) {
@@ -627,25 +627,23 @@ void statsAsText(const std::map<std::string, uint64_t>& all_stats,
 }
 
 void handlerStats(Stats::Store& stats, Buffer::Instance& response) {
+  // This runs on the main thread, and the snapshot holds the stats until it returns. The maps sort
+  // the output by name.
+  const Stats::StoreSnapshot snapshot(stats, /*include_text_readouts=*/false);
   std::map<std::string, uint64_t> all_stats;
-  for (const Stats::CounterSharedPtr& counter : stats.counters()) {
-    if (counter->used()) {
-      all_stats.emplace(counter->name(), counter->value());
+  for (const Stats::Counter& counter : snapshot.counters()) {
+    if (counter.used()) {
+      all_stats.emplace(counter.name(), counter.value());
     }
   }
 
-  for (const Stats::GaugeSharedPtr& gauge : stats.gauges()) {
-    if (gauge->used()) {
-      all_stats.emplace(gauge->name(), gauge->value());
+  for (const Stats::Gauge& gauge : snapshot.gauges()) {
+    if (gauge.used()) {
+      all_stats.emplace(gauge.name(), gauge.value());
     }
   }
 
-  std::vector<Stats::ParentHistogramSharedPtr> histograms = stats.histograms();
-  stats.symbolTable().sortByStatNames<Stats::ParentHistogramSharedPtr>(
-      histograms.begin(), histograms.end(),
-      [](const Stats::ParentHistogramSharedPtr& a) -> Stats::StatName { return a->statName(); });
-
-  statsAsText(all_stats, histograms, response);
+  statsAsText(all_stats, snapshot.histograms(), response);
 }
 
 std::string InternalEngine::dumpStats() {

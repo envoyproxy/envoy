@@ -10,6 +10,7 @@
 #include "source/common/common/empty_string.h"
 #include "source/common/http/headers.h"
 #include "source/common/http/utility.h"
+#include "source/common/stats/store_snapshot.h"
 #include "source/server/admin/prometheus_stats.h"
 #include "source/server/admin/stats_request.h"
 
@@ -39,19 +40,15 @@ public:
       server_.flushStats();
     }
 
-    // The snapshots keep the stats alive until the request is done, even if their scopes are
-    // deleted between chunks.
+    // The snapshot keeps the stats alive until the request is done, even if their scopes are
+    // deleted or the stats are evicted between chunks.
     Stats::Store& stats = server_.stats();
-    counters_ = stats.counters();
-    gauges_ = stats.gauges();
-    histograms_ = stats.histograms();
-    if (params_.prometheus_text_readouts_) {
-      text_readouts_ = stats.textReadouts();
-    }
+    snapshot_ = std::make_unique<Stats::StoreSnapshot>(stats, params_.prometheus_text_readouts_);
     output_format_ =
         PrometheusStatsFormatter::makeOutputFormat(params_, request_headers, response_headers);
     renderer_ = std::make_unique<PrometheusStatsFormatter::ChunkedRenderer>(
-        counters_, gauges_, histograms_, text_readouts_, server_.clusterManager(), params_,
+        snapshot_->counters(), snapshot_->gauges(), snapshot_->histograms(),
+        snapshot_->textReadouts(), server_.clusterManager(), params_,
         server_.api().customStatNamespaces(), *output_format_, stats.fixedTags());
     return Http::Code::OK;
   }
@@ -61,7 +58,14 @@ public:
       response.move(response_);
       return false;
     }
-    return renderer_->nextChunk(response, StatsRequest::DefaultChunkSize);
+    const bool more = renderer_->nextChunk(response, StatsRequest::DefaultChunkSize);
+    if (!more) {
+      // Release `renderer_` before `snapshot_`, which owns its stat pointers, so held stats are
+      // dropped on the main thread when rendering completes rather than waiting for ~Request().
+      renderer_.reset();
+      snapshot_.reset();
+    }
+    return more;
   }
 
 private:
@@ -69,10 +73,7 @@ private:
   const StatsParams params_;
   AdminStream& admin_stream_;
   Buffer::OwnedImpl response_;
-  std::vector<Stats::CounterSharedPtr> counters_;
-  std::vector<Stats::GaugeSharedPtr> gauges_;
-  std::vector<Stats::ParentHistogramSharedPtr> histograms_;
-  std::vector<Stats::TextReadoutSharedPtr> text_readouts_;
+  std::unique_ptr<Stats::StoreSnapshot> snapshot_;
   std::unique_ptr<PrometheusStatsFormatter::OutputFormat> output_format_;
   std::unique_ptr<PrometheusStatsFormatter::ChunkedRenderer> renderer_;
 };
@@ -82,9 +83,7 @@ StatsHandler::StatsHandler(Server::Instance& server) : HandlerContextBase(server
 
 Http::Code StatsHandler::handlerResetCounters(Http::ResponseHeaderMap&, Buffer::Instance& response,
                                               AdminStream&) {
-  for (const Stats::CounterSharedPtr& counter : server_.stats().counters()) {
-    counter->reset();
-  }
+  server_.stats().forEachCounter(nullptr, [](Stats::Counter& counter) { counter.reset(); });
   server_.stats().symbolTable().clearRecentLookups();
   response.add("OK\n");
   return Http::Code::OK;

@@ -172,6 +172,7 @@ envoy_cc_library(
         "//source/common/http:codes_lib",
         "//source/common/http:header_map_lib",
         "//source/common/stats:histogram_lib",
+        "//source/common/stats:store_snapshot_lib",
         "//source/common/upstream:host_utility_lib",
         "@abseil-cpp//absl/container:btree",
     ],
@@ -215,6 +216,7 @@ envoy_cc_library(
         "//source/common/buffer:buffer_lib",
         "//source/common/http:codes_lib",
         "//source/common/http:header_map_lib",
+        "//source/common/stats:store_snapshot_lib",
         "@envoy_api//envoy/admin/v3:pkg_cc_proto",
     ],
 )
@@ -229,6 +231,7 @@ envoy_cc_library(
         "//envoy/stats:custom_stat_namespaces_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/stats:histogram_lib",
+        "//source/common/stats:store_snapshot_lib",
         "//source/common/upstream:host_utility_lib",
         "@prometheus_metrics_model//:client_model_cc_proto",
     ],

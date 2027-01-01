@@ -1,5 +1,9 @@
 #include "source/server/admin/stats_request.h"
 
+#include <type_traits>
+#include <utility>
+#include <vector>
+
 #include "source/common/upstream/host_utility.h"
 
 #ifdef ENVOY_ADMIN_HTML
@@ -54,15 +58,6 @@ Http::Code StatsRequest::start(Http::ResponseHeaderMap& response_headers) {
     IS_ENVOY_BUG("reached Prometheus case in switch unexpectedly");
     return Http::Code::BadRequest;
   }
-
-  // Populate the top-level scopes and the stats underneath any scopes with an empty name.
-  // We will have to de-dup, but we can do that after sorting.
-  //
-  // First capture all the scopes and hold onto them with a SharedPtr so they
-  // can't be deleted after the initial iteration.
-  stats_.forEachScope(
-      [this](size_t s) { scopes_.reserve(s); },
-      [this](const Stats::Scope& scope) { scopes_.emplace_back(scope.getConstShared()); });
 
   startPhase();
   return Http::Code::OK;
@@ -130,31 +125,36 @@ bool StatsRequest::nextChunk(Buffer::Instance& response) {
       // second, so that we can use the name held as a map key, and don't need
       // to re-serialize the name from the symbol table.
       stat_map_.erase(iter);
-      populateStatsForCurrentPhase(absl::get<ScopeVec>(variant));
+      populateStatsForCurrentPhase(std::move(absl::get<ScopeVec>(variant)));
       break;
     case StatOrScopesIndex::TextReadout:
-      renderStat<Stats::TextReadoutSharedPtr>(iter->first, response, variant);
+      renderStat(iter->first, response, absl::get<StatEntry<Stats::TextReadout>>(variant));
       stat_map_.erase(iter);
+      releaseStat(absl::get<StatEntry<Stats::TextReadout>>(variant).scopes_);
       ++phase_stat_count_;
       break;
     case StatOrScopesIndex::Counter:
-      renderStat<Stats::CounterSharedPtr>(iter->first, response, variant);
+      renderStat(iter->first, response, absl::get<StatEntry<Stats::Counter>>(variant));
       stat_map_.erase(iter);
+      releaseStat(absl::get<StatEntry<Stats::Counter>>(variant).scopes_);
       ++phase_stat_count_;
       break;
     case StatOrScopesIndex::Gauge:
-      renderStat<Stats::GaugeSharedPtr>(iter->first, response, variant);
+      renderStat(iter->first, response, absl::get<StatEntry<Stats::Gauge>>(variant));
       stat_map_.erase(iter);
+      releaseStat(absl::get<StatEntry<Stats::Gauge>>(variant).scopes_);
       ++phase_stat_count_;
       break;
     case StatOrScopesIndex::Histogram: {
-      auto histogram = absl::get<Stats::HistogramSharedPtr>(variant);
-      auto parent_histogram = dynamic_cast<Stats::ParentHistogram*>(histogram.get());
+      const auto& entry = absl::get<StatEntry<Stats::Histogram>>(variant);
+      auto parent_histogram = dynamic_cast<Stats::ParentHistogram*>(entry.stat_);
       if (parent_histogram != nullptr) {
         render_->generate(response, iter->first, *parent_histogram);
         ++phase_stat_count_;
       }
       stat_map_.erase(iter);
+      releaseStat(entry.scopes_);
+      break;
     }
     }
   }
@@ -164,41 +164,73 @@ bool StatsRequest::nextChunk(Buffer::Instance& response) {
 void StatsRequest::startPhase() {
   ASSERT(stat_map_.empty());
 
+  // The stats of the previous phase have all been rendered, so none are held.
+  ASSERT(expanded_scopes_.empty());
+
+#ifdef ENVOY_ADMIN_HTML
+  // In this format the browser fetches the stats itself, so the page does not include them.
+  if (params_.format_ == StatsFormat::ActiveHtml) {
+    return;
+  }
+#endif
+
   // Insert all the scopes in the alphabetically ordered map. As we iterate
   // through the map we'll erase the scopes and replace them with the stats held
   // in the scopes.
-  for (const Stats::ConstScopeSharedPtr& scope : scopes_) {
-    StatOrScopes& variant = stat_map_[stats_.symbolTable().toString(scope->prefix())];
+  //
+  // The scopes are listed again for each phase, so that a scope is held only
+  // until its stats for the current phase are rendered. A scope that is deleted
+  // or created during the request can thus appear in only some of the phases.
+  stats_.forEachScope(nullptr, [this](const Stats::Scope& scope) {
+    StatOrScopes& variant = stat_map_[stats_.symbolTable().toString(scope.prefix())];
     if (variant.index() == absl::variant_npos) {
       variant = ScopeVec();
     }
-    absl::get<ScopeVec>(variant).emplace_back(scope);
-  }
+    absl::get<ScopeVec>(variant).emplace_back(scope.getConstShared());
+  });
 }
 
-void StatsRequest::populateStatsForCurrentPhase(const ScopeVec& scope_vec) {
+void StatsRequest::populateStatsForCurrentPhase(ScopeVec&& scope_vec) {
+  const auto scopes = expanded_scopes_.emplace(expanded_scopes_.end());
+  scopes->scopes_ = std::move(scope_vec);
+  // Count this function as a pending stat, so that the scopes are not dropped while it adds stats.
+  ++scopes->pending_stats_;
   switch (phase_) {
   case Phase::TextReadouts:
-    populateStatsFromScopes<Stats::TextReadout>(scope_vec);
+    populateStatsFromScopes<Stats::TextReadout>(scopes);
     break;
   case Phase::CountersAndGauges:
     if (params_.type_ != StatsType::Gauges) {
-      populateStatsFromScopes<Stats::Counter>(scope_vec);
+      populateStatsFromScopes<Stats::Counter>(scopes);
     }
     if (params_.type_ != StatsType::Counters) {
-      populateStatsFromScopes<Stats::Gauge>(scope_vec);
+      populateStatsFromScopes<Stats::Gauge>(scopes);
     }
     break;
   case Phase::Histograms:
-    populateStatsFromScopes<Stats::Histogram>(scope_vec);
+    populateStatsFromScopes<Stats::Histogram>(scopes);
     break;
+  }
+  releaseStat(scopes);
+}
+
+void StatsRequest::releaseStat(ExpandedScopesList::iterator scopes) {
+  ASSERT(scopes->pending_stats_ > 0);
+  if (--scopes->pending_stats_ == 0) {
+    expanded_scopes_.erase(scopes);
   }
 }
 
-template <class StatType> void StatsRequest::populateStatsFromScopes(const ScopeVec& scope_vec) {
-  Stats::IterateFn<StatType> check_stat = [this](const Stats::RefcountPtr<StatType>& stat) -> bool {
-    if (!params_.shouldShowMetricWithoutFilter(*stat)) {
-      return true;
+template <class StatType>
+void StatsRequest::populateStatsFromScopes(ExpandedScopesList::iterator scopes) {
+  // Entries of `stat_map_` replaced below. `Scope::iterate()` can hold the store's lock, and
+  // destroying a scope takes it, so any scopes they hold are dropped only after iterating.
+  std::vector<StatOrScopes> replaced;
+
+  // Adds a stat to `stat_map_`, returning whether it is newly pointed to.
+  auto add_stat = [this, scopes, &replaced](StatType& stat) -> bool {
+    if (!params_.shouldShowMetricWithoutFilter(stat)) {
+      return false;
     }
 
     // Capture the name if we did not early-exit due to used_only -- we'll use
@@ -208,15 +240,46 @@ template <class StatType> void StatsRequest::populateStatsFromScopes(const Scope
     //
     // Differs in that Prometheus only uses stat->name() for filtering, not
     // rendering, so it only grabs the name if there's a filter.
-    std::string name = stat->name();
+    std::string name = stat.name();
     if (params_.re2_filter_ && !params_.shouldShowMetricName(name)) {
-      return true;
+      return false;
     }
-    stat_map_[name] = stat;
+    // Scopes with the same prefix share their stats, so a stat can be visited once per scope. A
+    // different entry of the same name is replaced.
+    const StatEntry<StatType> entry{&stat, scopes};
+    auto [iter, inserted] = stat_map_.try_emplace(name, entry);
+    if (!inserted) {
+      const auto* existing = absl::get_if<StatEntry<StatType>>(&iter->second);
+      if (existing != nullptr && existing->stat_ == &stat) {
+        return false;
+      }
+      replaced.push_back(std::move(iter->second));
+      iter->second = entry;
+    }
+    ++scopes->pending_stats_;
     return true;
   };
-  for (const Stats::ConstScopeSharedPtr& scope : scope_vec) {
-    scope->iterate(check_stat);
+  // `stat_map_` keeps only pointers to the stats. Their scopes keep them alive, unless the scope is
+  // evictable, in which case eviction between chunks could free them before they are rendered.
+  for (const Stats::ConstScopeSharedPtr& scope : scopes->scopes_) {
+    if (scope->evictable()) {
+      scopes->held_stats_.add<StatType>(*scope, add_stat);
+    } else {
+      scope->iterate(Stats::IterateFn<StatType>([&add_stat](StatType& stat) -> bool {
+        add_stat(stat);
+        return true;
+      }));
+    }
+  }
+
+  for (const StatOrScopes& variant : replaced) {
+    absl::visit(
+        [this](const auto& entry) {
+          if constexpr (!std::is_same_v<std::decay_t<decltype(entry)>, ScopeVec>) {
+            releaseStat(entry.scopes_);
+          }
+        },
+        variant);
   }
 }
 
@@ -243,11 +306,10 @@ void StatsRequest::renderPerHostMetrics(Buffer::Instance& response) {
       });
 }
 
-template <class SharedStatType>
+template <class StatType>
 void StatsRequest::renderStat(const std::string& name, Buffer::Instance& response,
-                              StatOrScopes& variant) {
-  auto stat = absl::get<SharedStatType>(variant);
-  render_->generate(response, name, stat->value());
+                              const StatEntry<StatType>& entry) {
+  render_->generate(response, name, entry.stat_->value());
 }
 
 } // namespace Server

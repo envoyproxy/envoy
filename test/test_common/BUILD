@@ -161,6 +161,7 @@ envoy_cc_test_library(
         "//source/common/protobuf",
         "//source/common/protobuf:utility_lib",
         "//source/common/stats:stats_lib",
+        "//test/common/stats:stat_test_utility_lib",
         "//test/mocks/stats:stats_mocks",
         "@abseil-cpp//absl/container:flat_hash_map",
         "@abseil-cpp//absl/strings",

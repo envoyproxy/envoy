@@ -196,6 +196,21 @@ envoy_cc_library(
 )
 
 envoy_cc_library(
+    name = "store_snapshot_lib",
+    srcs = ["store_snapshot.cc"],
+    hdrs = ["store_snapshot.h"],
+    deps = [
+        "//envoy/stats:histogram_interface",
+        "//envoy/stats:refcount_ptr_interface",
+        "//envoy/stats:scope_interface",
+        "//envoy/stats:stats_interface",
+        "//envoy/stats:store_interface",
+        "//source/common/common:assert_lib",
+        "@abseil-cpp//absl/base",
+    ],
+)
+
+envoy_cc_library(
     name = "symbol_table_lib",
     srcs = [
         "symbol_table.cc",

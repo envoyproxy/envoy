@@ -33,15 +33,10 @@ public:
   explicit IsolatedStoreImpl(SymbolTable& symbol_table);
   ~IsolatedStoreImpl() override;
 
-  // Stats::Store
-  const SymbolTable& constSymbolTable() const override { return alloc_.constSymbolTable(); }
-  SymbolTable& symbolTable() override { return alloc_.symbolTable(); }
-
-  void deliverHistogramToSinks(const Histogram&, uint64_t) override {}
-  ScopeSharedPtr rootScope() override;
-  ConstScopeSharedPtr constRootScope() const override;
-  std::vector<CounterSharedPtr> counters() const override { return counters_.toVector(); }
-  std::vector<GaugeSharedPtr> gauges() const override {
+  // Lists the stats of the store. An isolated store owns its stats for its entire lifetime, so
+  // the store must outlive the returned vectors.
+  std::vector<CounterSharedPtr> counters() const { return counters_.toVector(); }
+  std::vector<GaugeSharedPtr> gauges() const {
     // TODO(jmarantz): should we filter out gauges where
     // gauge.importMode() != Gauge::ImportMode::Uninitialized ?
     // I don't think this matters because that should only occur for gauges
@@ -49,12 +44,20 @@ public:
     // never be transmitted that way.
     return gauges_.toVector();
   }
-  std::vector<ParentHistogramSharedPtr> histograms() const override {
+  std::vector<ParentHistogramSharedPtr> histograms() const {
     return std::vector<ParentHistogramSharedPtr>{};
   }
-  std::vector<TextReadoutSharedPtr> textReadouts() const override {
-    return text_readouts_.toVector();
-  }
+  std::vector<TextReadoutSharedPtr> textReadouts() const { return text_readouts_.toVector(); }
+
+  NullTextReadoutImpl& nullTextReadout() { return null_text_readout_; }
+
+  // Stats::Store
+  const SymbolTable& constSymbolTable() const override { return alloc_.constSymbolTable(); }
+  SymbolTable& symbolTable() override { return alloc_.symbolTable(); }
+
+  void deliverHistogramToSinks(const Histogram&, uint64_t) override {}
+  ScopeSharedPtr rootScope() override;
+  ConstScopeSharedPtr constRootScope() const override;
 
   void forEachCounter(SizeFn f_size, StatFn<Counter> f_stat) const override {
     counters_.forEachStat(f_size, f_stat);
@@ -106,7 +109,6 @@ public:
 
   NullCounterImpl& nullCounter() override { return null_counter_; }
   NullGaugeImpl& nullGauge() override { return null_gauge_; }
-  NullTextReadoutImpl& nullTextReadout() { return null_text_readout_; }
 
   bool iterate(const IterateFn<Counter>& fn) const override {
     return constRootScope()->iterate(fn);
@@ -246,7 +248,7 @@ private:
 
     bool iterate(const IterateFn<Base>& fn) const {
       for (auto& stat : stats_) {
-        if (!fn(stat.second)) {
+        if (!fn(*stat.second)) {
           return false;
         }
       }
@@ -323,13 +325,13 @@ public:
     prefix_.free(store_.symbolTable());
   }
 
+  // Stats::Scope
   void setCleanupCallback(std::function<void()> callback) override {
     cleanup_callback_ = std::move(callback);
   }
-
-  // Stats::Scope
   SymbolTable& symbolTable() override { return store_.symbolTable(); }
   const SymbolTable& constSymbolTable() const override { return store_.symbolTable(); }
+  bool evictable() const override { return false; }
   Counter& counterFromTaggedName(StatName base_name, std::optional<StatNameTagSpan> name_tags,
                                  StatName tagged_name) override {
     const OptRef<const StatsMatcher> matcher = makeOptRefFromPtr(scope_matcher_.get());
@@ -450,8 +452,8 @@ protected:
     if (!prefix_str.empty() && !absl::EndsWith(prefix_str, ".")) {
       prefix_str += ".";
     }
-    return [fn, prefix_str](const RefcountPtr<StatType>& stat) -> bool {
-      return !absl::StartsWith(stat->name(), prefix_str) || fn(stat);
+    return [fn, prefix_str](StatType& stat) -> bool {
+      return !absl::StartsWith(stat.name(), prefix_str) || fn(stat);
     };
   }
 

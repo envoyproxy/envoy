@@ -73,32 +73,19 @@ public:
   virtual void deliverHistogramToSinks(const Histogram& histogram, uint64_t value) PURE;
 
   /**
-   * @return a list of all known counters.
-   */
-  virtual std::vector<CounterSharedPtr> counters() const PURE;
-
-  /**
-   * @return a list of all known gauges.
-   */
-  virtual std::vector<GaugeSharedPtr> gauges() const PURE;
-
-  /**
-   * @return a list of all known text readouts.
-   */
-  virtual std::vector<TextReadoutSharedPtr> textReadouts() const PURE;
-
-  /**
-   * @return a list of all known histograms.
-   */
-  virtual std::vector<ParentHistogramSharedPtr> histograms() const PURE;
-
-  /**
    * Iterate over all stats. Note, that implementations can potentially hold on
    * to a mutex that will deadlock if the passed in functors try to create or
    * delete a stat. Also note that holding onto the stat or scope reference
    * after forEach* is not supported, as scope/stat deletions can occur in any
    * thread. Implementation locks ensures the stat/scope is valid until the
-   * f_stat returns.
+   * f_stat returns. To read the stats of a store after the iteration, such as
+   * across main-thread callbacks or with no stats lock held, capture them in a
+   * `Stats::StatSnapshot` or `Stats::StoreSnapshot`.
+   *
+   * f_stat may take another counted reference to a stat, as
+   * `Stats::StatSnapshot` does. Implementations must therefore pass only stats
+   * that already have a counted reference, whoever holds it, and must prevent
+   * the last one from being dropped until f_stat returns.
    *
    * @param f_size functor that is provided the current number of all
    * stats. Note that this is called only once, prior to any calls to f_stat.
@@ -122,8 +109,11 @@ public:
    * main thread. Passes that evict no metrics do not advance the generation.
    *
    * Thread-local consumers can compare this value before using cached metric pointers and discard
-   * their cache when it changes. References held across dispatcher callbacks still require owning
-   * pointers. Generations are local to each thread and must not be compared across threads.
+   * their cache when it changes. Across dispatcher callbacks, holding a `ScopeSharedPtr` keeps
+   * stats alive only for non-evictable scopes; holding evictable stats across callbacks requires a
+   * snapshot such as `StatSnapshot`, `StoreSnapshot`, or `ScopeSnapshot` (or re-checking
+   * `evictionGeneration()` and looking up the stat again on change). Generations are local to each
+   * thread and must not be compared across threads.
    *
    * @return uint64_t the generation, or zero for stores without eviction notifications and before
    * threading is initialized. After threading shuts down it returns the maximum uint64_t value, so
@@ -156,11 +146,13 @@ public:
 
   /**
    * Calls 'fn' for every stat. Note that in the case of overlapping scopes, the
-   * implementation may call fn more than one time for each counter. Iteration
-   * stops if `fn` returns false;
+   * implementation may call fn more than one time for each stat. Implementations
+   * may hold a store mutex while `fn` runs, so `fn` must not create or delete
+   * stats, and the passed reference is valid only until `fn` returns. Iteration
+   * stops if `fn` returns false.
    *
-   * @param fn Function to be run for every counter, or until fn return false.
-   * @return false if fn(counter) return false during iteration, true if every counter was hit.
+   * @param fn Function to be run for every stat, or until fn returns false.
+   * @return false if fn returned false during iteration, true if every stat was hit.
    */
   virtual bool iterate(const IterateFn<Counter>& fn) const PURE;
   virtual bool iterate(const IterateFn<Gauge>& fn) const PURE;

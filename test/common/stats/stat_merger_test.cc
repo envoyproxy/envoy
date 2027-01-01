@@ -5,6 +5,7 @@
 #include "source/common/stats/tag_producer_impl.h"
 #include "source/common/stats/thread_local_store.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_replace.h"
@@ -313,7 +314,7 @@ protected:
 TEST_F(StatMergerThreadLocalTest, DontFilterOutUninitializedGauges) {
   Gauge& g1 = store_.gaugeFromString("newgauge1", Gauge::ImportMode::Uninitialized);
   Gauge& g2 = store_.gaugeFromString("newgauge2", Gauge::ImportMode::Accumulate);
-  std::vector<GaugeSharedPtr> gauges = store_.gauges();
+  std::vector<GaugeSharedPtr> gauges = TestUtil::gauges(store_);
   ASSERT_EQ(2, gauges.size());
   auto gauge1_it = std::find_if(gauges.begin(), gauges.end(), [](const GaugeSharedPtr& gauge) {
     return gauge->name().compare("newgauge1") == 0;

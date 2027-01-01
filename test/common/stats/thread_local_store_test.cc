@@ -190,7 +190,7 @@ public:
 
     EXPECT_TRUE(merge_called);
 
-    std::vector<ParentHistogramSharedPtr> histogram_list = store_->histograms();
+    std::vector<ParentHistogramSharedPtr> histogram_list = TestUtil::histograms(*store_);
 
     HistogramWrapper hist1_cumulative;
     HistogramWrapper hist2_cumulative;
@@ -323,15 +323,15 @@ TEST_F(StatsThreadLocalStoreTest, NoTls) {
   EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 100, _));
   store_->deliverHistogramToSinks(h1, 100);
 
-  EXPECT_EQ(1UL, store_->counters().size());
+  EXPECT_EQ(1UL, TestUtil::counters(*store_).size());
   EXPECT_EQ(&c1, TestUtility::findCounter(*store_, "c1").get());
   EXPECT_EQ(2L, TestUtility::findCounter(*store_, "c1").use_count());
-  EXPECT_EQ(1UL, store_->gauges().size());
-  EXPECT_EQ(&g1, store_->gauges().front().get()); // front() ok when size()==1
-  EXPECT_EQ(2L, store_->gauges().front().use_count());
-  EXPECT_EQ(1UL, store_->textReadouts().size());
-  EXPECT_EQ(&t1, store_->textReadouts().front().get()); // front() ok when size()==1
-  EXPECT_EQ(2L, store_->textReadouts().front().use_count());
+  EXPECT_EQ(1UL, TestUtil::gauges(*store_).size());
+  EXPECT_EQ(&g1, TestUtil::gauges(*store_).front().get()); // front() ok when size()==1
+  EXPECT_EQ(2L, TestUtil::gauges(*store_).front().use_count());
+  EXPECT_EQ(1UL, TestUtil::textReadouts(*store_).size());
+  EXPECT_EQ(&t1, TestUtil::textReadouts(*store_).front().get()); // front() ok when size()==1
+  EXPECT_EQ(2L, TestUtil::textReadouts(*store_).front().use_count());
 
   store_->shutdownThreading();
 }
@@ -372,30 +372,30 @@ TEST_F(StatsThreadLocalStoreTest, Tls) {
   TextReadout& t1 = scope_.textReadoutFromString("t1");
   EXPECT_EQ(&t1, &scope_.textReadoutFromString("t1"));
 
-  EXPECT_EQ(1UL, store_->counters().size());
+  EXPECT_EQ(1UL, TestUtil::counters(*store_).size());
 
   EXPECT_EQ(&c1, TestUtility::findCounter(*store_, "c1").get());
   EXPECT_EQ(2L, TestUtility::findCounter(*store_, "c1").use_count());
-  EXPECT_EQ(1UL, store_->gauges().size());
-  EXPECT_EQ(&g1, store_->gauges().front().get()); // front() ok when size()==1
-  EXPECT_EQ(2L, store_->gauges().front().use_count());
-  EXPECT_EQ(1UL, store_->textReadouts().size());
-  EXPECT_EQ(&t1, store_->textReadouts().front().get()); // front() ok when size()==1
-  EXPECT_EQ(2UL, store_->textReadouts().front().use_count());
+  EXPECT_EQ(1UL, TestUtil::gauges(*store_).size());
+  EXPECT_EQ(&g1, TestUtil::gauges(*store_).front().get()); // front() ok when size()==1
+  EXPECT_EQ(2L, TestUtil::gauges(*store_).front().use_count());
+  EXPECT_EQ(1UL, TestUtil::textReadouts(*store_).size());
+  EXPECT_EQ(&t1, TestUtil::textReadouts(*store_).front().get()); // front() ok when size()==1
+  EXPECT_EQ(2UL, TestUtil::textReadouts(*store_).front().use_count());
 
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
   tls_.shutdownThread();
 
-  EXPECT_EQ(1UL, store_->counters().size());
+  EXPECT_EQ(1UL, TestUtil::counters(*store_).size());
   EXPECT_EQ(&c1, TestUtility::findCounter(*store_, "c1").get());
   EXPECT_EQ(2L, TestUtility::findCounter(*store_, "c1").use_count());
-  EXPECT_EQ(1UL, store_->gauges().size());
-  EXPECT_EQ(&g1, store_->gauges().front().get()); // front() ok when size()==1
-  EXPECT_EQ(2L, store_->gauges().front().use_count());
-  EXPECT_EQ(1UL, store_->textReadouts().size());
-  EXPECT_EQ(&t1, store_->textReadouts().front().get()); // front() ok when size()==1
-  EXPECT_EQ(2L, store_->textReadouts().front().use_count());
+  EXPECT_EQ(1UL, TestUtil::gauges(*store_).size());
+  EXPECT_EQ(&g1, TestUtil::gauges(*store_).front().get()); // front() ok when size()==1
+  EXPECT_EQ(2L, TestUtil::gauges(*store_).front().use_count());
+  EXPECT_EQ(1UL, TestUtil::textReadouts(*store_).size());
+  EXPECT_EQ(&t1, TestUtil::textReadouts(*store_).front().get()); // front() ok when size()==1
+  EXPECT_EQ(2L, TestUtil::textReadouts(*store_).front().use_count());
 }
 
 // counterFromMergedStatName/gaugeFromMergedStatName honor fully-resolved components on the
@@ -547,7 +547,7 @@ TEST_F(StatsThreadLocalStoreTest, HistogramScopeOverlap) {
   ScopeSharedPtr scope2 = store_->createScope("scope.");
   EXPECT_NE(scope1, scope2);
 
-  EXPECT_EQ(0, store_->histograms().size());
+  EXPECT_EQ(0, TestUtil::histograms(*store_).size());
   EXPECT_EQ(0, numTlsHistograms());
 
   // However, stats created in the two same-named scopes will be the same objects.
@@ -564,16 +564,16 @@ TEST_F(StatsThreadLocalStoreTest, HistogramScopeOverlap) {
   // histogram is kept alive by scope2.
   EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 100, _));
   histogram.recordValue(100);
-  EXPECT_EQ(1, store_->histograms().size());
+  EXPECT_EQ(1, TestUtil::histograms(*store_).size());
   EXPECT_EQ(1, numTlsHistograms());
   scope1.reset();
-  EXPECT_EQ(1, store_->histograms().size());
+  EXPECT_EQ(1, TestUtil::histograms(*store_).size());
   EXPECT_EQ(1, numTlsHistograms());
   EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 200, _));
   histogram.recordValue(200);
   EXPECT_EQ(&histogram, &scope2->histogramFromString("histogram", Histogram::Unit::Unspecified));
   scope2.reset();
-  EXPECT_EQ(0, store_->histograms().size());
+  EXPECT_EQ(0, TestUtil::histograms(*store_).size());
   EXPECT_EQ(0, numTlsHistograms());
 
   tls_.shutdownGlobalThreading();
@@ -742,7 +742,7 @@ TEST_F(StatsThreadLocalStoreTest, ScopeDelete) {
 
   ScopeSharedPtr scope1 = store_->createScope("scope1.");
   scope1->counterFromString("c1");
-  EXPECT_EQ(1UL, store_->counters().size());
+  EXPECT_EQ(1UL, TestUtil::counters(*store_).size());
   CounterSharedPtr c1 = TestUtility::findCounter(*store_, "scope1.c1");
   EXPECT_EQ("scope1.c1", c1->name());
 
@@ -751,13 +751,13 @@ TEST_F(StatsThreadLocalStoreTest, ScopeDelete) {
   scope1.reset();
   // The counter is gone from all scopes, but is still held in the local
   // variable c1. Hence, it will not be removed from the allocator or store.
-  EXPECT_EQ(1UL, store_->counters().size());
+  EXPECT_EQ(1UL, TestUtil::counters(*store_).size());
 
   EXPECT_EQ(1L, c1.use_count());
   c1.reset();
   // Removing the counter from the local variable, should now remove it from the
   // allocator.
-  EXPECT_EQ(0UL, store_->counters().size());
+  EXPECT_EQ(0UL, TestUtil::counters(*store_).size());
 
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
@@ -807,7 +807,7 @@ TEST_F(StatsThreadLocalStoreTest, EvictionGeneration) {
   EXPECT_EQ(0, store_->evictionGeneration());
   store_->evictUnused();
   EXPECT_EQ(1, store_->evictionGeneration());
-  EXPECT_TRUE(store_->counters().empty());
+  EXPECT_TRUE(TestUtil::counters(*store_).empty());
 
   store_->evictUnused();
   EXPECT_EQ(1, store_->evictionGeneration());
@@ -860,7 +860,7 @@ TEST_F(StatsEvictionGenerationThreadTest, AdvancesBeforeMetricsAreReleased) {
     });
   });
   mainDispatchBlock();
-  EXPECT_TRUE(store_->counters().empty());
+  EXPECT_TRUE(TestUtil::counters(*store_).empty());
 
   // With the evicted counter destroyed, every thread must resolve a new, zero-valued counter.
   runOnAllWorkersBlocking([&]() {
@@ -918,24 +918,24 @@ TEST_F(StatsThreadLocalStoreTest, Eviction) {
     EXPECT_EQ(&c1, &scope->counterFromString("c1"));
     EXPECT_FALSE(c1.used());
     EXPECT_EQ(1, c1.value());
-    EXPECT_EQ(1UL, store_->counters().size());
+    EXPECT_EQ(1UL, TestUtil::counters(*store_).size());
 
     EXPECT_EQ(&g1, &scope->gaugeFromString("g1", Gauge::ImportMode::Accumulate));
     EXPECT_EQ(&g1, &scope1->gaugeFromString("g1", Gauge::ImportMode::Accumulate));
     EXPECT_FALSE(g1.used());
     EXPECT_EQ(0, g1.value());
-    EXPECT_EQ(1UL, store_->gauges().size());
+    EXPECT_EQ(1UL, TestUtil::gauges(*store_).size());
 
     EXPECT_EQ(&t1, &scope->textReadoutFromString("t1"));
     EXPECT_EQ(&t1, &scope1->textReadoutFromString("t1"));
     EXPECT_FALSE(t1.used());
     EXPECT_EQ("hello", t1.value());
-    EXPECT_EQ(1UL, store_->textReadouts().size());
+    EXPECT_EQ(1UL, TestUtil::textReadouts(*store_).size());
 
     EXPECT_EQ(&h1, &scope->histogramFromString("h1", Histogram::Unit::Unspecified));
     EXPECT_EQ(&h1, &scope1->histogramFromString("h1", Histogram::Unit::Unspecified));
     EXPECT_FALSE(h1.used());
-    EXPECT_EQ(1UL, store_->histograms().size());
+    EXPECT_EQ(1UL, TestUtil::histograms(*store_).size());
   }
 
   // Gauge value was already made zero above
@@ -943,10 +943,10 @@ TEST_F(StatsThreadLocalStoreTest, Eviction) {
   // Eviction removes here.
   EXPECT_CALL(tls_, runOnAllThreads(_, _)).Times(testing::AtLeast(1));
   store_->evictUnused();
-  EXPECT_EQ(0UL, store_->counters().size());
-  EXPECT_EQ(0UL, store_->gauges().size());
-  EXPECT_EQ(0UL, store_->textReadouts().size());
-  EXPECT_EQ(0UL, store_->histograms().size());
+  EXPECT_EQ(0UL, TestUtil::counters(*store_).size());
+  EXPECT_EQ(0UL, TestUtil::gauges(*store_).size());
+  EXPECT_EQ(0UL, TestUtil::textReadouts(*store_).size());
+  EXPECT_EQ(0UL, TestUtil::histograms(*store_).size());
 
   // Make sure no dangling data is on caches and it is safe to use the same metrics.
   {
@@ -990,7 +990,7 @@ TEST_F(StatsThreadLocalStoreTest, EvictionGaugesInterleavedOperations) {
   g1.sub(10); // Make value 0 so it can be marked unused
   store_->evictUnused();
   EXPECT_FALSE(g1.used());
-  EXPECT_EQ(1UL, store_->gauges().size());
+  EXPECT_EQ(1UL, TestUtil::gauges(*store_).size());
 
   // Second pass evicts from scope cache because it is now unused.
   EXPECT_CALL(tls_, runOnAllThreads(_, _)).Times(testing::AtLeast(1));
@@ -1001,7 +1001,7 @@ TEST_F(StatsThreadLocalStoreTest, EvictionGaugesInterleavedOperations) {
   EXPECT_FALSE(scope->findGauge(g1_name.statName()).has_value());
 
   // Verify still in store (allocator) due to held ref
-  EXPECT_EQ(1UL, store_->gauges().size());
+  EXPECT_EQ(1UL, TestUtil::gauges(*store_).size());
 
   // 3. Interleaved PAIRED_ADD (add) on the held reference
   g1_ref->add(5);
@@ -1041,7 +1041,7 @@ TEST_F(StatsThreadLocalStoreTest, EvictionGauges) {
   // First pass marks unused. Note that evictUnused() only removes if it was ALREADY unused.
   store_->evictUnused();
   EXPECT_TRUE(g1.used()); // Value was non-zero, it should stay used.
-  EXPECT_EQ(1UL, store_->gauges().size());
+  EXPECT_EQ(1UL, TestUtil::gauges(*store_).size());
 
   // Second pass would normally evict from scope cache if it was zero, but since it's non-zero,
   // it should stay.
@@ -1054,7 +1054,7 @@ TEST_F(StatsThreadLocalStoreTest, EvictionGauges) {
   EXPECT_EQ(&g1, &(found_gauge.value().get()));
 
   // Verify still in store (allocator)
-  EXPECT_EQ(1UL, store_->gauges().size());
+  EXPECT_EQ(1UL, TestUtil::gauges(*store_).size());
 
   // 2. Now subtract to make it zero and evict
   g1.sub(10);
@@ -1073,7 +1073,7 @@ TEST_F(StatsThreadLocalStoreTest, EvictionGauges) {
   EXPECT_FALSE(scope->findGauge(g1_name.statName()).has_value());
 
   // Verify removed from store
-  EXPECT_EQ(0UL, store_->gauges().size());
+  EXPECT_EQ(0UL, TestUtil::gauges(*store_).size());
 
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
@@ -1137,7 +1137,7 @@ TEST_F(StatsThreadLocalStoreTest, OverlappingScopes) {
   EXPECT_EQ(2UL, c2.value());
 
   // We should dedup when we fetch all counters to handle the overlapping case.
-  EXPECT_EQ(1UL, store_->counters().size());
+  EXPECT_EQ(1UL, TestUtil::counters(*store_).size());
 
   // Gauges should work the same way.
   Gauge& g1 = scope1->gaugeFromString("g", Gauge::ImportMode::Accumulate);
@@ -1149,7 +1149,7 @@ TEST_F(StatsThreadLocalStoreTest, OverlappingScopes) {
   g2.set(1);
   EXPECT_EQ(1UL, g1.value());
   EXPECT_EQ(1UL, g2.value());
-  EXPECT_EQ(1UL, store_->gauges().size());
+  EXPECT_EQ(1UL, TestUtil::gauges(*store_).size());
 
   // TextReadouts should work just like gauges.
   TextReadout& t1 = scope1->textReadoutFromString("b");
@@ -1162,19 +1162,19 @@ TEST_F(StatsThreadLocalStoreTest, OverlappingScopes) {
   t2.set("goodbye");
   EXPECT_EQ("goodbye", t1.value());
   EXPECT_EQ("goodbye", t2.value());
-  EXPECT_EQ(1UL, store_->textReadouts().size());
+  EXPECT_EQ(1UL, TestUtil::textReadouts(*store_).size());
 
   // Deleting scope 1 will call free but will be reference counted. It still leaves scope 2 valid.
   scope1.reset();
   c2.inc();
   EXPECT_EQ(3UL, c2.value());
-  EXPECT_EQ(1UL, store_->counters().size());
+  EXPECT_EQ(1UL, TestUtil::counters(*store_).size());
   g2.set(10);
   EXPECT_EQ(10UL, g2.value());
-  EXPECT_EQ(1UL, store_->gauges().size());
+  EXPECT_EQ(1UL, TestUtil::gauges(*store_).size());
   t2.set("abc");
   EXPECT_EQ("abc", t2.value());
-  EXPECT_EQ(1UL, store_->textReadouts().size());
+  EXPECT_EQ(1UL, TestUtil::textReadouts(*store_).size());
 
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
@@ -1412,10 +1412,10 @@ TEST_P(StatsThreadLocalStoreTagExtractionTest, HistogramsAfterShutdownStayOutOfR
   auto first = store_->createScope("vhost.foo.");
   Histogram& original = first->histogramFromString("h", Histogram::Unit::Bytes);
   ASSERT_EQ(1, producer_->calls_);
-  ASSERT_EQ(1, store_->histograms().size());
+  ASSERT_EQ(1, TestUtil::histograms(*store_).size());
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
-  ASSERT_TRUE(store_->histograms().empty());
+  ASSERT_TRUE(TestUtil::histograms(*store_).empty());
 
   auto second = store_->createScope("vhost.foo.");
   Histogram& histogram = second->histogramFromString("h", Histogram::Unit::Milliseconds);
@@ -1424,10 +1424,10 @@ TEST_P(StatsThreadLocalStoreTagExtractionTest, HistogramsAfterShutdownStayOutOfR
   EXPECT_EQ(original.tags(), histogram.tags());
   EXPECT_EQ(original.tagExtractedStatName(), histogram.tagExtractedStatName());
   EXPECT_EQ(2, producer_->calls_);
-  EXPECT_TRUE(store_->histograms().empty());
+  EXPECT_TRUE(TestUtil::histograms(*store_).empty());
   EXPECT_EQ(&histogram, &second->histogramFromString("h", Histogram::Unit::Milliseconds));
   EXPECT_EQ(2, producer_->calls_);
-  EXPECT_TRUE(store_->histograms().empty());
+  EXPECT_TRUE(TestUtil::histograms(*store_).empty());
 }
 
 TEST_P(StatsThreadLocalStoreTagExtractionTest, HistogramFirstRecordReusesParentTags) {
@@ -1558,7 +1558,7 @@ TEST_P(StatsThreadLocalStoreTagExtractionTest, CounterLimitRejectsExistingAlloca
   const auto overflow = TestUtility::findCounter(*store_, "server.stats_overflow.counter");
   ASSERT_NE(nullptr, overflow.get());
   const uint64_t initial_overflow = overflow->value();
-  const size_t initial_counters = store_->counters().size();
+  const size_t initial_counters = TestUtil::counters(*store_).size();
 
   for (uint64_t i = 1; i <= 2; ++i) {
     Counter& rejected = limited->counterFromString("existing");
@@ -1566,10 +1566,10 @@ TEST_P(StatsThreadLocalStoreTagExtractionTest, CounterLimitRejectsExistingAlloca
     EXPECT_TRUE(rejected.name().empty());
     EXPECT_EQ(initial_overflow + i, overflow->value());
     EXPECT_FALSE(limited->findCounter(existing.statName()));
-    EXPECT_EQ(initial_counters, store_->counters().size());
+    EXPECT_EQ(initial_counters, TestUtil::counters(*store_).size());
     size_t scope_counters = 0;
-    limited->iterate(IterateFn<Counter>([&](const CounterSharedPtr& counter) {
-      EXPECT_EQ(&admitted, counter.get());
+    limited->iterate(IterateFn<Counter>([&](Counter& counter) {
+      EXPECT_EQ(&admitted, &counter);
       ++scope_counters;
       return true;
     }));
@@ -1633,7 +1633,7 @@ TEST_F(StatsThreadLocalStoreTest, DeletedHistogramsExtractTagsAgainWithTls) {
   envoy::config::metrics::v3::StatsConfig config;
   config.mutable_stats_matcher()->set_reject_all(true);
   store_->setStatsMatcher(std::make_unique<StatsMatcherImpl>(config, symbol_table_, context_));
-  EXPECT_TRUE(store_->histograms().empty());
+  EXPECT_TRUE(TestUtil::histograms(*store_).empty());
   auto fresh = store_->createScope("");
   EXPECT_TRUE(fresh->histogramFromString("vhost.foo.h", Histogram::Unit::Bytes).name().empty());
   EXPECT_EQ(1, counting.calls_);
@@ -1646,8 +1646,8 @@ TEST_F(StatsThreadLocalStoreTest, DeletedHistogramsExtractTagsAgainWithTls) {
   EXPECT_EQ(2, counting.calls_);
   EXPECT_EQ(&histogram, &fresh->histogramFromString("vhost.foo.h", Histogram::Unit::Bytes));
   EXPECT_EQ(2, counting.calls_);
-  ASSERT_EQ(1, store_->histograms().size());
-  EXPECT_EQ(&histogram, store_->histograms()[0].get());
+  ASSERT_EQ(1, TestUtil::histograms(*store_).size());
+  EXPECT_EQ(&histogram, TestUtil::histograms(*store_)[0].get());
 }
 
 TEST_F(StatsThreadLocalStoreTest, ExtractAndAppendTagsFixedValue) {
@@ -1816,8 +1816,8 @@ TEST_F(LookupWithStatNameTest, All) {
   ScopeSharedPtr scope3 = scope1->createScope(std::string("foo:\0:.", 7));
   EXPECT_EQ("scope1.foo___.bar", scope3->counterFromString("bar").name());
 
-  EXPECT_EQ(4UL, store_->counters().size());
-  EXPECT_EQ(2UL, store_->gauges().size());
+  EXPECT_EQ(4UL, TestUtil::counters(*store_).size());
+  EXPECT_EQ(2UL, TestUtil::gauges(*store_).size());
 }
 
 TEST_F(LookupWithStatNameTest, NotFound) {
@@ -2455,21 +2455,29 @@ TEST_P(RememberStatsMatcherTest, TextReadoutRejectsAll) { testRejectsAll(lookupT
 
 TEST_P(RememberStatsMatcherTest, TextReadoutAcceptsAll) { testAcceptsAll(lookupTextReadoutFn()); }
 
+TEST_F(StatsThreadLocalStoreTest, ScopeReportsEvictable) {
+  EXPECT_FALSE(store_->rootScope()->evictable());
+  EXPECT_FALSE(store_->createScope("a")->evictable());
+  EXPECT_TRUE(store_->createScope("b", /*evictable=*/true)->evictable());
+}
+
 TEST_F(StatsThreadLocalStoreTest, RemoveRejectedStats) {
   store_->initializeThreading(main_thread_dispatcher_, tls_);
   Counter& counter = scope_.counterFromString("c1");
   Gauge& gauge = scope_.gaugeFromString("g1", Gauge::ImportMode::Accumulate);
   Histogram& histogram = scope_.histogramFromString("h1", Histogram::Unit::Unspecified);
   TextReadout& textReadout = scope_.textReadoutFromString("t1");
-  ASSERT_EQ(1, store_->counters().size()); // "c1".
-  EXPECT_TRUE(&counter == store_->counters()[0].get() ||
-              &counter == store_->counters()[1].get()); // counters() order is non-deterministic.
-  ASSERT_EQ(1, store_->gauges().size());
-  EXPECT_EQ("g1", store_->gauges()[0]->name());
-  ASSERT_EQ(1, store_->histograms().size());
-  EXPECT_EQ("h1", store_->histograms()[0]->name());
-  ASSERT_EQ(1, store_->textReadouts().size());
-  EXPECT_EQ("t1", store_->textReadouts()[0]->name());
+  {
+    const std::vector<CounterSharedPtr> counters = TestUtil::counters(*store_);
+    ASSERT_EQ(1, counters.size()); // "c1".
+    EXPECT_EQ(&counter, counters[0].get());
+  }
+  ASSERT_EQ(1, TestUtil::gauges(*store_).size());
+  EXPECT_EQ("g1", TestUtil::gauges(*store_)[0]->name());
+  ASSERT_EQ(1, TestUtil::histograms(*store_).size());
+  EXPECT_EQ("h1", TestUtil::histograms(*store_)[0]->name());
+  ASSERT_EQ(1, TestUtil::textReadouts(*store_).size());
+  EXPECT_EQ("t1", TestUtil::textReadouts(*store_)[0]->name());
 
   // Will effectively block all stats, and remove all the non-matching stats.
   envoy::config::metrics::v3::StatsConfig stats_config;
@@ -2479,10 +2487,10 @@ TEST_F(StatsThreadLocalStoreTest, RemoveRejectedStats) {
       std::make_unique<StatsMatcherImpl>(stats_config, symbol_table_, context_));
 
   // They can no longer be found.
-  EXPECT_EQ(0, store_->counters().size());
-  EXPECT_EQ(0, store_->gauges().size());
-  EXPECT_EQ(0, store_->histograms().size());
-  EXPECT_EQ(0, store_->textReadouts().size());
+  EXPECT_EQ(0, TestUtil::counters(*store_).size());
+  EXPECT_EQ(0, TestUtil::gauges(*store_).size());
+  EXPECT_EQ(0, TestUtil::histograms(*store_).size());
+  EXPECT_EQ(0, TestUtil::textReadouts(*store_).size());
 
   // However, referencing the previously allocated stats will not crash.
   counter.inc();
@@ -2502,9 +2510,9 @@ TEST_F(StatsThreadLocalStoreTest, AskForRejectedStat) {
   Counter& counter = scope_.counterFromString("c1");
   Gauge& gauge = scope_.gaugeFromString("g1", Gauge::ImportMode::Accumulate);
   TextReadout& text_readout = scope_.textReadoutFromString("t1");
-  ASSERT_EQ(1, store_->counters().size()); // "c1".
-  ASSERT_EQ(1, store_->gauges().size());
-  ASSERT_EQ(1, store_->textReadouts().size());
+  ASSERT_EQ(1, TestUtil::counters(*store_).size()); // "c1".
+  ASSERT_EQ(1, TestUtil::gauges(*store_).size());
+  ASSERT_EQ(1, TestUtil::textReadouts(*store_).size());
 
   // Will effectively block all stats, and remove all the non-matching stats.
   envoy::config::metrics::v3::StatsConfig stats_config;
@@ -2514,9 +2522,9 @@ TEST_F(StatsThreadLocalStoreTest, AskForRejectedStat) {
       std::make_unique<StatsMatcherImpl>(stats_config, symbol_table_, context_));
 
   // They can no longer be found.
-  EXPECT_EQ(0, store_->counters().size());
-  EXPECT_EQ(0, store_->gauges().size());
-  EXPECT_EQ(0, store_->textReadouts().size());
+  EXPECT_EQ(0, TestUtil::counters(*store_).size());
+  EXPECT_EQ(0, TestUtil::gauges(*store_).size());
+  EXPECT_EQ(0, TestUtil::textReadouts(*store_).size());
 
   // Ask for the rejected stats again by name.
   Counter& counter2 = scope_.counterFromString("c1");
@@ -2529,9 +2537,9 @@ TEST_F(StatsThreadLocalStoreTest, AskForRejectedStat) {
   EXPECT_EQ(&text_readout, &text_readout2);
 
   // Verify that new stats were not created.
-  EXPECT_EQ(0, store_->counters().size());
-  EXPECT_EQ(0, store_->gauges().size());
-  EXPECT_EQ(0, store_->textReadouts().size());
+  EXPECT_EQ(0, TestUtil::counters(*store_).size());
+  EXPECT_EQ(0, TestUtil::gauges(*store_).size());
+  EXPECT_EQ(0, TestUtil::textReadouts(*store_).size());
 
   tls_.shutdownGlobalThreading();
   store_->shutdownThreading();
@@ -2810,7 +2818,7 @@ TEST_F(HistogramTest, BasicHistogramSummaryValidate) {
 
   EXPECT_EQ(2, validateMerge());
 
-  NameHistogramMap name_histogram_map = makeHistogramMap(store_->histograms());
+  NameHistogramMap name_histogram_map = makeHistogramMap(TestUtil::histograms(*store_));
   EXPECT_EQ(h1_expected_summary,
             name_histogram_map["h1"]->cumulativeStatistics().quantileSummary());
   EXPECT_EQ(h2_expected_summary,
@@ -2841,7 +2849,7 @@ TEST_F(HistogramTest, BasicHistogramMergeSummary) {
       "B500: 100, B1000: 100, B2500: 100, B5000: 100, B10000: 100, B30000: 100, "
       "B60000: 100, B300000: 100, B600000: 100, B1.8e+06: 100, B3.6e+06: 100";
 
-  NameHistogramMap name_histogram_map = makeHistogramMap(store_->histograms());
+  NameHistogramMap name_histogram_map = makeHistogramMap(TestUtil::histograms(*store_));
   EXPECT_EQ(expected_summary, name_histogram_map["h1"]->cumulativeStatistics().quantileSummary());
   EXPECT_EQ(expected_bucket_summary,
             name_histogram_map["h1"]->cumulativeStatistics().bucketSummary());
@@ -2858,7 +2866,7 @@ TEST_F(HistogramTest, BasicHistogramUsed) {
   EXPECT_CALL(sink_, onHistogramComplete(Ref(h1), 1, _));
   h1.recordValue(1);
 
-  NameHistogramMap name_histogram_map = makeHistogramMap(store_->histograms());
+  NameHistogramMap name_histogram_map = makeHistogramMap(TestUtil::histograms(*store_));
   EXPECT_FALSE(name_histogram_map["h1"]->used());
   EXPECT_FALSE(name_histogram_map["h2"]->used());
 
@@ -2873,7 +2881,7 @@ TEST_F(HistogramTest, BasicHistogramUsed) {
   // Merge histograms again and validate that both h1 and h2 are used.
   store_->mergeHistograms([]() -> void {});
 
-  for (const ParentHistogramSharedPtr& histogram : store_->histograms()) {
+  for (const ParentHistogramSharedPtr& histogram : TestUtil::histograms(*store_)) {
     EXPECT_TRUE(histogram->used());
   }
 }
@@ -2882,8 +2890,8 @@ TEST_F(HistogramTest, ParentHistogramBucketSummaryAndDetail) {
   ScopeSharedPtr scope1 = store_->createScope("scope1.");
   Histogram& histogram = scope_.histogramFromString("histogram", Histogram::Unit::Unspecified);
   store_->mergeHistograms([]() -> void {});
-  ASSERT_EQ(1, store_->histograms().size());
-  ParentHistogramSharedPtr parent_histogram = store_->histograms()[0];
+  ASSERT_EQ(1, TestUtil::histograms(*store_).size());
+  ParentHistogramSharedPtr parent_histogram = TestUtil::histograms(*store_)[0];
   EXPECT_EQ("No recorded values", parent_histogram->bucketSummary());
 
   EXPECT_CALL(sink_, onHistogramComplete(Ref(histogram), 10, _));
@@ -3236,8 +3244,8 @@ TEST_F(HistogramThreadTest, FirstRecordOnEachWorkerSkipsTagExtraction) {
   });
   EXPECT_EQ(1, counting.calls_);
   mergeHistograms();
-  ASSERT_EQ(1, store_->histograms().size());
-  EXPECT_EQ(NumThreads, store_->histograms()[0]->cumulativeStatistics().sampleCount());
+  ASSERT_EQ(1, TestUtil::histograms(*store_).size());
+  EXPECT_EQ(NumThreads, TestUtil::histograms(*store_)[0]->cumulativeStatistics().sampleCount());
 }
 
 TEST_F(HistogramThreadTest, MakeHistogramsAndRecordValues) {
@@ -3248,7 +3256,7 @@ TEST_F(HistogramThreadTest, MakeHistogramsAndRecordValues) {
 
   mergeHistograms();
 
-  auto histograms = store_->histograms();
+  auto histograms = TestUtil::histograms(*store_);
   ASSERT_EQ(1, histograms.size());
   ParentHistogramSharedPtr hist = histograms[0];
   EXPECT_THAT(hist->bucketSummary(),
@@ -3266,7 +3274,7 @@ TEST_F(HistogramThreadTest, MergeWithMostlyEmptyTlsHistograms) {
 
   mergeHistograms();
 
-  auto histograms = store_->histograms();
+  auto histograms = TestUtil::histograms(*store_);
   ASSERT_EQ(1, histograms.size());
   EXPECT_THAT(histograms[0]->bucketSummary(), HasSubstr(" B50(1,1) "));
 }
@@ -3283,7 +3291,7 @@ TEST_F(HistogramThreadTest, MergeDisjointBucketsAcrossTlsHistograms) {
 
   mergeHistograms();
 
-  auto histograms = store_->histograms();
+  auto histograms = TestUtil::histograms(*store_);
   ASSERT_EQ(1, histograms.size());
   EXPECT_THAT(histograms[0]->detailedIntervalBuckets(),
               UnorderedElementsAre(Bucket{42, 1, 1}, Bucket{100, 10, 1}));
@@ -3295,7 +3303,7 @@ TEST_F(HistogramThreadTest, ScopeOverlap) {
   ScopeSharedPtr scope2 = store_->createScope("scope.");
   EXPECT_NE(scope1, scope2);
 
-  EXPECT_EQ(0, store_->histograms().size());
+  EXPECT_EQ(0, TestUtil::histograms(*store_).size());
   EXPECT_EQ(0, numTlsHistograms());
 
   // Histograms created in the two same-named scopes will be the same objects.
@@ -3309,7 +3317,7 @@ TEST_F(HistogramThreadTest, ScopeOverlap) {
 
   // Verify that we have the expected number of TLS histograms since we accessed
   // the histogram on every thread.
-  std::vector<ParentHistogramSharedPtr> histograms = store_->histograms();
+  std::vector<ParentHistogramSharedPtr> histograms = TestUtil::histograms(*store_);
   ASSERT_EQ(1, histograms.size());
   EXPECT_EQ(NumThreads, numTlsHistograms());
 
@@ -3322,7 +3330,7 @@ TEST_F(HistogramThreadTest, ScopeOverlap) {
   // The histogram was created in scope1, which can now be destroyed. But the
   // histogram is kept alive by scope2.
   scope1.reset();
-  histograms = store_->histograms();
+  histograms = TestUtil::histograms(*store_);
   EXPECT_EQ(1, histograms.size());
   EXPECT_EQ(NumThreads, numTlsHistograms());
 
@@ -3347,7 +3355,7 @@ TEST_F(HistogramThreadTest, ScopeOverlap) {
   histograms.clear();
   mergeHistograms();
 
-  EXPECT_EQ(0, store_->histograms().size());
+  EXPECT_EQ(0, TestUtil::histograms(*store_).size());
   EXPECT_EQ(0, numTlsHistograms());
 
   shutdownThreading();
@@ -3839,7 +3847,7 @@ TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingPendingScopeHistogramRelease)
   // sole reference is held by the scope's CentralCacheEntry (not in TLS cache).
   ScopeSharedPtr temp_scope = store_->createScope("pending_shutdown.");
   temp_scope->histogramFromString("h", Histogram::Unit::Unspecified);
-  ASSERT_EQ(1, store_->histograms().size());
+  ASSERT_EQ(1, TestUtil::histograms(*store_).size());
 
   store_->initializeThreading(main_thread_dispatcher_, tls_);
 
@@ -3865,8 +3873,8 @@ TEST_F(StatsThreadLocalStoreTest, ShutdownThreadingConcurrentHistogramRelease) {
   {
     ScopeSharedPtr temp_scope = store_->createScope("concurrent_shutdown.");
     temp_scope->histogramFromString("h", Histogram::Unit::Unspecified);
-    ASSERT_EQ(1, store_->histograms().size());
-    sole_histogram = store_->histograms()[0];
+    ASSERT_EQ(1, TestUtil::histograms(*store_).size());
+    sole_histogram = TestUtil::histograms(*store_)[0];
   }
   ASSERT_EQ(1, sole_histogram.use_count());
 

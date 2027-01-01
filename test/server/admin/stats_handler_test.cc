@@ -4,12 +4,14 @@
 
 #include "source/common/common/regex.h"
 #include "source/common/stats/custom_stat_namespaces_impl.h"
+#include "source/common/stats/store_snapshot.h"
 #include "source/common/stats/tag_producer_impl.h"
 #include "source/common/stats/thread_local_store.h"
 #include "source/server/admin/prometheus_stats.h"
 #include "source/server/admin/stats_handler.h"
 #include "source/server/admin/stats_request.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/mocks/server/admin_stream.h"
 #include "test/mocks/server/instance.h"
 #include "test/mocks/server/server_factory_context.h"
@@ -1423,7 +1425,7 @@ INSTANTIATE_TEST_SUITE_P(IpVersions, AdminInstanceTest,
 
 TEST_P(AdminInstanceTest, TracingStatsDisabled) {
   const std::string& name = admin_.tracingStats().service_forced_.name();
-  for (const Stats::CounterSharedPtr& counter : server_.stats().counters()) {
+  for (const Stats::CounterSharedPtr& counter : Stats::TestUtil::counters(server_.stats())) {
     EXPECT_NE(counter->name(), name) << "Unexpected tracing stat found in server stats: " << name;
   }
 }
@@ -1779,13 +1781,10 @@ TEST_F(StatsHandlerPrometheusDefaultTest, FamiliesFromManyScopesAreNotSplitAcros
   const StatsParams params;
   std::unique_ptr<PrometheusStatsFormatter::OutputFormat> output_format =
       PrometheusStatsFormatter::makeOutputFormat(params, request_headers, response_headers);
-  const std::vector<Stats::CounterSharedPtr> counters = store_->counters();
-  const std::vector<Stats::GaugeSharedPtr> gauges = store_->gauges();
-  const std::vector<Stats::ParentHistogramSharedPtr> histograms = store_->histograms();
-  const std::vector<Stats::TextReadoutSharedPtr> text_readouts;
-  PrometheusStatsFormatter::ChunkedRenderer renderer(counters, gauges, histograms, text_readouts,
-                                                     endpoints_helper_.cm_, params,
-                                                     custom_namespaces_, *output_format, {});
+  const Stats::StoreSnapshot snapshot(*store_, /*include_text_readouts=*/false);
+  PrometheusStatsFormatter::ChunkedRenderer renderer(
+      snapshot.counters(), snapshot.gauges(), snapshot.histograms(), snapshot.textReadouts(),
+      endpoints_helper_.cm_, params, custom_namespaces_, *output_format, {});
 
   std::vector<std::string> chunks;
   bool more_data;
@@ -1845,13 +1844,10 @@ TEST_F(StatsHandlerPrometheusDefaultTest, ScopeFreedBetweenChunks) {
   const StatsParams params;
   std::unique_ptr<PrometheusStatsFormatter::OutputFormat> output_format =
       PrometheusStatsFormatter::makeOutputFormat(params, request_headers, response_headers);
-  const std::vector<Stats::CounterSharedPtr> counters = store_->counters();
-  const std::vector<Stats::GaugeSharedPtr> gauges = store_->gauges();
-  const std::vector<Stats::ParentHistogramSharedPtr> histograms = store_->histograms();
-  const std::vector<Stats::TextReadoutSharedPtr> text_readouts = store_->textReadouts();
-  PrometheusStatsFormatter::ChunkedRenderer renderer(counters, gauges, histograms, text_readouts,
-                                                     endpoints_helper_.cm_, params,
-                                                     custom_namespaces_, *output_format, {});
+  const Stats::StoreSnapshot snapshot(*store_, /*include_text_readouts=*/true);
+  PrometheusStatsFormatter::ChunkedRenderer renderer(
+      snapshot.counters(), snapshot.gauges(), snapshot.histograms(), snapshot.textReadouts(),
+      endpoints_helper_.cm_, params, custom_namespaces_, *output_format, {});
 
   // The first family only holds a root scope stat.
   Buffer::OwnedImpl first_chunk;
@@ -1897,6 +1893,35 @@ envoy_cluster_version{envoy_cluster_name="c2",text_value="v2"} 0
   EXPECT_THAT(chunks[3],
               HasSubstr("envoy_cluster_upstream_rq_time_count{envoy_cluster_name=\"c2\"} 1\n"));
   EXPECT_EQ(5, renderer.metricNameCount());
+}
+
+TEST_F(StatsHandlerPrometheusDefaultTest, PrometheusRequestReleasesSnapshotOnCompletion) {
+  Stats::ScopeSharedPtr scope = store_->createScope("cluster.c1");
+  Stats::Counter& counter = scope->counterFromString("upstream_cx_total");
+  counter.add(10);
+  const uint32_t scope_refs = counter.use_count();
+
+  NiceMock<MockInstance> instance;
+  EXPECT_CALL(admin_stream_, getRequestHeaders()).WillRepeatedly(ReturnRef(request_headers_));
+  EXPECT_CALL(instance, statsConfig()).WillRepeatedly(ReturnRef(stats_config_));
+  EXPECT_CALL(stats_config_, flushOnAdmin()).WillRepeatedly(Return(false));
+  ON_CALL(instance, stats()).WillByDefault(ReturnRef(*store_));
+  ON_CALL(instance, clusterManager()).WillByDefault(ReturnRef(endpoints_helper_.cm_));
+  EXPECT_CALL(instance, api()).WillRepeatedly(ReturnRef(api_));
+  EXPECT_CALL(api_, customStatNamespaces()).WillRepeatedly(ReturnRef(custom_namespaces_));
+
+  StatsHandler handler(instance);
+  request_headers_.setPath("/stats/prometheus");
+  Admin::RequestPtr request = handler.makePrometheusRequest(admin_stream_);
+  Http::TestResponseHeaderMapImpl response_headers;
+  ASSERT_EQ(Http::Code::OK, request->start(response_headers));
+  EXPECT_EQ(scope_refs + 1, counter.use_count());
+
+  Buffer::OwnedImpl data;
+  while (request->nextChunk(data)) {
+  }
+  // Once the final chunk completes, the snapshot is released before `request` is destroyed.
+  EXPECT_EQ(scope_refs, counter.use_count());
 }
 
 } // namespace Server

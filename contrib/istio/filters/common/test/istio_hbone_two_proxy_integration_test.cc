@@ -12,6 +12,7 @@
 
 #include "source/common/common/base64.h"
 
+#include "test/common/stats/stat_test_utility.h"
 #include "test/config/utility.h"
 #include "test/integration/base_integration_test.h"
 #include "test/integration/fake_upstream.h"
@@ -101,7 +102,7 @@ protected:
   Stats::CounterSharedPtr waitForIstioCounter(Stats::Store& store, absl::string_view metric) {
     const std::string extracted = absl::StrCat("istiocustom.", metric);
     for (int i = 0; i < 100; ++i) {
-      for (const auto& counter : store.counters()) {
+      for (const auto& counter : Stats::TestUtil::counters(store)) {
         if (counter->tagExtractedName() == extracted && counter->value() > 0) {
           return counter;
         }
