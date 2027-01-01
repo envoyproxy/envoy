@@ -227,6 +227,7 @@ envoy_cc_library(
         ":stats_params_lib",
         ":utils_lib",
         "//envoy/stats:custom_stat_namespaces_interface",
+        "//envoy/stats:scope_interface",
         "//source/common/buffer:buffer_lib",
         "//source/common/stats:histogram_lib",
         "//source/common/upstream:host_utility_lib",

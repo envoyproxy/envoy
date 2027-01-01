@@ -21,12 +21,19 @@ namespace Server {
 const uint64_t RecentLookupsCapacity = 100;
 
 namespace {
-// Implements a chunked request for Prometheus stats. The stats are snapshotted and grouped by
-// metric family in start(), and nextChunk() renders whole families up to the chunk size.
+// Implements a chunked request for Prometheus stats. The stats are grouped by metric family in
+// start(), and nextChunk() renders whole families up to the chunk size.
 class PrometheusRequest : public Admin::Request {
 public:
   PrometheusRequest(Server::Instance& server, const StatsParams& params, AdminStream& admin_stream)
       : server_(server), params_(params), admin_stream_(admin_stream) {}
+  ~PrometheusRequest() override {
+    // Destroy the formatter before releasing scopes_ since it holds raw pointers to their stats.
+    renderer_.reset();
+    if (eviction_paused_) {
+      server_.stats().resumeEviction();
+    }
+  }
 
   Http::Code start(Http::ResponseHeaderMap& response_headers) override {
     const Http::RequestHeaderMap& request_headers = admin_stream_.getRequestHeaders();
@@ -39,20 +46,19 @@ public:
       server_.flushStats();
     }
 
-    // The snapshots keep the stats alive until the request is done, even if their scopes are
-    // deleted between chunks.
+    // Holding the scopes keeps their stats alive until the request is done, even if the scopes are
+    // deleted between chunks. Pausing eviction keeps the stats from being removed from the scopes.
     Stats::Store& stats = server_.stats();
-    counters_ = stats.counters();
-    gauges_ = stats.gauges();
-    histograms_ = stats.histograms();
-    if (params_.prometheus_text_readouts_) {
-      text_readouts_ = stats.textReadouts();
-    }
+    stats.pauseEviction();
+    eviction_paused_ = true;
+    stats.forEachScope(
+        [this](size_t size) { scopes_.reserve(size); },
+        [this](const Stats::Scope& scope) { scopes_.emplace_back(scope.getConstShared()); });
     output_format_ =
         PrometheusStatsFormatter::makeOutputFormat(params_, request_headers, response_headers);
     renderer_ = std::make_unique<PrometheusStatsFormatter::ChunkedRenderer>(
-        counters_, gauges_, histograms_, text_readouts_, server_.clusterManager(), params_,
-        server_.api().customStatNamespaces(), *output_format_, stats.fixedTags());
+        scopes_, server_.clusterManager(), params_, server_.api().customStatNamespaces(),
+        *output_format_, stats.fixedTags());
     return Http::Code::OK;
   }
 
@@ -69,10 +75,8 @@ private:
   const StatsParams params_;
   AdminStream& admin_stream_;
   Buffer::OwnedImpl response_;
-  std::vector<Stats::CounterSharedPtr> counters_;
-  std::vector<Stats::GaugeSharedPtr> gauges_;
-  std::vector<Stats::ParentHistogramSharedPtr> histograms_;
-  std::vector<Stats::TextReadoutSharedPtr> text_readouts_;
+  bool eviction_paused_{false};
+  std::vector<Stats::ConstScopeSharedPtr> scopes_;
   std::unique_ptr<PrometheusStatsFormatter::OutputFormat> output_format_;
   std::unique_ptr<PrometheusStatsFormatter::ChunkedRenderer> renderer_;
 };
