@@ -216,8 +216,9 @@ Statistics
 ---------------------------
 
 Dynamic-module extension types that receive a factory context emit the following statistics in the shared ``dynamic_modules.`` namespace.
-These stats track failures encountered while loading the extension's configuration. Extension points created without a factory context, such
-as config validators, resource monitors and the upstream HTTP TCP bridge, cannot emit these shared counters. Each one is tagged with
+These stats track failures encountered while loading the extension's configuration. Config validators, resource monitors, TLS handshakers
+and data inputs load their module without a factory context and cannot emit these shared counters. The upstream HTTP TCP bridge loads its
+module without one too, and counts only ``memory_limit_error``. Each one is tagged with
 ``config_name``, set to the configured name of the dynamic-module extension instance — for example the
 :ref:`filter_name
 <envoy_v3_api_field_extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter.filter_name>`
