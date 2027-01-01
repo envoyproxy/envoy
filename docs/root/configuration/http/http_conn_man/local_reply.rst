@@ -24,6 +24,10 @@ The local response content returned by Envoy can be customized. A list of :ref:`
 
 Because of this ordering, ``%RESPONSE_CODE%`` can have different values in ``headers_to_add`` (original code) and ``body_format_override`` (overridden code). If you need the original response code in the body, you can capture it in a response header via ``headers_to_add`` and reference it in the body format using ``%RESP(header-name)%``.
 
+After rewriting and formatting, non-gRPC local replies with status 204 (No Content) or 304
+(Not Modified) have their body discarded. The ``Content-Length`` and ``Content-Type`` headers
+are also removed, including for HEAD requests.
+
 Example of a LocalReplyConfig
 
 .. yamlinclude:: _include/local-reply-content.yaml
