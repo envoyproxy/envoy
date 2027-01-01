@@ -91,6 +91,7 @@ constexpr uint32_t CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA = 0x00200000;
 constexpr uint32_t CLIENT_CONNECT_WITH_DB = 0x00000008;
 constexpr uint32_t CLIENT_CONNECT_ATTRS = 0x00100000;
 constexpr uint32_t CLIENT_SSL = 0x00000800;
+constexpr uint32_t CLIENT_QUERY_ATTRIBUTES = 0x08000000;
 constexpr uint16_t MYSQL_EXT_CL_PLUGIN_AUTH = 0x8;
 constexpr uint32_t MYSQL_MAX_PACKET = 0x00000001;
 constexpr uint8_t MYSQL_CHARSET = 0x21;
@@ -99,6 +100,17 @@ constexpr uint16_t DEFALUT_MYSQL_SERVER_STATUS = 2;
 constexpr uint8_t MYSQL_SQL_STATE_LEN = 5;
 constexpr int NATIVE_PSSWORD_HASH_LENGTH = 20;
 constexpr int OLD_PASSWORD_HASH_LENGTH = 8;
+
+// Column types whose values have a fixed length in the binary protocol.
+constexpr uint8_t MYSQL_TYPE_TINY = 1;
+constexpr uint8_t MYSQL_TYPE_SHORT = 2;
+constexpr uint8_t MYSQL_TYPE_LONG = 3;
+constexpr uint8_t MYSQL_TYPE_FLOAT = 4;
+constexpr uint8_t MYSQL_TYPE_DOUBLE = 5;
+constexpr uint8_t MYSQL_TYPE_NULL = 6;
+constexpr uint8_t MYSQL_TYPE_LONGLONG = 8;
+constexpr uint8_t MYSQL_TYPE_INT24 = 9;
+constexpr uint8_t MYSQL_TYPE_YEAR = 13;
 
 constexpr uint8_t LENENCODINT_1BYTE = 0xfb;
 constexpr uint8_t LENENCODINT_2BYTES = 0xfc;

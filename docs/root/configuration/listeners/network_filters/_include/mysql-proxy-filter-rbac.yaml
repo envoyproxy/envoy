@@ -15,6 +15,7 @@ static_resources:
         typed_config:
           "@type": type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC
           stat_prefix: rbac
+          enforcement_type: CONTINUOUS
           rules:
             action: DENY
             policies:

@@ -62,7 +62,8 @@ following statistics:
 Dynamic Metadata
 ----------------
 
-The MySQL filter emits the following dynamic metadata for each SQL query parsed:
+The MySQL filter emits the following dynamic metadata for each SQL query parsed. The query of a
+prepared statement is parsed when the statement is prepared:
 
 .. csv-table::
   :header: Name, Type, Description
@@ -80,7 +81,13 @@ The dynamic metadata emitted by the MySQL filter can be used in conjunction
 with the RBAC filter to control accesses to individual tables in a
 database. The following configuration snippet shows an example RBAC filter
 configuration that denies SQL queries with _update_ statements to the
-_catalog_ table in the _productdb_ database.
+_catalog_ table in the _productdb_ database. The RBAC filter must check every query and not only the
+first data of the connection, so ``enforcement_type`` must be set to ``CONTINUOUS``.
+
+.. note::
+
+   The filter emits no metadata for a query that it cannot parse, so such a query does not match
+   any rule. Use this in addition to the privileges of the MySQL account and not instead of them.
 
 .. yamlinclude:: _include/mysql-proxy-filter-rbac.yaml
     :path: static_resources.listeners[name=listener_0].filter_chains

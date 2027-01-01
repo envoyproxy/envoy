@@ -20,6 +20,8 @@ private:
 
   DecoderCallbacks& callbacks_;
   MySQLSession session_;
+  uint32_t server_capabilities_{0};
+  bool has_query_attributes_{false};
 };
 
 class DecoderFactoryImpl : public DecoderFactory {

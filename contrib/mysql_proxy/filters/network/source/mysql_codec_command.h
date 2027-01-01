@@ -32,6 +32,7 @@ public:
     Time = 15,
     DelayedInsert = 16,
     ChangeUser = 17,
+    StmtPrepare = 22,
     Daemon = 29,
     ResetConnection = 31,
   };
@@ -49,12 +50,20 @@ public:
   void setDb(const std::string& db);
   void setIsQuery(bool is_query) { is_query_ = is_query; }
   bool isQuery() { return is_query_; }
+  // Must be set before decoding if CLIENT_QUERY_ATTRIBUTES was negotiated, because the text of a
+  // COM_QUERY is then preceded by the query attributes.
+  void setHasQueryAttributes(bool has_query_attributes) {
+    has_query_attributes_ = has_query_attributes;
+  }
 
 private:
+  static DecodeStatus skipQueryAttributes(Buffer::Instance& buffer);
+
   Cmd cmd_;
   std::string data_;
   std::string db_;
   bool is_query_;
+  bool has_query_attributes_{false};
 };
 
 /* CommandResponse has many types. ref https://dev.mysql.com/doc/internals/en/text-protocol.html
