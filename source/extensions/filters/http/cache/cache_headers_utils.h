@@ -1,6 +1,7 @@
 #pragma once
 
 #include <iosfwd>
+#include <memory>
 
 #include "envoy/common/time.h"
 #include "envoy/extensions/filters/http/cache/v3/cache.pb.h"
@@ -139,7 +140,9 @@ public:
 
 private:
   // Stores the matching rules that define whether a header is allowed to be varied.
-  std::vector<Matchers::StringMatcherPtr> allow_list_;
+  // Shared and immutable after construction, so a copy of a VaryAllowList stays valid after the
+  // config that created it is replaced.
+  std::shared_ptr<const std::vector<Matchers::StringMatcherPtr>> allow_list_;
 };
 
 namespace VaryHeaderUtils {

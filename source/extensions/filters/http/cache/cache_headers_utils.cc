@@ -298,14 +298,15 @@ CacheHeadersUtils::parseCommaDelimitedHeader(const Http::HeaderMap::GetResult& e
 VaryAllowList::VaryAllowList(
     const Protobuf::RepeatedPtrField<envoy::type::matcher::v3::StringMatcher>& allow_list,
     Server::Configuration::CommonFactoryContext& context) {
-
+  auto rules = std::make_shared<std::vector<Matchers::StringMatcherPtr>>();
   for (const auto& rule : allow_list) {
-    allow_list_.emplace_back(std::make_unique<Matchers::StringMatcherImpl>(rule, context));
+    rules->emplace_back(std::make_unique<Matchers::StringMatcherImpl>(rule, context));
   }
+  allow_list_ = std::move(rules);
 }
 
 bool VaryAllowList::allowsValue(const absl::string_view vary_value) const {
-  for (const auto& rule : allow_list_) {
+  for (const auto& rule : *allow_list_) {
     if (rule->match(vary_value)) {
       return true;
     }

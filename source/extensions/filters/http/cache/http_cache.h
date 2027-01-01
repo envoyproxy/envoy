@@ -115,7 +115,9 @@ private:
   Key key_;
   std::vector<RawByteRange> request_range_spec_;
   Http::RequestHeaderMapPtr request_headers_;
-  const VaryAllowList& vary_allow_list_;
+  // Held by value: a copy shares the immutable rules, so it stays valid after the filter config
+  // that created it is replaced while an insert is still pending.
+  const VaryAllowList vary_allow_list_;
   // Time when this LookupRequest was created (in response to an HTTP request).
   SystemTime timestamp_;
   RequestCacheControl request_cache_control_;

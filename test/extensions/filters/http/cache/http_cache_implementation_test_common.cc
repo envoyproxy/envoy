@@ -498,6 +498,47 @@ TEST_P(HttpCacheImplementationTest, VaryResponses) {
   EXPECT_EQ(lookup_result_.cache_entry_status_, CacheEntryStatus::Unusable);
 }
 
+// Regression test: an insert context must not depend on the lookup context that created it.
+// UpstreamRequest::onHeaders releases the lookup context right after makeInsertContext(), so the
+// request headers it owned are freed before the response is inserted.
+TEST_P(HttpCacheImplementationTest, VaryInsertAfterLookupContextIsReleased) {
+  const std::string request_path("/path");
+  Http::TestResponseHeaderMapImpl response_headers{
+      {":status", "200"},
+      {"date", formatter_.fromTime(time_system_.systemTime())},
+      {"cache-control", "public,max-age=3600"},
+      {"vary", "accept"}};
+  const std::string body("accept is image/*");
+  request_headers_.setCopy(Http::LowerCaseString("accept"), "image/*");
+
+  LookupContextPtr lookup_miss = lookup(request_path);
+  EXPECT_EQ(lookup_result_.cache_entry_status_, CacheEntryStatus::Unusable);
+  InsertContextPtr inserter =
+      cache()->makeInsertContext(std::move(lookup_miss), encoder_callbacks_);
+  ASSERT_NE(inserter, nullptr);
+  lookup_miss = nullptr;
+  absl::Cleanup destroy_inserter{[&inserter] { inserter->onDestroy(); }};
+
+  bool inserted_headers = false;
+  inserter->insertHeaders(
+      response_headers, ResponseMetadata{time_system_.systemTime()},
+      [&inserted_headers](bool result) { inserted_headers = result; }, /*end_stream=*/false);
+  pumpDispatcher();
+  ASSERT_TRUE(inserted_headers);
+
+  bool inserted_body = false;
+  inserter->insertBody(
+      Buffer::OwnedImpl(body), [&inserted_body](bool result) { inserted_body = result; },
+      /*end_stream=*/true);
+  pumpDispatcher();
+  ASSERT_TRUE(inserted_body);
+
+  // The entry is stored under the value of the varied header from the request, so a lookup with
+  // the same Accept value must hit.
+  LookupContextPtr hit = lookup(request_path);
+  EXPECT_TRUE(expectLookupSuccessWithBodyAndTrailers(hit.get(), body));
+}
+
 TEST_P(HttpCacheImplementationTest, VaryOnDisallowedKey) {
   // Responses will vary on accept.
   const std::string request_path("/path");
