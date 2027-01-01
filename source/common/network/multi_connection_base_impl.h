@@ -32,6 +32,7 @@ public:
 
   /**
    * Create next client connection.
+   * @return nullptr if the connection could not be created; the next attempt is still consumed.
    */
   virtual ClientConnectionPtr createNextConnection(const uint64_t id) PURE;
 
@@ -139,6 +140,9 @@ public:
 
   const Network::ConnectionSocketPtr& getSocket() const override { PANIC("not implemented"); }
 
+protected:
+  bool hasConnection() const { return !connections_.empty(); }
+
 private:
   // ConnectionCallbacks which will be set on an ClientConnection which
   // sends connection events back to the MultiConnectionBaseImpl.
@@ -170,6 +174,7 @@ private:
 
   // Creates a connection to the next address in address_list_ and applies
   // any settings from per_connection_state_ to the newly created connection.
+  // Returns nullptr if no connection could be created for any remaining address.
   ClientConnectionPtr createNextConnection();
 
   // Create a new connection, connects it and scheduled a timer to start another

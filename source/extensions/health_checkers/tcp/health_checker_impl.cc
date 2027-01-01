@@ -107,6 +107,14 @@ void TcpHealthCheckerImpl::TcpActiveHealthCheckSession::onEvent(Network::Connect
     parent_.dispatcher_.deferredDelete(std::move(client_));
   }
 
+  if (event == Network::ConnectionEvent::Connected && send_request_on_connected_) {
+    send_request_on_connected_ = false;
+    sendRequest();
+    if (client_ == nullptr) {
+      return;
+    }
+  }
+
   if (event == Network::ConnectionEvent::Connected && parent_.receive_bytes_.empty()) {
     // In this case we are just testing that we can connect, so immediately succeed. Also, since
     // we are just doing a connection test, close the connection.
@@ -150,19 +158,39 @@ void TcpHealthCheckerImpl::TcpActiveHealthCheckSession::onInterval() {
     client_->addReadFilter(session_callbacks_);
 
     expect_close_ = false;
+    // With happy eyeballs, the connection information before Connected belongs to the first
+    // attempt, which may not be the winning connection. Generate the v1 header only after the
+    // winner is selected so its source and destination addresses are accurate.
+    send_request_on_connected_ = parent_.proxy_protocol_config_ != nullptr &&
+                                 parent_.proxy_protocol_config_->version() ==
+                                     envoy::config::core::v3::ProxyProtocolConfig::V1;
     client_->connect();
     client_->noDelay(true);
   }
 
+  if (!send_request_on_connected_) {
+    sendRequest();
+  }
+}
+
+void TcpHealthCheckerImpl::TcpActiveHealthCheckSession::sendRequest() {
+  ASSERT(client_ != nullptr);
   Buffer::OwnedImpl data;
   bool should_write_data = false;
 
   if (parent_.proxy_protocol_config_ != nullptr) {
     if (parent_.proxy_protocol_config_->version() ==
         envoy::config::core::v3::ProxyProtocolConfig::V1) {
-      auto src_addr = client_->connectionInfoProvider().localAddress()->ip();
-      auto dst_addr = client_->connectionInfoProvider().remoteAddress()->ip();
-      Extensions::Common::ProxyProtocol::generateV1Header(*src_addr, *dst_addr, data);
+      const auto& src_addr = client_->connectionInfoProvider().localAddress();
+      const auto& dst_addr = client_->connectionInfoProvider().remoteAddress();
+      if (src_addr != nullptr && src_addr->ip() != nullptr && dst_addr != nullptr &&
+          dst_addr->ip() != nullptr) {
+        Extensions::Common::ProxyProtocol::generateV1Header(*src_addr->ip(), *dst_addr->ip(), data);
+      } else {
+        // The connection is not TCP over IP, e.g. a pipe or internal additional address won.
+        data.add(absl::StrCat(Extensions::Common::ProxyProtocol::PROXY_PROTO_V1_SIGNATURE,
+                              Extensions::Common::ProxyProtocol::PROXY_PROTO_V1_UNKNOWN, "\r\n"));
+      }
     } else if (parent_.proxy_protocol_config_->version() ==
                envoy::config::core::v3::ProxyProtocolConfig::V2) {
       Extensions::Common::ProxyProtocol::generateV2LocalHeader(data);

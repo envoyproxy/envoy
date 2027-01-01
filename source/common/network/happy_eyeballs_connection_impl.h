@@ -27,7 +27,7 @@ public:
       UpstreamTransportSocketFactory& socket_factory,
       TransportSocketOptionsConstSharedPtr transport_socket_options,
       const Upstream::HostDescriptionConstSharedPtr& host,
-      const ConnectionSocket::OptionsSharedPtr options);
+      const ConnectionSocket::OptionsSharedPtr options, bool count_additional_connection_attempts);
   bool hasNextConnection() override;
   ClientConnectionPtr createNextConnection(const uint64_t id) override;
   size_t nextConnection() override;
@@ -55,6 +55,9 @@ private:
   size_t next_address_ = 0;
   // True if the first connection has been created.
   bool first_connection_created_ = false;
+  // False if additional attempts should not be counted as upstream connections, e.g. for health
+  // checks.
+  const bool count_additional_connection_attempts_;
 };
 
 /**
@@ -76,6 +79,22 @@ private:
 class HappyEyeballsConnectionImpl : public MultiConnectionBaseImpl,
                                     Logger::Loggable<Logger::Id::happy_eyeballs> {
 public:
+  /**
+   * @return a happy eyeballs connection, or nullptr if no connection could be created for any
+   * address in sorted_address_list.
+   */
+  static ClientConnectionPtr
+  create(Event::Dispatcher& dispatcher,
+         const Upstream::HostDescription::SharedConstAddressVector& sorted_address_list,
+         const std::shared_ptr<const Upstream::UpstreamLocalAddressSelector>&
+             upstream_local_address_selector,
+         UpstreamTransportSocketFactory& socket_factory,
+         TransportSocketOptionsConstSharedPtr transport_socket_options,
+         const Upstream::HostDescriptionConstSharedPtr& host,
+         const ConnectionSocket::OptionsSharedPtr options,
+         bool count_additional_connection_attempts);
+
+private:
   HappyEyeballsConnectionImpl(
       Event::Dispatcher& dispatcher,
       const Upstream::HostDescription::SharedConstAddressVector& sorted_address_list,
@@ -84,11 +103,12 @@ public:
       UpstreamTransportSocketFactory& socket_factory,
       TransportSocketOptionsConstSharedPtr transport_socket_options,
       const Upstream::HostDescriptionConstSharedPtr& host,
-      const ConnectionSocket::OptionsSharedPtr options)
+      const ConnectionSocket::OptionsSharedPtr options, bool count_additional_connection_attempts)
       : MultiConnectionBaseImpl(
-            dispatcher, std::make_unique<Network::HappyEyeballsConnectionProvider>(
-                            dispatcher, sorted_address_list, upstream_local_address_selector,
-                            socket_factory, transport_socket_options, host, options)) {}
+            dispatcher,
+            std::make_unique<Network::HappyEyeballsConnectionProvider>(
+                dispatcher, sorted_address_list, upstream_local_address_selector, socket_factory,
+                transport_socket_options, host, options, count_additional_connection_attempts)) {}
 };
 
 } // namespace Network

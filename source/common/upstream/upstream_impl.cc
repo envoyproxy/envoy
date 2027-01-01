@@ -550,6 +550,19 @@ createUpstreamLocalAddressSelector(
   return selector_or_error.value();
 }
 
+bool addressListsEqual(const HostDescription::SharedConstAddressVector& lhs,
+                       const HostDescription::SharedConstAddressVector& rhs) {
+  if (lhs == rhs) {
+    return true;
+  }
+  if (lhs == nullptr || rhs == nullptr) {
+    return false;
+  }
+  return std::equal(lhs->begin(), lhs->end(), rhs->begin(), rhs->end(),
+                    [](const Network::Address::InstanceConstSharedPtr& a,
+                       const Network::Address::InstanceConstSharedPtr& b) { return *a == *b; });
+}
+
 } // namespace
 
 // Allow disabling ALPN checks for transport sockets. See
@@ -650,6 +663,8 @@ HostDescriptionImpl::HostDescriptionImpl(
     : HostDescriptionImplBase(cluster, hostname, dest_address, endpoint_metadata, locality_metadata,
                               locality, health_check_config, priority, creation_status),
       sorted_address_list_or_null_(makeSortedAddressListOrNull(*cluster, address_list)),
+      sorted_health_check_address_list_or_null_(
+          makeHealthCheckAddressListOrNull(health_check_config, sorted_address_list_or_null_)),
       address_(dest_address),
       address_list_or_null_(makeAddressListOrNull(dest_address, address_list)),
       health_check_address_(resolveHealthCheckAddress(health_check_config, dest_address)),
@@ -709,6 +724,23 @@ HostDescriptionImplBase::makeSortedAddressListOrNull(const ClusterInfo& cluster,
       Network::HappyEyeballsConnectionProvider::sortAddresses(address_list, happy_eyeballs_config));
 }
 
+HostDescription::SharedConstAddressVector HostDescriptionImplBase::makeHealthCheckAddressListOrNull(
+    const envoy::config::endpoint::v3::Endpoint::HealthCheckConfig& health_check_config,
+    const SharedConstAddressVector& sorted_address_list) {
+  if (sorted_address_list == nullptr || health_check_config.has_address()) {
+    return {};
+  }
+  if (health_check_config.port_value() == 0) {
+    return sorted_address_list;
+  }
+  auto health_check_addresses = std::make_shared<AddressVector>();
+  health_check_addresses->reserve(sorted_address_list->size());
+  for (const auto& address : *sorted_address_list) {
+    health_check_addresses->push_back(resolveHealthCheckAddress(health_check_config, address));
+  }
+  return health_check_addresses;
+}
+
 Network::UpstreamTransportSocketFactory& HostDescriptionImplBase::resolveTransportSocketFactory(
     const Network::Address::InstanceConstSharedPtr& dest_address,
     const envoy::config::core::v3::Metadata* endpoint_metadata,
@@ -763,16 +795,23 @@ void HostImplBase::setEdsHealthFlag(envoy::config::core::v3::HealthStatus health
   }
 }
 
-Host::CreateConnectionData HostImplBase::createHealthCheckConnection(
+Host::CreateConnectionData HostImplBase::createHealthCheckConnectionImpl(
     Event::Dispatcher& dispatcher,
     Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
-    const envoy::config::core::v3::Metadata* metadata) const {
+    const envoy::config::core::v3::Metadata* metadata,
+    const Network::Address::InstanceConstSharedPtr& health_check_address,
+    const SharedConstAddressVector& sorted_health_check_address_list) const {
   Network::UpstreamTransportSocketFactory& factory =
       (metadata != nullptr)
-          ? resolveTransportSocketFactory(healthCheckAddress(), metadata, transport_socket_options)
+          ? resolveTransportSocketFactory(health_check_address, metadata, transport_socket_options)
           : transportSocketFactory();
-  return createConnection(dispatcher, cluster(), healthCheckAddress(), {}, factory, nullptr,
-                          transport_socket_options, shared_from_this());
+  return createConnection(
+      dispatcher, cluster(), health_check_address,
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.health_check_happy_eyeballs")
+          ? sorted_health_check_address_list
+          : nullptr,
+      factory, nullptr, transport_socket_options, shared_from_this(),
+      /*count_additional_connection_attempts=*/false);
 }
 
 Host::CreateConnectionData HostImplBase::createOrcaReportingConnection(
@@ -861,7 +900,7 @@ Host::CreateConnectionData HostImplBase::createConnection(
     Network::UpstreamTransportSocketFactory& socket_factory,
     const Network::ConnectionSocket::OptionsSharedPtr& options,
     Network::TransportSocketOptionsConstSharedPtr transport_socket_options,
-    HostDescriptionConstSharedPtr host) {
+    HostDescriptionConstSharedPtr host, bool count_additional_connection_attempts) {
   auto source_address_selector = cluster.getUpstreamLocalAddressSelector();
 
   std::optional<Network::Address::InstanceConstSharedPtr> proxy_address =
@@ -899,9 +938,9 @@ Host::CreateConnectionData HostImplBase::createConnection(
         upstream_local_address.socket_options_, connection_transport_socket_options);
   } else if (sorted_address_list != nullptr && sorted_address_list->size() > 1) {
     ENVOY_LOG(debug, "Upstream using happy eyeballs config.");
-    connection = std::make_unique<Network::HappyEyeballsConnectionImpl>(
+    connection = Network::HappyEyeballsConnectionImpl::create(
         dispatcher, sorted_address_list, source_address_selector, socket_factory,
-        transport_socket_options, host, options);
+        transport_socket_options, host, options, count_additional_connection_attempts);
   } else {
     auto upstream_local_address = source_address_selector->getUpstreamLocalAddress(
         address, options, makeOptRefFromPtr(transport_socket_options.get()));
@@ -2741,12 +2780,8 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
       current_priority_hosts.size());
   // Keep track of hosts we're adding (or replacing)
   absl::flat_hash_set<std::string> new_hosts_for_current_priority(new_hosts.size());
-  // Keep track of hosts for which locality is changed.
-  absl::flat_hash_set<std::string> hosts_with_updated_locality_for_current_priority(
-      current_priority_hosts.size());
-  // Keep track of hosts for which active health check flag is changed.
-  absl::flat_hash_set<std::string> hosts_with_active_health_check_flag_changed(
-      current_priority_hosts.size());
+  // Keep track of replaced hosts that should be removed immediately.
+  absl::flat_hash_set<std::string> hosts_to_remove_immediately;
   HostVector final_hosts;
   final_hosts.reserve(new_hosts.size() + current_priority_hosts.size());
   for (const HostSharedPtr& host : new_hosts) {
@@ -2768,18 +2803,27 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
     const bool health_check_address_changed =
         (health_checker_ != nullptr && existing_host_found &&
          *existing_host->healthCheckAddress() != *host->healthCheckAddress());
+    const bool address_list_changed =
+        existing_host_found && existing_host != host &&
+        !addressListsEqual(existing_host->addressListOrNull(), host->addressListOrNull());
+    // When address_list_changed and health_check_address_changed are both false, the health check
+    // address list can only change by toggling an explicit health check address equal to the
+    // primary address (switching the list between null and non-null).
+    const bool health_check_address_list_changed =
+        health_checker_ != nullptr && existing_host_found && existing_host != host &&
+        (existing_host->sortedHealthCheckAddressListOrNull() == nullptr) !=
+            (host->sortedHealthCheckAddressListOrNull() == nullptr);
     bool locality_changed = false;
     locality_changed =
         (existing_host_found && (!LocalityEqualTo()(host->locality(), existing_host->locality())));
-    if (locality_changed) {
-      hosts_with_updated_locality_for_current_priority.emplace(host_address_string);
-    }
-
     const bool active_health_check_flag_changed =
         (health_checker_ != nullptr && existing_host_found &&
          existing_host->disableActiveHealthCheck() != host->disableActiveHealthCheck());
-    if (active_health_check_flag_changed) {
-      hosts_with_active_health_check_flag_changed.emplace(host_address_string);
+    if ((locality_changed || active_health_check_flag_changed ||
+         ((address_list_changed || health_check_address_list_changed) &&
+          !health_check_address_changed)) &&
+        health_checker_ != nullptr && !info()->drainConnectionsOnHostRemoval()) {
+      hosts_to_remove_immediately.emplace(host_address_string);
     }
     const bool endpoint_hostname_changed =
         (existing_host_found && host->hostname() != existing_host->hostname());
@@ -2787,7 +2831,8 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
         (existing_host_found && health_checker_ != nullptr &&
          host->hostnameForHealthChecks() != existing_host->hostnameForHealthChecks());
     const bool hostname_changed = endpoint_hostname_changed || health_check_hostname_changed;
-    const bool skip_inplace_host_update = health_check_address_changed || locality_changed ||
+    const bool skip_inplace_host_update = health_check_address_changed || address_list_changed ||
+                                          health_check_address_list_changed || locality_changed ||
                                           active_health_check_flag_changed || hostname_changed;
 
     // When there is a match and we decided to do in-place update, we potentially update the
@@ -2915,47 +2960,40 @@ bool BaseDynamicClusterImpl::updateDynamicHostList(
   const bool dont_remove_healthy_hosts =
       health_checker_ != nullptr && !info()->drainConnectionsOnHostRemoval();
   if (!current_priority_hosts.empty() && dont_remove_healthy_hosts) {
-    std::erase_if(current_priority_hosts, [&all_new_hosts, &new_hosts_for_current_priority,
-                                           &hosts_with_updated_locality_for_current_priority,
-                                           &hosts_with_active_health_check_flag_changed,
-                                           &final_hosts, &max_host_weight](const HostSharedPtr& p) {
-      const auto address_string = addressToString(p->address());
-      // This host has already been added as a new host in the
-      // new_hosts_for_current_priority. Return false here to make sure that host
-      // reference with older locality gets cleaned up from the priority.
-      if (hosts_with_updated_locality_for_current_priority.contains(address_string)) {
-        return false;
-      }
-      if (hosts_with_active_health_check_flag_changed.contains(address_string)) {
-        return false;
-      }
+    std::erase_if(current_priority_hosts,
+                  [&all_new_hosts, &new_hosts_for_current_priority, &hosts_to_remove_immediately,
+                   &final_hosts, &max_host_weight](const HostSharedPtr& p) {
+                    const auto address_string = addressToString(p->address());
+                    if (hosts_to_remove_immediately.contains(address_string)) {
+                      return false;
+                    }
 
-      if (all_new_hosts.contains(address_string) &&
-          !new_hosts_for_current_priority.contains(address_string)) {
-        // If the address is being completely deleted from this priority, but is
-        // referenced from another priority, then we assume that the other
-        // priority will perform an in-place update to re-use the existing Host.
-        // We should therefore not mark it as PENDING_DYNAMIC_REMOVAL, but
-        // instead remove it immediately from this priority.
-        // Example: health check address changed and priority also changed
-        return false;
-      }
+                    if (all_new_hosts.contains(address_string) &&
+                        !new_hosts_for_current_priority.contains(address_string)) {
+                      // If the address is being completely deleted from this priority, but is
+                      // referenced from another priority, then we assume that the other
+                      // priority will perform an in-place update to re-use the existing Host.
+                      // We should therefore not mark it as PENDING_DYNAMIC_REMOVAL, but
+                      // instead remove it immediately from this priority.
+                      // Example: health check address changed and priority also changed
+                      return false;
+                    }
 
-      // PENDING_DYNAMIC_REMOVAL doesn't apply for the host with disabled active
-      // health check, the host is removed immediately from this priority.
-      if ((!(p->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC) ||
-             p->healthFlagGet(Host::HealthFlag::FAILED_EDS_HEALTH))) &&
-          !p->disableActiveHealthCheck()) {
-        if (p->weight() > max_host_weight) {
-          max_host_weight = p->weight();
-        }
+                    // PENDING_DYNAMIC_REMOVAL doesn't apply for the host with disabled active
+                    // health check, the host is removed immediately from this priority.
+                    if ((!(p->healthFlagGet(Host::HealthFlag::FAILED_ACTIVE_HC) ||
+                           p->healthFlagGet(Host::HealthFlag::FAILED_EDS_HEALTH))) &&
+                        !p->disableActiveHealthCheck()) {
+                      if (p->weight() > max_host_weight) {
+                        max_host_weight = p->weight();
+                      }
 
-        final_hosts.push_back(p);
-        p->healthFlagSet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
-        return true;
-      }
-      return false;
-    });
+                      final_hosts.push_back(p);
+                      p->healthFlagSet(Host::HealthFlag::PENDING_DYNAMIC_REMOVAL);
+                      return true;
+                    }
+                    return false;
+                  });
   }
 
   // At this point we've accounted for all the new hosts as well the hosts that previously

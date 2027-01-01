@@ -5436,6 +5436,38 @@ public:
     allocHealthChecker(yaml);
   }
 
+  void setupDataProxyProtocolV1() {
+    std::string yaml = R"EOF(
+    timeout: 1s
+    interval: 1s
+    unhealthy_threshold: 2
+    healthy_threshold: 2
+    tcp_health_check:
+      proxy_protocol_config:
+        version: v1
+      send:
+        text: "01"
+      receive:
+      - text: "02"
+    )EOF";
+
+    allocHealthChecker(yaml);
+  }
+
+  void setupNoDataProxyProtocolV1() {
+    std::string yaml = R"EOF(
+    timeout: 1s
+    interval: 1s
+    unhealthy_threshold: 2
+    healthy_threshold: 2
+    tcp_health_check:
+      proxy_protocol_config:
+        version: v1
+    )EOF";
+
+    allocHealthChecker(yaml);
+  }
+
   void expectSessionCreate() {
     interval_timer_ = new Event::MockTimer(&dispatcher_);
     timeout_timer_ = new Event::MockTimer(&dispatcher_);
@@ -5984,6 +6016,134 @@ TEST_F(TcpHealthCheckerImplTest, SuccessProxyProtocol) {
   Buffer::OwnedImpl response;
   addUint8(response, 2);
   read_filter_->onData(response, false);
+}
+
+// PROXY protocol v1 headers carry the connection's addresses, which are only final once the
+// connection is established, so the first request is deferred until Connected. Later requests on
+// the reused connection are sent immediately.
+TEST_F(TcpHealthCheckerImplTest, SuccessProxyProtocolV1) {
+  InSequence s;
+
+  setupDataProxyProtocolV1();
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  expectSessionCreate();
+  expectClientCreate();
+  EXPECT_CALL(*timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  std::string written;
+  auto save_write = [&written](Buffer::Instance& data, bool) { written = data.toString(); };
+  EXPECT_CALL(*connection_, write(_, false)).WillOnce(save_write);
+  connection_->raiseEvent(Network::ConnectionEvent::Connected);
+  // The header is generated from the established connection's local and remote addresses.
+  const std::string expected_request = "PROXY TCP4 10.0.0.2 10.0.0.1 40000 443\r\n\x01";
+  EXPECT_EQ(expected_request, written);
+
+  EXPECT_CALL(*timeout_timer_, disableTimer());
+  EXPECT_CALL(*interval_timer_, enableTimer(_, _));
+  Buffer::OwnedImpl response;
+  addUint8(response, 2);
+  read_filter_->onData(response, false);
+
+  written.clear();
+  EXPECT_CALL(*connection_, write(_, false)).WillOnce(save_write);
+  EXPECT_CALL(*timeout_timer_, enableTimer(_, _));
+  interval_timer_->invokeCallback();
+  EXPECT_EQ(expected_request, written);
+
+  EXPECT_EQ(1UL, cluster_->info_->stats_store_.counter("health_check.success").value());
+  EXPECT_EQ(0UL, cluster_->info_->stats_store_.counter("health_check.failure").value());
+}
+
+TEST_F(TcpHealthCheckerImplTest, ProxyProtocolV1WriteFailureOnConnected) {
+  InSequence s;
+
+  setupNoDataProxyProtocolV1();
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      makeTestHost(cluster_->info_, "tcp://127.0.0.1:80")};
+  expectSessionCreate();
+  expectClientCreate();
+  EXPECT_CALL(*connection_, write(_, _)).Times(0);
+  EXPECT_CALL(*timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  // PROXY protocol v1 uses the selected connection addresses, so the write is deferred until the
+  // connection is established.
+  testing::Mock::VerifyAndClearExpectations(connection_);
+
+  EXPECT_CALL(*connection_, write(_, _)).WillOnce([this](Buffer::Instance&, bool) {
+    connection_->raiseEvent(Network::ConnectionEvent::LocalClose);
+  });
+  EXPECT_CALL(event_logger_, logUnhealthy(_, _, _, true, _));
+  EXPECT_CALL(*timeout_timer_, disableTimer());
+  EXPECT_CALL(*interval_timer_, enableTimer(_, _));
+
+  // A synchronous write failure must not continue the Connected event path after the client is
+  // moved to deferred deletion.
+  connection_->raiseEvent(Network::ConnectionEvent::Connected);
+
+  EXPECT_EQ(0UL, cluster_->info_->stats_store_.counter("health_check.success").value());
+  EXPECT_EQ(1UL, cluster_->info_->stats_store_.counter("health_check.failure").value());
+}
+
+TEST_F(TcpHealthCheckerImplTest, ProxyProtocolV1NonIpConnectionWins) {
+  InSequence s;
+
+  setupDataProxyProtocolV1();
+  const auto address = *Network::Utility::resolveUrl("tcp://127.0.0.1:80");
+  const auto pipe_address = *Network::Utility::resolveUrl("unix://hc.sock");
+  cluster_->prioritySet().getMockHostSet(0)->hosts_ = {
+      std::shared_ptr<Upstream::HostImpl>(*HostImpl::create(
+          cluster_->info_, "", address, nullptr, nullptr, 1,
+          std::make_shared<envoy::config::core::v3::Locality>(),
+          envoy::config::endpoint::v3::Endpoint::HealthCheckConfig::default_instance(), 0,
+          envoy::config::core::v3::UNKNOWN, {address, pipe_address}))};
+  expectSessionCreate();
+  new NiceMock<Event::MockTimer>(&dispatcher_);
+  auto* tcp_connection = new NiceMock<Network::MockClientConnection>();
+  auto* pipe_connection = new NiceMock<Network::MockClientConnection>();
+  pipe_connection->stream_info_.downstream_connection_info_provider_->setLocalAddress(nullptr);
+  pipe_connection->stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+      pipe_address);
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).WillOnce(Return(tcp_connection));
+  EXPECT_CALL(*timeout_timer_, enableTimer(_, _));
+  health_checker_->start();
+
+  EXPECT_CALL(dispatcher_, createClientConnection_(_, _, _, _)).WillOnce(Return(pipe_connection));
+  tcp_connection->raiseEvent(Network::ConnectionEvent::RemoteClose);
+
+  std::string written;
+  auto save_write = [&written](Buffer::Instance& data, bool) { written = data.toString(); };
+  EXPECT_CALL(*pipe_connection, addReadFilter(_)).WillOnce(SaveArg<0>(&read_filter_));
+  EXPECT_CALL(*pipe_connection, write(_, false)).WillOnce(save_write);
+  pipe_connection->raiseEvent(Network::ConnectionEvent::Connected);
+  EXPECT_EQ("PROXY UNKNOWN\r\n\x01", written);
+
+  const std::vector<
+      std::pair<Network::Address::InstanceConstSharedPtr, Network::Address::InstanceConstSharedPtr>>
+      non_ip_cases = {
+          {pipe_address, pipe_address},
+          {address, pipe_address},
+          {address, nullptr},
+      };
+  for (const auto& [local_address, remote_address] : non_ip_cases) {
+    EXPECT_CALL(*timeout_timer_, disableTimer());
+    EXPECT_CALL(*interval_timer_, enableTimer(_, _));
+    Buffer::OwnedImpl response;
+    addUint8(response, 2);
+    read_filter_->onData(response, false);
+
+    pipe_connection->stream_info_.downstream_connection_info_provider_->setLocalAddress(
+        local_address);
+    pipe_connection->stream_info_.downstream_connection_info_provider_->setRemoteAddress(
+        remote_address);
+    written.clear();
+    EXPECT_CALL(*pipe_connection, write(_, false)).WillOnce(save_write);
+    EXPECT_CALL(*timeout_timer_, enableTimer(_, _));
+    interval_timer_->invokeCallback();
+    EXPECT_EQ("PROXY UNKNOWN\r\n\x01", written);
+  }
 }
 
 TEST(Printer, HealthStatePrinter) {

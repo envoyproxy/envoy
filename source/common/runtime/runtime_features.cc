@@ -161,6 +161,7 @@ RUNTIME_GUARD(envoy_reloadable_features_geoip_sanitize_geo_headers);
 // See https://github.com/envoyproxy/envoy/issues/48070.
 RUNTIME_GUARD(envoy_reloadable_features_grpc_local_reply_requires_post);
 RUNTIME_GUARD(envoy_reloadable_features_grpc_side_stream_flow_control);
+RUNTIME_GUARD(envoy_reloadable_features_health_check_happy_eyeballs);
 RUNTIME_GUARD(envoy_reloadable_features_hide_transport_failure_reason_in_response_body);
 RUNTIME_GUARD(envoy_reloadable_features_hot_restart_propagate_stat_tags);
 RUNTIME_GUARD(envoy_reloadable_features_http1_allow_query_method);

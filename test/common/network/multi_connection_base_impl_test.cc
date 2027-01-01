@@ -28,7 +28,7 @@ public:
       next_connections_.push_back(std::make_unique<StrictMock<MockClientConnection>>());
     }
   }
-  bool hasNextConnection() override { return created_connections_.size() < connections_; }
+  bool hasNextConnection() override { return next_connection_ < connections_; }
 
   MOCK_METHOD(ClientConnectionPtr, createNextConnection, (const uint64_t), (override));
 
@@ -38,6 +38,7 @@ public:
   // and returns that. It also saves a pointer to that connection into created_connections_ so that
   // it can be interacted with after it has been returned.
   ClientConnectionPtr getNextConnection(const uint64_t) {
+    ++next_connection_;
     auto conn = std::move(next_connections_.front());
     next_connections_.pop_front();
     created_connections_.push_back(conn.get());
@@ -46,7 +47,12 @@ public:
     return conn;
   }
 
-  size_t nextConnection() override { return created_connections_.size(); }
+  ClientConnectionPtr failNextConnection(const uint64_t) {
+    ++next_connection_;
+    return nullptr;
+  }
+
+  size_t nextConnection() override { return next_connection_; }
   size_t totalConnections() override { return connections_; }
 
   const std::vector<StrictMock<MockClientConnection>*>& createdConns() const {
@@ -61,6 +67,7 @@ private:
   std::vector<StrictMock<MockClientConnection>*> created_connections_;
   std::vector<ConnectionCallbacks*> connection_callbacks_;
   std::deque<std::unique_ptr<StrictMock<MockClientConnection>>> next_connections_;
+  size_t next_connection_ = 0;
   const size_t connections_;
 };
 
@@ -81,6 +88,14 @@ public:
         .WillOnce([this, id](uint64_t conn_id) -> auto {
           EXPECT_EQ(connection_provider_->nextConnection(), id);
           return connection_provider_->getNextConnection(conn_id);
+        });
+  }
+
+  void expectConnectionCreationFailure(size_t id) {
+    EXPECT_CALL(*connection_provider_, createNextConnection(_))
+        .WillOnce([this, id](uint64_t conn_id) -> auto {
+          EXPECT_EQ(connection_provider_->nextConnection(), id);
+          return connection_provider_->failNextConnection(conn_id);
         });
   }
 
@@ -159,6 +174,47 @@ TEST_F(MultiConnectionBaseImplTest, ConnectTimeout) {
   // Since there are no more addresses to connect to, the fallback timer will not
   // be rescheduled.
   failover_timer_->invokeCallback();
+}
+
+TEST_F(MultiConnectionBaseImplTest, ConnectTimeoutSkipsFailedConnectionCreation) {
+  setupMultiConnectionImpl(3);
+  startConnect();
+
+  EXPECT_CALL(*connection_provider_, createNextConnection(_))
+      .WillOnce([this](uint64_t id) { return connection_provider_->failNextConnection(id); })
+      .WillOnce([this](uint64_t id) { return connection_provider_->getNextConnection(id); });
+  EXPECT_CALL(*nextConnection(), connect());
+  failover_timer_->invokeCallback();
+
+  EXPECT_EQ(2, createdConnections().size());
+}
+
+TEST_F(MultiConnectionBaseImplTest, ConnectTimeoutLastConnectionCreationFails) {
+  setupMultiConnectionImpl(2);
+  startConnect();
+
+  expectConnectionCreationFailure(1);
+  failover_timer_->invokeCallback();
+  EXPECT_EQ(1, createdConnections().size());
+
+  EXPECT_CALL(*failover_timer_, disableTimer());
+  EXPECT_CALL(*createdConnections()[0], removeConnectionCallbacks(_));
+  connectionCallbacks()[0]->onEvent(ConnectionEvent::Connected);
+}
+
+TEST_F(MultiConnectionBaseImplTest, ConnectFailedLastConnectionCreationFails) {
+  setupMultiConnectionImpl(2);
+  StrictMock<MockConnectionCallbacks> callbacks;
+  impl_->addConnectionCallbacks(callbacks);
+  startConnect();
+
+  expectConnectionCreationFailure(1);
+  EXPECT_CALL(*failover_timer_, disableTimer()).Times(2);
+  EXPECT_CALL(*createdConnections()[0], removeConnectionCallbacks(_));
+  EXPECT_CALL(*createdConnections()[0], addConnectionCallbacks(_))
+      .WillOnce([&](ConnectionCallbacks& c) -> void { EXPECT_EQ(&c, &callbacks); });
+  connectionCallbacks()[0]->onEvent(ConnectionEvent::RemoteClose);
+  EXPECT_EQ(1, createdConnections().size());
 }
 
 TEST_F(MultiConnectionBaseImplTest, ConnectFailed) {
