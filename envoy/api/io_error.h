@@ -50,6 +50,8 @@ public:
     InvalidArgument,
     // No buffer space available.
     NoBufferSpace,
+    // Broken pipe (write to a closed peer).
+    BrokenPipe,
     // Other error codes cannot be mapped to any one above in getErrorCode().
     UnknownError
   };

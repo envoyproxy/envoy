@@ -76,6 +76,8 @@ Api::IoError::IoErrorCode IoSocketError::errorCodeFromErrno(int sys_errno) {
     return IoErrorCode::InvalidArgument;
   case SOCKET_ERROR_NOBUFS:
     return IoErrorCode::NoBufferSpace;
+  case SOCKET_ERROR_PIPE:
+    return IoErrorCode::BrokenPipe;
   default:
     break;
   }

@@ -54,6 +54,15 @@ bool shouldReturnConnReset(bool receive_data_reset, uint64_t pending_data_length
           !Runtime::runtimeFeatureEnabled(
               "envoy.reloadable_features.user_space_socket_read_pending_data_before_rst"));
 }
+
+int closedPeerWriteError(bool receive_data_reset, bool write_broken_pipe) {
+  if ((receive_data_reset || write_broken_pipe) &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.user_space_socket_rst_on_unread_data")) {
+    return receive_data_reset ? SOCKET_ERROR_CONNRESET : SOCKET_ERROR_PIPE;
+  }
+  return SOCKET_ERROR_INVAL;
+}
 } // namespace
 
 const Network::Address::InstanceConstSharedPtr& IoHandleImpl::getCommonInternalAddress() {
@@ -78,6 +87,20 @@ void IoHandleImpl::setAbortiveClose() {
           "envoy.reloadable_features.enable_send_rst_on_user_space_socket")) {
     rst_requested_ = true;
   }
+}
+
+void IoHandleImpl::setRst() {
+  if (receive_data_end_stream_ &&
+      Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.user_space_socket_rst_on_unread_data")) {
+    // Peer already sent FIN (equivalent to TCP_CLOSE_WAIT / SOCK_DONE on Linux): read()
+    // continues to drain pending data and return EOF (0), while write() reports EPIPE.
+    write_broken_pipe_ = true;
+  } else {
+    receive_data_reset_ = true;
+    receive_data_end_stream_ = true;
+  }
+  setNewDataAvailable();
 }
 
 void IoHandleImpl::onPeerDestroy() {
@@ -106,6 +129,17 @@ Api::IoCallUint64Result IoHandleImpl::close() {
       // Record peer destruction before waking Read/Closed events on the peer.
       peer_handle_->onPeerDestroy();
       if (rst_requested_) {
+        peer_handle_->setRst();
+      } else if (pending_received_data_.length() > 0 &&
+                 Runtime::runtimeFeatureEnabled(
+                     "envoy.reloadable_features.enable_send_rst_on_user_space_socket") &&
+                 Runtime::runtimeFeatureEnabled(
+                     "envoy.reloadable_features.user_space_socket_rst_on_unread_data") &&
+                 Runtime::runtimeFeatureEnabled(
+                     "envoy.reloadable_features.user_space_socket_read_pending_data_before_rst")) {
+        // Propagate RST when closing with unread data in the receive buffer (matching TCP behavior
+        // per RFC 1122 section 4.2.2.13). Requires drain-before-RST so already-queued peer bytes
+        // (such as early HTTP responses or TLS close_notify) are not discarded.
         peer_handle_->setRst();
       } else {
         // Notify the peer that it will not receive more data. shutdown(WRITE).
@@ -203,7 +237,8 @@ Api::IoCallUint64Result IoHandleImpl::writev(const Buffer::RawSlice* slices, uin
   }
   // Closed peer.
   if (!peer_handle_) {
-    return {0, Network::IoSocketError::create(SOCKET_ERROR_INVAL)};
+    return {0, Network::IoSocketError::create(
+                   closedPeerWriteError(receive_data_reset_, write_broken_pipe_))};
   }
   // Error: write after close.
   if (peer_handle_->hasReceivedEof()) {
@@ -239,7 +274,8 @@ Api::IoCallUint64Result IoHandleImpl::write(Buffer::Instance& buffer) {
   }
   // Closed peer.
   if (!peer_handle_) {
-    return {0, Network::IoSocketError::create(SOCKET_ERROR_INVAL)};
+    return {0, Network::IoSocketError::create(
+                   closedPeerWriteError(receive_data_reset_, write_broken_pipe_))};
   }
   // Error: write after close.
   if (peer_handle_->hasReceivedEof()) {
