@@ -1,4 +1,5 @@
 #include <chrono>
+#include <limits>
 #include <map>
 #include <optional>
 
@@ -16,6 +17,7 @@
 #include "test/mocks/server/server_factory_context.h"
 #include "test/mocks/stats/mocks.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/test_runtime.h"
 #include "test/test_common/utility.h"
 
 #include "absl/container/flat_hash_set.h"
@@ -39,6 +41,8 @@ namespace Extensions {
 namespace StatSinks {
 namespace OpenTelemetry {
 namespace {
+
+using NumberDataPoint = opentelemetry::proto::metrics::v1::NumberDataPoint;
 
 class OpenTelemetryStatsSinkTests : public testing::Test {
 public:
@@ -774,6 +778,96 @@ TEST_F(OtlpMetricsFlusherTests, DeltaCounterMetric) {
             getTagExtractedName("test_host_counter2"), 5, true);
 }
 
+TEST_F(OtlpMetricsFlusherTests, LargeCumulativeCounterValueIsExportedAsDouble) {
+  OtlpMetricsFlusherImpl flusher(otlpOptions());
+  constexpr uint64_t int64_max = std::numeric_limits<int64_t>::max();
+
+  addCounterToSnapshot("at_limit", 0, int64_max);
+  addCounterToSnapshot("above_limit", 0, int64_max + 1);
+  addCounterToSnapshot("uint64_max", 0, std::numeric_limits<uint64_t>::max());
+
+  auto metrics = flushToSingleRequest(flusher);
+  ASSERT_NE(metrics, nullptr);
+  expectMetricsCount(metrics, 3);
+
+  const auto& at_limit = findSum(metrics, getTagExtractedName("at_limit"))->sum();
+  ASSERT_EQ(1, at_limit.data_points().size());
+  EXPECT_EQ(NumberDataPoint::kAsInt, at_limit.data_points(0).value_case());
+  EXPECT_EQ(std::numeric_limits<int64_t>::max(), at_limit.data_points(0).as_int());
+
+  const auto& above_limit = findSum(metrics, getTagExtractedName("above_limit"))->sum();
+  ASSERT_EQ(1, above_limit.data_points().size());
+  EXPECT_TRUE(above_limit.is_monotonic());
+  EXPECT_EQ(NumberDataPoint::kAsDouble, above_limit.data_points(0).value_case());
+  EXPECT_DOUBLE_EQ(9223372036854775808.0, above_limit.data_points(0).as_double());
+
+  const auto& max_value = findSum(metrics, getTagExtractedName("uint64_max"))->sum();
+  ASSERT_EQ(1, max_value.data_points().size());
+  EXPECT_EQ(NumberDataPoint::kAsDouble, max_value.data_points(0).value_case());
+  EXPECT_DOUBLE_EQ(18446744073709551616.0, max_value.data_points(0).as_double());
+}
+
+TEST_F(OtlpMetricsFlusherTests, LargeDeltaCounterValueIsExportedAsDouble) {
+  OtlpMetricsFlusherImpl flusher(otlpOptions(
+      /*report_counters_as_deltas=*/true, /*report_histograms_as_deltas=*/false,
+      /*emit_tags_as_attributes=*/true, /*use_tag_extracted_name=*/true));
+
+  addCounterToSnapshot("large_delta", uint64_t{1} << 63, 1);
+
+  auto metrics = flushToSingleRequest(flusher);
+  ASSERT_NE(metrics, nullptr);
+  expectMetricsCount(metrics, 1);
+  const auto& sum = findSum(metrics, getTagExtractedName("large_delta"))->sum();
+  EXPECT_EQ(AggregationTemporality::AGGREGATION_TEMPORALITY_DELTA, sum.aggregation_temporality());
+  EXPECT_TRUE(sum.is_monotonic());
+  ASSERT_EQ(1, sum.data_points().size());
+  EXPECT_EQ(NumberDataPoint::kAsDouble, sum.data_points(0).value_case());
+  EXPECT_DOUBLE_EQ(9223372036854775808.0, sum.data_points(0).as_double());
+}
+
+TEST_F(OtlpMetricsFlusherTests, LargeGaugeValueIsExportedAsDouble) {
+  OtlpMetricsFlusherImpl flusher(otlpOptions());
+  constexpr uint64_t int64_max = std::numeric_limits<int64_t>::max();
+
+  addGaugeToSnapshot("small_gauge", 7);
+  addGaugeToSnapshot("at_limit_gauge", int64_max);
+  addGaugeToSnapshot("large_gauge", int64_max + 1);
+
+  auto metrics = flushToSingleRequest(flusher);
+  ASSERT_NE(metrics, nullptr);
+  expectMetricsCount(metrics, 3);
+
+  const auto& small = findGauge(metrics, getTagExtractedName("small_gauge"))->gauge();
+  EXPECT_EQ(NumberDataPoint::kAsInt, small.data_points(0).value_case());
+  EXPECT_EQ(7, small.data_points(0).as_int());
+  const auto& at_limit = findGauge(metrics, getTagExtractedName("at_limit_gauge"))->gauge();
+  EXPECT_EQ(NumberDataPoint::kAsInt, at_limit.data_points(0).value_case());
+  EXPECT_EQ(std::numeric_limits<int64_t>::max(), at_limit.data_points(0).as_int());
+  const auto& large = findGauge(metrics, getTagExtractedName("large_gauge"))->gauge();
+  EXPECT_EQ(NumberDataPoint::kAsDouble, large.data_points(0).value_case());
+  EXPECT_DOUBLE_EQ(9223372036854775808.0, large.data_points(0).as_double());
+}
+
+TEST_F(OtlpMetricsFlusherTests, LargeValuesKeepSignedIntegerWhenRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.otlp_stat_sink_large_values_as_double", "false"}});
+  OtlpMetricsFlusherImpl flusher(otlpOptions());
+
+  addCounterToSnapshot("large_counter", 0, uint64_t{1} << 63);
+  addGaugeToSnapshot("large_gauge", uint64_t{1} << 63);
+
+  auto metrics = flushToSingleRequest(flusher);
+  ASSERT_NE(metrics, nullptr);
+  expectMetricsCount(metrics, 2);
+  const auto& counter = findSum(metrics, getTagExtractedName("large_counter"))->sum();
+  EXPECT_EQ(NumberDataPoint::kAsInt, counter.data_points(0).value_case());
+  EXPECT_LT(counter.data_points(0).as_int(), 0);
+  const auto& gauge = findGauge(metrics, getTagExtractedName("large_gauge"))->gauge();
+  EXPECT_EQ(NumberDataPoint::kAsInt, gauge.data_points(0).value_case());
+  EXPECT_LT(gauge.data_points(0).as_int(), 0);
+}
+
 TEST_F(OtlpMetricsFlusherTests, CumulativeHistogramMetric) {
   OtlpMetricsFlusherImpl flusher(otlpOptions());
 
@@ -997,6 +1091,56 @@ TEST_F(OtlpMetricsFlusherAggregationTests, MetricsWithLabelsAggregationCounter) 
   // data point 2: keyX: valX
   EXPECT_EQ(5, unmapped_metric.sum().data_points()[1].as_int());
   expectAttributes(unmapped_metric.sum().data_points()[1].attributes(), "keyY", "valY");
+}
+
+TEST_F(OtlpMetricsFlusherAggregationTests, AggregatedLargeCounterValueIsExportedAsDouble) {
+  OtlpMetricsFlusherImpl flusher(otlpOptions(true, false, true, true, "", {},
+                                             R"pb( matcher_list {
+             matchers {
+               predicate {
+                 single_predicate {
+                   input {
+                     name: "stat_full_name_match_input"
+                     typed_config {
+                       [type.googleapis.com/
+                        envoy.extensions.matching.common_inputs.stats.v3.StatFullNameMatchInput] {}
+                     }
+                   }
+                   value_match { safe_regex { regex: "test_counter-." } }
+                 }
+               }
+               on_match {
+                 action {
+                   name: "otlp_metric_conversion"
+                   typed_config {
+                     [type.googleapis.com/envoy.extensions.stat_sinks
+                          .open_telemetry.v3.SinkConfig.ConversionAction] {
+                       metric_name: "summed_counter"
+                     }
+                   }
+                 }
+               }
+             }
+           })pb"));
+  // Each delta fits in int64, but their sum does not.
+  addCounterToSnapshot("test_counter-1", uint64_t{1} << 62, 1, true, {{"key", "val"}});
+  addCounterToSnapshot("test_counter-2", uint64_t{1} << 62, 1, true, {{"key", "val"}});
+  addCounterToSnapshot("test_counter-3", 5, 1, true, {{"key", "other"}});
+
+  auto metrics = flushToSingleRequest(flusher);
+  ASSERT_NE(metrics, nullptr);
+  expectMetricsCount(metrics, 1);
+  const auto& sum = findSum(metrics, "summed_counter")->sum();
+  ASSERT_EQ(2, sum.data_points().size());
+  for (const auto& point : sum.data_points()) {
+    if (point.attributes(0).value().string_value() == "val") {
+      EXPECT_EQ(NumberDataPoint::kAsDouble, point.value_case());
+      EXPECT_DOUBLE_EQ(9223372036854775808.0, point.as_double());
+    } else {
+      EXPECT_EQ(NumberDataPoint::kAsInt, point.value_case());
+      EXPECT_EQ(5, point.as_int());
+    }
+  }
 }
 
 TEST_F(OtlpMetricsFlusherAggregationTests, MetricsWithLabelsAggregationGauge) {
