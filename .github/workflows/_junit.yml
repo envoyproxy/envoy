@@ -104,7 +104,7 @@ jobs:
       # So that the step logs are timestamped as things happen.
       PYTHONUNBUFFERED: "1"
     steps:
-    - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+    - uses: actions/checkout@v7.0.0
       with:
         sparse-checkout: ci/junit
     - name: Collect JUnit XML from EngFlow
@@ -127,7 +127,7 @@ jobs:
         WORKFLOWS: ${{ inputs.workflows }}
     - name: Pack it as it is kept
       run: python3 ci/junit/pack.py --junit-dir junit --out runs
-    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+    - uses: actions/upload-artifact@v7.0.2
       with:
         name: junit-${{ strategy.job-index }}
         path: runs
