@@ -274,6 +274,34 @@ public:
     EXPECT_EQ(FilterStatus::Continue, request_owner.transportEnd());
   }
 
+  // Submits a shadow request whose upstream connection is never established. The
+  // pool callbacks are returned so that a test can fail the pending request.
+  Tcp::ConnectionPool::Callbacks* submitPendingConnection() {
+    EXPECT_CALL(cm_, getThreadLocalCluster(_)).WillOnce(Return(&cluster_));
+    EXPECT_CALL(*cluster_.cluster_.info_, maintenanceMode()).WillOnce(Return(false));
+    EXPECT_CALL(cluster_, tcpConnPool(_, _))
+        .WillOnce(Return(Upstream::TcpPoolData([]() {}, &conn_pool_)));
+    EXPECT_CALL(conn_pool_, newConnection(_))
+        .WillOnce([&](Tcp::ConnectionPool::Callbacks& cb) -> Tcp::ConnectionPool::Cancellable* {
+          callbacks_ = &cb;
+          return &cancellable_;
+        });
+
+    auto router_handle = shadow_writer_->submit("shadow_cluster", metadata_, TransportType::Framed,
+                                                ProtocolType::Binary);
+    EXPECT_NE(std::nullopt, router_handle);
+    return callbacks_;
+  }
+
+  // Accessors for the internals of the active shadow router. Friendship with
+  // ShadowRouterImpl and ShadowWriterImpl is not inherited by the TEST_F
+  // subclasses, so the private members have to be reached from here.
+  ShadowRouterImpl& activeRouter() { return *shadow_writer_->tls_->activeRouters().front(); }
+
+  size_t activeRouterCount() { return shadow_writer_->tls_->activeRouters().size(); }
+
+  uint64_t pendingRequestBytes() { return activeRouter().upstream_request_buffer_.length(); }
+
   NiceMock<Upstream::MockThreadLocalCluster> cluster_;
   Tcp::ConnectionPool::ConnectionStatePtr conn_state_;
   NiceMock<Upstream::MockClusterManager> cm_;
@@ -282,6 +310,7 @@ public:
   Envoy::ConnectionPool::MockCancellable cancellable_;
   MessageMetadataSharedPtr metadata_;
   NiceMock<Tcp::ConnectionPool::MockInstance> conn_pool_;
+  Tcp::ConnectionPool::Callbacks* callbacks_{};
   std::shared_ptr<NiceMock<Upstream::MockHost>> host_;
   envoy::config::core::v3::Locality upstream_locality_;
   std::shared_ptr<const RouterStats> stats_;
@@ -413,6 +442,117 @@ TEST_F(ShadowWriterTest, ShadowRequestPoolFailure) {
                                               ProtocolType::Binary);
   EXPECT_NE(std::nullopt, router_handle);
   router_handle->requestOwner().messageEnd();
+}
+
+// A pending request timeout arrives while converter callbacks are still queued
+// for an upstream connection that was never established. The queued callbacks
+// must be discarded instead of being flushed into a protocol converter that was
+// never initialized.
+TEST_F(ShadowWriterTest, ShadowRequestPoolFailurePendingTimeout) {
+  auto* callbacks = submitPendingConnection();
+  ASSERT_NE(nullptr, callbacks);
+
+  // Queue callbacks that need the upstream connection. No messageEnd() yet, so
+  // nothing has been encoded or written.
+  auto& shadow_router = activeRouter();
+  EXPECT_EQ(FilterStatus::Continue, shadow_router.structBegin(""));
+  EXPECT_EQ(FilterStatus::Continue, shadow_router.structEnd());
+  EXPECT_EQ(1UL, activeRouterCount());
+
+  callbacks->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
+                           "pending request timeout", host_);
+
+  // The queued callbacks are dropped, nothing is encoded and the shadow router
+  // stays around until the downstream router is destroyed.
+  EXPECT_EQ(0UL, pendingRequestBytes());
+  EXPECT_EQ(1UL, activeRouterCount());
+
+  shadow_router.onRouterDestroy();
+  EXPECT_EQ(0UL, activeRouterCount());
+}
+
+// An asynchronous pool overflow takes the same onResetStream() branch as a
+// pending timeout, so queued callbacks must be discarded there as well.
+TEST_F(ShadowWriterTest, ShadowRequestPoolFailureOverflowQueuedCallbacks) {
+  auto* callbacks = submitPendingConnection();
+  ASSERT_NE(nullptr, callbacks);
+
+  auto& shadow_router = activeRouter();
+  EXPECT_EQ(FilterStatus::Continue, shadow_router.structBegin(""));
+  EXPECT_EQ(FilterStatus::Continue, shadow_router.structEnd());
+
+  callbacks->onPoolFailure(ConnectionPool::PoolFailureReason::Overflow, "too many connections",
+                           host_);
+
+  EXPECT_EQ(0UL, pendingRequestBytes());
+  EXPECT_EQ(1UL, activeRouterCount());
+
+  shadow_router.onRouterDestroy();
+  EXPECT_EQ(0UL, activeRouterCount());
+}
+
+// The downstream router is destroyed while the shadow request is still queued
+// and not yet ready. The pending pool request is cancelled exactly once and the
+// shadow router is removed. No pool callback follows: the real connection pool
+// destroys a cancelled pending stream and never reports a failure for it.
+TEST_F(ShadowWriterTest, ShadowRequestPoolFailurePendingTimeoutAfterRouterDestroy) {
+  auto* callbacks = submitPendingConnection();
+  ASSERT_NE(nullptr, callbacks);
+
+  auto& shadow_router = activeRouter();
+  EXPECT_EQ(FilterStatus::Continue, shadow_router.structBegin(""));
+  EXPECT_EQ(FilterStatus::Continue, shadow_router.structEnd());
+
+  EXPECT_CALL(cancellable_, cancel(_));
+  shadow_router.onRouterDestroy();
+  EXPECT_EQ(0UL, activeRouterCount());
+
+  // Destroying the deferred-deleted router must not cancel the pool request a
+  // second time.
+  dispatcher_.to_delete_.clear();
+  EXPECT_EQ(0UL, activeRouterCount());
+}
+
+// A queued messageEnd() marks the request as ready, so onRouterDestroy() leaves
+// the shadow router in place until the pending request fails. The failure must
+// clean the router up.
+TEST_F(ShadowWriterTest, ShadowRequestPoolFailurePendingTimeoutAfterRouterDestroyReady) {
+  auto* callbacks = submitPendingConnection();
+  ASSERT_NE(nullptr, callbacks);
+
+  auto& shadow_router = activeRouter();
+  EXPECT_EQ(FilterStatus::Continue, shadow_router.structBegin(""));
+  EXPECT_EQ(FilterStatus::Continue, shadow_router.structEnd());
+  EXPECT_EQ(FilterStatus::Continue, shadow_router.messageEnd());
+
+  shadow_router.onRouterDestroy();
+  EXPECT_EQ(1UL, activeRouterCount());
+
+  callbacks->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
+                           "pending request timeout", host_);
+
+  EXPECT_EQ(0UL, activeRouterCount());
+}
+
+// payload_passthrough mode queues passthrough data for the upstream connection.
+// A pending timeout must not flush it into the uninitialized converter.
+TEST_F(ShadowWriterTest, ShadowRequestPoolFailurePendingTimeoutPassthroughData) {
+  auto* callbacks = submitPendingConnection();
+  ASSERT_NE(nullptr, callbacks);
+
+  auto& shadow_router = activeRouter();
+  Buffer::OwnedImpl passthrough_data;
+  passthrough_data.add("passthrough");
+  EXPECT_EQ(FilterStatus::Continue, shadow_router.passthroughData(passthrough_data));
+
+  callbacks->onPoolFailure(ConnectionPool::PoolFailureReason::PendingTimeout,
+                           "pending request timeout", host_);
+
+  EXPECT_EQ(0UL, pendingRequestBytes());
+  EXPECT_EQ(1UL, activeRouterCount());
+
+  shadow_router.onRouterDestroy();
+  EXPECT_EQ(0UL, activeRouterCount());
 }
 
 TEST_F(ShadowWriterTest, ShadowRequestOnUpstreamDataReplySuccess) {
