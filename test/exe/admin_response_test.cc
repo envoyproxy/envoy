@@ -470,4 +470,32 @@ TEST_F(AdminStreamingTest, TerminateWaitsForInFlightRequestDestruction) {
   EXPECT_TRUE(waitForEnvoyToExit());
 }
 
+// Pausing between detachResponse() and moving request_ must still keep terminateAdminRequests()
+// blocked, because destruction is registered before request_ is cleared.
+TEST_F(AdminStreamingTest, TerminateWaitsWhenPausedBeforeMovingRequest) {
+  AdminResponseSharedPtr response = streamingResponse();
+  waitForHeaders(response);
+  absl::Notification main_synced;
+  main_common_->dispatcherForTest().post([&main_synced]() { main_synced.Notify(); });
+  main_synced.WaitForNotification();
+  ASSERT_EQ(1, response.use_count());
+
+  AdminResponse* response_ptr = response.get();
+  response_ptr->sync().enable();
+  response_ptr->sync().waitOn(AdminResponse::BeforeMoveRequestSync);
+
+  pause_after_run_ = true;
+  std::thread destroy_thread([&response]() { response.reset(); });
+  response_ptr->sync().barrierOn(AdminResponse::BeforeMoveRequestSync);
+
+  adminRequest("/quitquitquit", "POST");
+  EXPECT_FALSE(pause_point_.WaitForNotificationWithTimeout(absl::Milliseconds(200)));
+
+  response_ptr->sync().signal(AdminResponse::BeforeMoveRequestSync);
+  destroy_thread.join();
+  pause_point_.WaitForNotification();
+  resume_.Notify();
+  EXPECT_TRUE(waitForEnvoyToExit());
+}
+
 } // namespace Envoy

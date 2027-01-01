@@ -9,6 +9,8 @@
 
 namespace Envoy {
 
+const char AdminResponse::BeforeMoveRequestSync[] = "before-move-request";
+
 AdminResponse::AdminResponse(Server::Instance& server, absl::string_view path,
                              absl::string_view method, SharedPtrSet response_set)
     : server_(server), opt_admin_(server.admin()), shared_response_set_(response_set) {
@@ -18,19 +20,17 @@ AdminResponse::AdminResponse(Server::Instance& server, absl::string_view path,
 
 AdminResponse::~AdminResponse() {
   cancel();
+  // Register destruction while detaching before moving request_, so terminateAdminRequests() cannot
+  // observe both a null request_ and zero active destructions while this destructor releases stats.
+  shared_response_set_->detachResponse(this, /*destroying_request=*/true);
+  sync_.syncPoint(BeforeMoveRequestSync);
   Server::Admin::RequestPtr request;
   {
     absl::MutexLock lock(mutex_);
     request = std::move(request_);
   }
-  // Track in-flight request destruction while detaching so terminateAdminRequests() waits until
-  // any stats held by the request finish being released before stats_store_ can be destroyed.
-  const bool track_destruction = request != nullptr;
-  shared_response_set_->detachResponse(this, track_destruction);
-  if (track_destruction) {
-    request.reset();
-    shared_response_set_->finishRequestDestruction();
-  }
+  request.reset();
+  shared_response_set_->finishRequestDestruction();
 }
 
 void AdminResponse::getHeaders(HeadersFn fn) {

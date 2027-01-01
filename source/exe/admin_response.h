@@ -5,6 +5,7 @@
 #include "envoy/server/instance.h"
 
 #include "source/common/buffer/buffer_impl.h"
+#include "source/common/common/thread_synchronizer.h"
 #include "source/common/http/header_map_impl.h"
 
 #include "absl/container/flat_hash_set.h"
@@ -92,6 +93,8 @@ public:
   };
   using SharedPtrSet = std::shared_ptr<PtrSet>;
 
+  static const char BeforeMoveRequestSync[];
+
   AdminResponse(Server::Instance& server, absl::string_view path, absl::string_view method,
                 SharedPtrSet response_set);
   ~AdminResponse();
@@ -148,6 +151,11 @@ public:
    */
   bool cancelled() const;
 
+  /**
+   * @return a thread synchronizer for forcing interleavings in tests.
+   */
+  Thread::ThreadSynchronizer& sync() { return sync_; }
+
 private:
   /**
    * Called when the server is terminated. This calls any outstanding
@@ -195,6 +203,7 @@ private:
   mutable absl::Mutex mutex_;
 
   SharedPtrSet shared_response_set_;
+  mutable Thread::ThreadSynchronizer sync_;
 };
 using AdminResponseSharedPtr = std::shared_ptr<AdminResponse>;
 
