@@ -16,6 +16,9 @@
 #include "openssl/evp.h"
 #include "openssl/hmac.h"
 #include "openssl/mem.h"
+#ifndef ENVOY_SSL_OPENSSL
+#include "openssl/mldsa.h"
+#endif
 #include "openssl/rsa.h"
 #include "openssl/sha.h"
 
@@ -188,6 +191,53 @@ Status verifySignatureEd25519(absl::string_view key, absl::string_view signature
   return Status::JwtVerificationFail;
 }
 
+#ifndef ENVOY_SSL_OPENSSL
+// Verifies an ML-DSA signature as RFC 9964 defines it: pure ML-DSA over the JWS signing input,
+// with an empty context string.
+template <size_t SigLen, typename Key>
+Status verifySignatureMlDsaImpl(const Key& key,
+                                int (*verify)(const Key*, const uint8_t*, size_t, const uint8_t*,
+                                              size_t, const uint8_t*, size_t),
+                                absl::string_view signature, absl::string_view signed_data) {
+  if (signature.length() != SigLen) {
+    return Status::JwtMlDsaSignatureWrongLength;
+  }
+  if (verify(&key, castToUChar(signature), signature.length(), castToUChar(signed_data),
+             signed_data.length(), /*context=*/nullptr, /*context_len=*/0) == 1) {
+    return Status::Ok;
+  }
+  ERR_clear_error();
+  return Status::JwtVerificationFail;
+}
+
+Status verifySignatureMlDsa(const MLDSA44_public_key& key, absl::string_view signature,
+                            absl::string_view signed_data) {
+  return verifySignatureMlDsaImpl<MLDSA44_SIGNATURE_BYTES>(key, MLDSA44_verify, signature,
+                                                           signed_data);
+}
+
+Status verifySignatureMlDsa(const MLDSA65_public_key& key, absl::string_view signature,
+                            absl::string_view signed_data) {
+  return verifySignatureMlDsaImpl<MLDSA65_SIGNATURE_BYTES>(key, MLDSA65_verify, signature,
+                                                           signed_data);
+}
+
+Status verifySignatureMlDsa(const MLDSA87_public_key& key, absl::string_view signature,
+                            absl::string_view signed_data) {
+  return verifySignatureMlDsaImpl<MLDSA87_SIGNATURE_BYTES>(key, MLDSA87_verify, signature,
+                                                           signed_data);
+}
+
+// The key's alg is the token's: an AKP key always has an alg, and only a key whose alg matches the
+// token's is tried. So the parameter set comes from the key alone.
+Status verifySignatureAKP(const Jwks::Pubkey& jwk, absl::string_view signature,
+                          absl::string_view signed_data) {
+  return absl::visit(
+      [&](const auto& key) { return verifySignatureMlDsa(*key, signature, signed_data); },
+      jwk.mldsa_key_);
+}
+#endif
+
 bool thumbprintMismatch(const Jwt& jwt, const Jwks::Pubkey& jwk) {
   if (!jwt.x5t_s256_.empty() && !jwk.x5t_s256_.empty()) {
     return jwt.x5t_s256_ != jwk.x5t_s256_;
@@ -219,6 +269,11 @@ Status verifyJwtWithoutTimeChecking(const Jwt& jwt, const Jwks& jwks) {
 
     // The same alg must be used.
     if (!jwk->alg_.empty() && jwk->alg_ != jwt.alg_) {
+      continue;
+    }
+    // ML-DSA is only verified with an AKP key, and an AKP key only verifies ML-DSA. An AKP key
+    // always has an alg, so the check above already ties it to its own parameter set.
+    if ((jwk->kty_ == "AKP") != isMlDsaAlg(jwt.alg_)) {
       continue;
     }
     kid_alg_matched = true;
@@ -284,6 +339,16 @@ Status verifyJwtWithoutTimeChecking(const Jwt& jwt, const Jwks& jwks) {
         return status;
       }
     }
+#ifndef ENVOY_SSL_OPENSSL
+    // OpenSSL builds parse no AKP keys.
+    if (jwk->kty_ == "AKP") {
+      Status status = verifySignatureAKP(*jwk, jwt.signature_, signed_data);
+      // As for Ed25519, a wrong length is an error with the JWT itself.
+      if (status == Status::Ok || status == Status::JwtMlDsaSignatureWrongLength) {
+        return status;
+      }
+    }
+#endif
   }
 
   // Verification failed.

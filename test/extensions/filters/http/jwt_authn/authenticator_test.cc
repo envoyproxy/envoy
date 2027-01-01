@@ -8,6 +8,7 @@
 #include "source/extensions/filters/http/jwt_authn/authenticator.h"
 #include "source/extensions/filters/http/jwt_authn/filter_config.h"
 
+#include "test/common/jwt/ml_dsa_test_vectors.h"
 #include "test/extensions/filters/http/common/mock.h"
 #include "test/extensions/filters/http/jwt_authn/mock.h"
 #include "test/extensions/filters/http/jwt_authn/test_common.h"
@@ -1166,6 +1167,131 @@ TEST_F(AuthenticatorTest, TestInvalidPubkeyKey) {
   Http::TestRequestHeaderMapImpl headers{{"Authorization", "Bearer " + std::string(GoodToken)}};
   expectVerifyStatus(Status::JwksPemBadBase64, headers);
 }
+
+// The numeric value of a Status is what failed_status_in_metadata publishes as "code", so adding a
+// Status must not renumber the existing ones.
+TEST(AuthenticatorStatusTest, FailedStatusCodesKeepTheirNumbers) {
+  EXPECT_EQ(enumToInt(Status::JwtMissed), 1);
+  EXPECT_EQ(enumToInt(Status::JwtExpired), 3);
+  EXPECT_EQ(enumToInt(Status::JwtUnknownIssuer), 24);
+  EXPECT_EQ(enumToInt(Status::JwtAudienceNotAllowed), 25);
+  EXPECT_EQ(enumToInt(Status::JwksFetchFail), 40);
+  EXPECT_EQ(enumToInt(Status::JwtAlgorithmNotAllowed), 73);
+  EXPECT_EQ(enumToInt(Status::JwtMlDsaSignatureWrongLength), 74);
+  EXPECT_EQ(enumToInt(Status::JwksAKPKeyNotSupported), 82);
+  EXPECT_EQ(enumToInt(Status::JwksAKPKeyHasPriv), 83);
+}
+
+#ifndef ENVOY_SSL_OPENSSL
+
+// ML-DSA (RFC 9964) through the authenticator. The ML-DSA test tokens carry no audience.
+class AuthenticatorMlDsaTest : public AuthenticatorTest {
+public:
+  void SetUp() override {
+    TestUtility::loadFromYaml(ExampleConfig, proto_config_);
+    provider().clear_audiences();
+  }
+
+  JwtProvider& provider() {
+    return (*proto_config_.mutable_providers())[std::string(ProviderName)];
+  }
+
+  // The RSA keys of PublicKey, with an ML-DSA-65 AKP key beside them.
+  void expectFetchMixedJwks() {
+    std::string mixed = PublicKey;
+    const std::string keys = R"("keys": [)";
+    mixed.insert(mixed.find(keys) + keys.size(),
+                 JwtVerify::akpJwk("ML-DSA-65", "mldsa65", JwtVerify::MlDsa65PublicKey) + ",");
+    EXPECT_CALL(*raw_fetcher_, fetch(_, _))
+        .WillOnce([mixed](Tracing::Span&, JwksFetcher::JwksReceiver& receiver) {
+          auto jwks = Jwks::createFrom(mixed, Jwks::JWKS);
+          ASSERT_EQ(jwks->getStatus(), Status::Ok);
+          ASSERT_GT(jwks->keys().size(), 1);
+          ASSERT_EQ(jwks->keys()[0]->kty_, "AKP");
+          receiver.onJwksSuccess(std::move(jwks));
+        });
+  }
+
+  void expectVerifyStatus(Status expected_status, const std::string& token) {
+    Http::TestRequestHeaderMapImpl headers{{"Authorization", "Bearer " + token}};
+    AuthenticatorTest::expectVerifyStatus(expected_status, headers);
+  }
+
+  JwtCache& jwtCache() {
+    return filter_config_->getJwksCache().findByProvider(std::string(ProviderName))->getJwtCache();
+  }
+};
+
+// One JWKS with RSA and AKP keys verifies both RS256 and ML-DSA tokens, each with its own key.
+TEST_F(AuthenticatorMlDsaTest, MixedRsaAndAkpJwks) {
+  createAuthenticator();
+  expectFetchMixedJwks();
+
+  expectVerifyStatus(Status::Ok, JwtVerify::JwtMlDsa65);
+  expectVerifyStatus(Status::Ok, GoodToken);
+  expectVerifyStatus(Status::Ok, JwtVerify::JwtMlDsa65NoKid);
+  // Signed by another ML-DSA-65 key.
+  expectVerifyStatus(Status::JwtVerificationFail, JwtVerify::JwtMlDsa65WrongKey);
+  // The kid names the RSA key, which does not verify ML-DSA.
+  expectVerifyStatus(Status::JwksKidAlgMismatch, JwtVerify::JwtMlDsa65RsaKid);
+}
+
+// An empty allowed_algorithms accepts ML-DSA, as it does every algorithm.
+TEST_F(AuthenticatorMlDsaTest, AllowedAlgorithmsEmptyAcceptsMlDsa) {
+  ASSERT_EQ(provider().allowed_algorithms_size(), 0);
+  createAuthenticator();
+  expectFetchMixedJwks();
+  expectVerifyStatus(Status::Ok, JwtVerify::JwtMlDsa65);
+}
+
+TEST_F(AuthenticatorMlDsaTest, AllowedAlgorithmsRejectsMlDsa) {
+  provider().add_allowed_algorithms(JwtProvider::RS256);
+  createAuthenticator();
+  expectFetchMixedJwks();
+
+  expectVerifyStatus(Status::JwtAlgorithmNotAllowed, JwtVerify::JwtMlDsa65);
+  expectVerifyStatus(Status::Ok, GoodToken);
+}
+
+TEST_F(AuthenticatorMlDsaTest, AllowedAlgorithmsOnlyMlDsa) {
+  provider().add_allowed_algorithms(JwtProvider::ML_DSA_65);
+  createAuthenticator();
+  expectFetchMixedJwks();
+
+  expectVerifyStatus(Status::Ok, JwtVerify::JwtMlDsa65);
+  expectVerifyStatus(Status::JwtAlgorithmNotAllowed, GoodToken);
+  expectVerifyStatus(Status::JwtAlgorithmNotAllowed, JwtVerify::JwtMlDsa44);
+}
+
+// An ML-DSA-65 token is larger than the default jwt_max_token_size of 4096 bytes: it verifies, but
+// is not cached.
+TEST_F(AuthenticatorMlDsaTest, LargeTokenNotCached) {
+  ASSERT_GT(JwtVerify::JwtMlDsa65.size(), 4096);
+  provider().mutable_jwt_cache_config()->set_jwt_cache_size(100);
+  createAuthenticator();
+  expectFetchMixedJwks();
+
+  expectVerifyStatus(Status::Ok, GoodToken);
+  EXPECT_NE(jwtCache().lookup(GoodToken), nullptr);
+
+  expectVerifyStatus(Status::Ok, JwtVerify::JwtMlDsa65);
+  EXPECT_EQ(jwtCache().lookup(JwtVerify::JwtMlDsa65), nullptr);
+  // Verified again, not served from the cache.
+  expectVerifyStatus(Status::Ok, JwtVerify::JwtMlDsa65);
+  EXPECT_EQ(jwtCache().lookup(JwtVerify::JwtMlDsa65), nullptr);
+}
+
+TEST_F(AuthenticatorMlDsaTest, LargeTokenCachedWithLargerMaxTokenSize) {
+  provider().mutable_jwt_cache_config()->set_jwt_cache_size(100);
+  provider().mutable_jwt_cache_config()->set_jwt_max_token_size(8192);
+  createAuthenticator();
+  expectFetchMixedJwks();
+
+  expectVerifyStatus(Status::Ok, JwtVerify::JwtMlDsa65);
+  EXPECT_NE(jwtCache().lookup(JwtVerify::JwtMlDsa65), nullptr);
+}
+
+#endif // ENVOY_SSL_OPENSSL
 
 class AuthenticatorJwtCacheTest : public testing::Test {
 public:

@@ -34,6 +34,23 @@ namespace {
 using JwtVerify::Jwks;
 using JwtVerify::Status;
 
+// The JWT header "alg" value for an algorithm. Most match their enum name; those whose JOSE
+// names are not valid enum names are mapped here.
+std::string jwtAlgName(JwtProvider::Algorithm alg) {
+  switch (alg) {
+  case JwtProvider::EDDSA:
+    return "EdDSA";
+  case JwtProvider::ML_DSA_44:
+    return std::string(JwtVerify::MlDsa44Alg);
+  case JwtProvider::ML_DSA_65:
+    return std::string(JwtVerify::MlDsa65Alg);
+  case JwtProvider::ML_DSA_87:
+    return std::string(JwtVerify::MlDsa87Alg);
+  default:
+    return JwtProvider::Algorithm_Name(alg);
+  }
+}
+
 class JwksDataImpl : public JwksCache::JwksData, public Logger::Loggable<Logger::Id::jwt> {
 public:
   JwksDataImpl(const JwtProvider& jwt_provider,
@@ -49,10 +66,7 @@ public:
     audiences_ = std::make_unique<JwtVerify::CheckAudience>(audiences);
 
     for (const int alg : jwt_provider_.allowed_algorithms()) {
-      allowed_algorithms_.insert(
-          alg == JwtProvider::EDDSA
-              ? "EdDSA"
-              : JwtProvider::Algorithm_Name(static_cast<JwtProvider::Algorithm>(alg)));
+      allowed_algorithms_.insert(jwtAlgName(static_cast<JwtProvider::Algorithm>(alg)));
     }
 
     if (jwt_provider_.has_subjects()) {
