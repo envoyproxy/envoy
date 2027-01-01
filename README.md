@@ -117,7 +117,7 @@ Builds for the ppc64le architecture are not covered by the envoy security policy
 
 ### Other builds
 
-[![Jenkins](https://ibmz-ci.osuosl.org/buildStatus/icon?job=Envoy_IBMZ_CI&subject=s390x%20build)](https://ibmz-ci.osuosl.org/job/Envoy_IBMZ_CI/)
+s390x build
 
 ## Releases
 
