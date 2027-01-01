@@ -25,10 +25,13 @@ MtlsAuthenticatedMatcher::MtlsAuthenticatedMatcher(
   }
 }
 
-bool MtlsAuthenticatedMatcher::matches(const Network::Connection& connection,
+bool MtlsAuthenticatedMatcher::matches(OptRef<const Network::Connection> connection,
                                        const Envoy::Http::RequestHeaderMap&,
                                        const StreamInfo::StreamInfo&) const {
-  const auto& ssl = connection.ssl();
+  if (!connection.has_value()) {
+    return false;
+  }
+  const auto& ssl = connection->ssl();
   if (!ssl) { // connection was not authenticated
     return false;
   }

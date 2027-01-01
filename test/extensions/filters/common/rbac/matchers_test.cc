@@ -43,6 +43,12 @@ void checkMatcher(
   EXPECT_EQ(expected, matcher.matches(connection, headers, info));
 }
 
+void checkMatcherNoConnection(
+    const RBAC::Matcher& matcher, bool expected,
+    const StreamInfo::StreamInfo& info = NiceMock<StreamInfo::MockStreamInfo>()) {
+  EXPECT_EQ(expected, matcher.matches(std::nullopt, Envoy::Http::TestRequestHeaderMapImpl(), info));
+}
+
 PortRangeMatcher createPortRangeMatcher(envoy::type::v3::Int32Range range) { return {range}; }
 
 TEST(AlwaysMatcher, AlwaysMatches) { checkMatcher(RBAC::AlwaysMatcher(), true); }
@@ -2197,6 +2203,127 @@ TEST(UriTemplateMatcher, PathMatchingWithParameters) {
     headers.setPath("/bar/lang;ver=1/target;foo=bar");
     checkMatcher(matcher, false, Envoy::Network::MockConnection(), headers, info);
   }
+}
+
+class NoConnectionTest : public testing::Test {
+protected:
+  NoConnectionTest() {
+    info_.downstream_connection_info_provider_->setLocalAddress(
+        Envoy::Network::Utility::parseInternetAddressNoThrow("1.2.3.4", 123, false));
+    info_.downstream_connection_info_provider_->setDirectRemoteAddressForTest(
+        Envoy::Network::Utility::parseInternetAddressNoThrow("4.5.6.7", 456, false));
+    info_.downstream_connection_info_provider_->setRemoteAddress(
+        Envoy::Network::Utility::parseInternetAddressNoThrow("8.9.10.11", 456, false));
+  }
+
+  envoy::config::rbac::v3::Principal principalWithIp(
+      envoy::config::core::v3::CidrRange* (envoy::config::rbac::v3::Principal::*mutator)(),
+      const std::string& address) {
+    envoy::config::rbac::v3::Principal principal;
+    auto* cidr = (principal.*mutator)();
+    cidr->set_address_prefix(address);
+    cidr->mutable_prefix_len()->set_value(32);
+    return principal;
+  }
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> factory_context_;
+  NiceMock<StreamInfo::MockStreamInfo> info_;
+};
+
+TEST_F(NoConnectionTest, SourceIp) {
+  auto matcher = Matcher::create(
+      principalWithIp(&envoy::config::rbac::v3::Principal::mutable_source_ip, "12.13.14.15"),
+      factory_context_);
+  checkMatcherNoConnection(*matcher, false, info_);
+}
+
+TEST_F(NoConnectionTest, StreamInfoIps) {
+  auto direct_remote = Matcher::create(
+      principalWithIp(&envoy::config::rbac::v3::Principal::mutable_direct_remote_ip, "4.5.6.7"),
+      factory_context_);
+  checkMatcherNoConnection(*direct_remote, true, info_);
+
+  auto remote = Matcher::create(
+      principalWithIp(&envoy::config::rbac::v3::Principal::mutable_remote_ip, "8.9.10.11"),
+      factory_context_);
+  checkMatcherNoConnection(*remote, true, info_);
+
+  auto other_remote = Matcher::create(
+      principalWithIp(&envoy::config::rbac::v3::Principal::mutable_remote_ip, "8.9.10.12"),
+      factory_context_);
+  checkMatcherNoConnection(*other_remote, false, info_);
+}
+
+TEST_F(NoConnectionTest, DestinationIpAndPort) {
+  envoy::config::rbac::v3::Permission ip_permission;
+  auto* cidr = ip_permission.mutable_destination_ip();
+  cidr->set_address_prefix("1.2.3.4");
+  cidr->mutable_prefix_len()->set_value(32);
+  auto ip_matcher = Matcher::create(ip_permission, ProtobufMessage::getStrictValidationVisitor(),
+                                    factory_context_);
+  checkMatcherNoConnection(*ip_matcher, true, info_);
+
+  envoy::config::rbac::v3::Permission port_permission;
+  port_permission.set_destination_port(123);
+  auto port_matcher = Matcher::create(
+      port_permission, ProtobufMessage::getStrictValidationVisitor(), factory_context_);
+  checkMatcherNoConnection(*port_matcher, true, info_);
+
+  port_permission.set_destination_port(124);
+  auto other_port_matcher = Matcher::create(
+      port_permission, ProtobufMessage::getStrictValidationVisitor(), factory_context_);
+  checkMatcherNoConnection(*other_port_matcher, false, info_);
+}
+
+TEST_F(NoConnectionTest, Authenticated) {
+  envoy::config::rbac::v3::Principal principal;
+  principal.mutable_authenticated();
+  auto any_principal = Matcher::create(principal, factory_context_);
+  checkMatcherNoConnection(*any_principal, false, info_);
+
+  principal.mutable_authenticated()->mutable_principal_name()->set_exact("foo");
+  auto named_principal = Matcher::create(principal, factory_context_);
+  checkMatcherNoConnection(*named_principal, false, info_);
+}
+
+// Without a connection, indexed authenticated principals don't match and the rest of the list
+// still runs.
+TEST_F(NoConnectionTest, IndexedAuthenticatedPrincipals) {
+  envoy::config::rbac::v3::Principal principal;
+  auto* ids = principal.mutable_or_ids();
+  ids->add_ids()->mutable_authenticated()->mutable_principal_name()->set_exact("foo");
+  ids->add_ids()->mutable_authenticated()->mutable_principal_name()->set_prefix("bar");
+  auto authenticated_only = Matcher::create(principal, factory_context_);
+  checkMatcherNoConnection(*authenticated_only, false, info_);
+
+  *ids->add_ids() =
+      principalWithIp(&envoy::config::rbac::v3::Principal::mutable_direct_remote_ip, "4.5.6.7");
+  auto with_direct_remote_ip = Matcher::create(principal, factory_context_);
+  checkMatcherNoConnection(*with_direct_remote_ip, true, info_);
+}
+
+TEST_F(NoConnectionTest, RequestedServerName) {
+  envoy::config::rbac::v3::Permission permission;
+  permission.mutable_requested_server_name()->set_exact("example.com");
+  auto matcher =
+      Matcher::create(permission, ProtobufMessage::getStrictValidationVisitor(), factory_context_);
+  checkMatcherNoConnection(*matcher, false, info_);
+}
+
+TEST_F(NoConnectionTest, MtlsAuthenticated) {
+  envoy::extensions::rbac::principals::mtls_authenticated::v3::Config mtls_authenticated;
+  mtls_authenticated.set_any_validated_client_certificate(true);
+  checkMatcherNoConnection(
+      Principals::MtlsAuthenticatedMatcher(mtls_authenticated, factory_context_), false, info_);
+}
+
+TEST_F(NoConnectionTest, NotOfConnectionCheck) {
+  envoy::config::rbac::v3::Principal principal;
+  auto* cidr = principal.mutable_not_id()->mutable_source_ip();
+  cidr->set_address_prefix("12.13.14.15");
+  cidr->mutable_prefix_len()->set_value(32);
+  auto matcher = Matcher::create(principal, factory_context_);
+  checkMatcherNoConnection(*matcher, true, info_);
 }
 
 } // namespace

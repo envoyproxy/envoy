@@ -76,16 +76,17 @@ public:
                                    Server::Configuration::CommonFactoryContext& context,
                                    const EnforcementMode mode = EnforcementMode::Enforced);
 
-  bool handleAction(const Network::Connection& connection,
+  bool handleAction(OptRef<const Network::Connection> connection,
                     const Envoy::Http::RequestHeaderMap& headers, StreamInfo::StreamInfo& info,
                     std::string* effective_policy_id) const override;
 
-  bool handleAction(const Network::Connection& connection, StreamInfo::StreamInfo& info,
+  bool handleAction(OptRef<const Network::Connection> connection, StreamInfo::StreamInfo& info,
                     std::string* effective_policy_id) const override;
 
 private:
   // Checks whether the request matches any policies.
-  bool checkPolicyMatch(const Network::Connection& connection, const StreamInfo::StreamInfo& info,
+  bool checkPolicyMatch(OptRef<const Network::Connection> connection,
+                        const StreamInfo::StreamInfo& info,
                         const Envoy::Http::RequestHeaderMap& headers,
                         std::string* effective_policy_id) const;
 
@@ -105,11 +106,11 @@ public:
       ActionValidationVisitor& validation_visitor,
       const EnforcementMode mode = EnforcementMode::Enforced);
 
-  bool handleAction(const Network::Connection& connection,
+  bool handleAction(OptRef<const Network::Connection> connection,
                     const Envoy::Http::RequestHeaderMap& headers, StreamInfo::StreamInfo& info,
                     std::string* effective_policy_id) const override;
 
-  bool handleAction(const Network::Connection& connection, StreamInfo::StreamInfo& info,
+  bool handleAction(OptRef<const Network::Connection> connection, StreamInfo::StreamInfo& info,
                     std::string* effective_policy_id) const override;
 
 private:

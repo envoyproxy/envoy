@@ -30,7 +30,7 @@ namespace RBAC {
  */
 class AlwaysMatcher : public Matcher {
 public:
-  bool matches(const Network::Connection&, const Envoy::Http::RequestHeaderMap&,
+  bool matches(OptRef<const Network::Connection>, const Envoy::Http::RequestHeaderMap&,
                const StreamInfo::StreamInfo&) const override {
     return true;
   }
@@ -48,7 +48,8 @@ public:
   AndMatcher(const envoy::config::rbac::v3::Principal::Set& ids,
              Server::Configuration::CommonFactoryContext& context);
 
-  bool matches(const Network::Connection& connection, const Envoy::Http::RequestHeaderMap& headers,
+  bool matches(OptRef<const Network::Connection> connection,
+               const Envoy::Http::RequestHeaderMap& headers,
                const StreamInfo::StreamInfo&) const override;
 
 private:
@@ -112,7 +113,8 @@ public:
   OrMatcher(const Protobuf::RepeatedPtrField<envoy::config::rbac::v3::Principal>& ids,
             Server::Configuration::CommonFactoryContext& context);
 
-  bool matches(const Network::Connection& connection, const Envoy::Http::RequestHeaderMap& headers,
+  bool matches(OptRef<const Network::Connection> connection,
+               const Envoy::Http::RequestHeaderMap& headers,
                const StreamInfo::StreamInfo&) const override;
 
 private:
@@ -133,7 +135,8 @@ public:
              Server::Configuration::CommonFactoryContext& context)
       : matcher_(Matcher::create(principal, context)) {}
 
-  bool matches(const Network::Connection& connection, const Envoy::Http::RequestHeaderMap& headers,
+  bool matches(OptRef<const Network::Connection> connection,
+               const Envoy::Http::RequestHeaderMap& headers,
                const StreamInfo::StreamInfo&) const override;
 
 private:
@@ -149,7 +152,8 @@ public:
   HeaderMatcher(const envoy::config::route::v3::HeaderMatcher& matcher,
                 Server::Configuration::CommonFactoryContext& context);
 
-  bool matches(const Network::Connection& connection, const Envoy::Http::RequestHeaderMap& headers,
+  bool matches(OptRef<const Network::Connection> connection,
+               const Envoy::Http::RequestHeaderMap& headers,
                const StreamInfo::StreamInfo&) const override;
 
 private:
@@ -173,7 +177,8 @@ public:
   static absl::StatusOr<std::unique_ptr<IPMatcher>>
   create(const Protobuf::RepeatedPtrField<envoy::config::core::v3::CidrRange>& ranges, Type type);
 
-  bool matches(const Network::Connection& connection, const Envoy::Http::RequestHeaderMap& headers,
+  bool matches(OptRef<const Network::Connection> connection,
+               const Envoy::Http::RequestHeaderMap& headers,
                const StreamInfo::StreamInfo& info) const override;
 
 private:
@@ -182,7 +187,8 @@ private:
 
   // Helper method to extract IP address based on type, returning a reference to avoid copies.
   const Network::Address::InstanceConstSharedPtr&
-  extractIpAddress(const Network::Connection& connection, const StreamInfo::StreamInfo& info) const;
+  extractIpAddress(OptRef<const Network::Connection> connection,
+                   const StreamInfo::StreamInfo& info) const;
 
   std::unique_ptr<Network::LcTrie::LcTrie<bool>> trie_;
 
@@ -196,7 +202,7 @@ class PortMatcher : public Matcher {
 public:
   PortMatcher(const uint32_t port) : port_(port) {}
 
-  bool matches(const Network::Connection&, const Envoy::Http::RequestHeaderMap&,
+  bool matches(OptRef<const Network::Connection>, const Envoy::Http::RequestHeaderMap&,
                const StreamInfo::StreamInfo& info) const override;
 
 private:
@@ -207,7 +213,7 @@ class PortRangeMatcher : public Matcher {
 public:
   PortRangeMatcher(const ::envoy::type::v3::Int32Range& range);
 
-  bool matches(const Network::Connection&, const Envoy::Http::RequestHeaderMap&,
+  bool matches(OptRef<const Network::Connection>, const Envoy::Http::RequestHeaderMap&,
                const StreamInfo::StreamInfo& info) const override;
 
 private:
@@ -227,7 +233,8 @@ public:
                                                  auth.principal_name(), context)
                                            : std::nullopt) {}
 
-  bool matches(const Network::Connection& connection, const Envoy::Http::RequestHeaderMap& headers,
+  bool matches(OptRef<const Network::Connection> connection,
+               const Envoy::Http::RequestHeaderMap& headers,
                const StreamInfo::StreamInfo&) const override;
 
 private:
@@ -268,7 +275,8 @@ public:
           return {};
         }()) {}
 
-  bool matches(const Network::Connection& connection, const Envoy::Http::RequestHeaderMap& headers,
+  bool matches(OptRef<const Network::Connection> connection,
+               const Envoy::Http::RequestHeaderMap& headers,
                const StreamInfo::StreamInfo&) const override;
 
 private:
@@ -283,7 +291,8 @@ public:
                   const envoy::config::rbac::v3::MetadataSource& metadata_source)
       : matcher_(matcher), metadata_source_(metadata_source) {}
 
-  bool matches(const Network::Connection& connection, const Envoy::Http::RequestHeaderMap& headers,
+  bool matches(OptRef<const Network::Connection> connection,
+               const Envoy::Http::RequestHeaderMap& headers,
                const StreamInfo::StreamInfo& info) const override;
 
 private:
@@ -296,7 +305,7 @@ public:
   FilterStateMatcher(const envoy::type::matcher::v3::FilterStateMatcher& matcher,
                      Server::Configuration::CommonFactoryContext& context);
 
-  bool matches(const Network::Connection&, const Envoy::Http::RequestHeaderMap&,
+  bool matches(OptRef<const Network::Connection>, const Envoy::Http::RequestHeaderMap&,
                const StreamInfo::StreamInfo& info) const override;
 
 private:
@@ -313,7 +322,8 @@ public:
                              Server::Configuration::CommonFactoryContext& context)
       : Envoy::Matchers::StringMatcherImpl(requested_server_name, context) {}
 
-  bool matches(const Network::Connection& connection, const Envoy::Http::RequestHeaderMap& headers,
+  bool matches(OptRef<const Network::Connection> connection,
+               const Envoy::Http::RequestHeaderMap& headers,
                const StreamInfo::StreamInfo&) const override;
 };
 
@@ -327,7 +337,8 @@ public:
               Server::Configuration::CommonFactoryContext& context)
       : path_matcher_(path_matcher, context) {}
 
-  bool matches(const Network::Connection& connection, const Envoy::Http::RequestHeaderMap& headers,
+  bool matches(OptRef<const Network::Connection> connection,
+               const Envoy::Http::RequestHeaderMap& headers,
                const StreamInfo::StreamInfo&) const override;
 
 private:
@@ -339,7 +350,7 @@ public:
   UriTemplateMatcher(const absl::StatusOr<Router::PathMatcherSharedPtr> uri_template_matcher)
       : uri_template_matcher_(uri_template_matcher.value()) {}
 
-  bool matches(const Network::Connection&, const Envoy::Http::RequestHeaderMap& headers,
+  bool matches(OptRef<const Network::Connection>, const Envoy::Http::RequestHeaderMap& headers,
                const StreamInfo::StreamInfo&) const override;
 
 private:

@@ -22,7 +22,7 @@ public:
       const envoy::extensions::rbac::matchers::upstream_ip_port::v3::UpstreamIpPortMatcher& proto);
 
   // Matcher interface.
-  bool matches(const Network::Connection&, const Envoy::Http::RequestHeaderMap&,
+  bool matches(OptRef<const Network::Connection>, const Envoy::Http::RequestHeaderMap&,
                const StreamInfo::StreamInfo&) const override;
 
 private:

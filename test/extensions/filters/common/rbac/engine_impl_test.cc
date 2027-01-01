@@ -580,6 +580,79 @@ TEST(RoleBasedAccessControlMatcherEngineImpl, DeniedDenylist) {
   checkMatcherEngine(engine, true, LogResult::Undecided, info, conn, headers);
 }
 
+TEST(RoleBasedAccessControlEngineImpl, NoConnection) {
+  NiceMock<Server::Configuration::MockServerFactoryContext> factory_context;
+  envoy::config::rbac::v3::Policy policy;
+  policy.add_permissions()->set_destination_port(123);
+  policy.add_principals()->set_any(true);
+
+  NiceMock<StreamInfo::MockStreamInfo> info;
+  for (const auto action :
+       {envoy::config::rbac::v3::RBAC::ALLOW, envoy::config::rbac::v3::RBAC::DENY}) {
+    envoy::config::rbac::v3::RBAC rbac;
+    rbac.set_action(action);
+    (*rbac.mutable_policies())["foo"] = policy;
+    RBAC::RoleBasedAccessControlEngineImpl engine(
+        rbac, ProtobufMessage::getStrictValidationVisitor(), factory_context);
+    const bool allow = action == envoy::config::rbac::v3::RBAC::ALLOW;
+
+    info.downstream_connection_info_provider_->setLocalAddress(
+        Envoy::Network::Utility::parseInternetAddressNoThrow("1.2.3.4", 123, false));
+    EXPECT_EQ(allow, engine.handleAction(std::nullopt, info, nullptr));
+
+    info.downstream_connection_info_provider_->setLocalAddress(
+        Envoy::Network::Utility::parseInternetAddressNoThrow("1.2.3.4", 456, false));
+    EXPECT_EQ(!allow, engine.handleAction(std::nullopt, info, nullptr));
+  }
+}
+
+TEST(RoleBasedAccessControlMatcherEngineImpl, NoConnection) {
+  envoy::extensions::matching::common_inputs::network::v3::DestinationPortInput input;
+  NiceMock<Server::Configuration::MockServerFactoryContext> factory_context;
+  NiceMock<StreamInfo::MockStreamInfo> info;
+  EXPECT_CALL(info, downstreamAddressProvider())
+      .WillRepeatedly(ReturnPointee(info.downstream_connection_info_provider_));
+
+  for (const auto action :
+       {envoy::config::rbac::v3::RBAC::ALLOW, envoy::config::rbac::v3::RBAC::DENY}) {
+    envoy::config::rbac::v3::Action match_action;
+    match_action.set_name("match");
+    match_action.set_action(action);
+    envoy::config::rbac::v3::Action no_match_action;
+    no_match_action.set_name("no_match");
+    no_match_action.set_action(action == envoy::config::rbac::v3::RBAC::ALLOW
+                                   ? envoy::config::rbac::v3::RBAC::DENY
+                                   : envoy::config::rbac::v3::RBAC::ALLOW);
+
+    xds::type::matcher::v3::Matcher matcher;
+    auto* matcher_matcher = matcher.mutable_matcher_list()->mutable_matchers()->Add();
+    std::ignore =
+        matcher_matcher->mutable_on_match()->mutable_action()->mutable_typed_config()->PackFrom(
+            match_action);
+    matcher_matcher->mutable_on_match()->mutable_action()->set_name("action");
+    auto* predicate = matcher_matcher->mutable_predicate()->mutable_single_predicate();
+    predicate->mutable_input()->set_name("envoy.matching.inputs.destination_port");
+    std::ignore = predicate->mutable_input()->mutable_typed_config()->PackFrom(input);
+    predicate->mutable_value_match()->set_exact("123");
+    matcher.mutable_on_no_match()->mutable_action()->set_name("action");
+    std::ignore = matcher.mutable_on_no_match()->mutable_action()->mutable_typed_config()->PackFrom(
+        no_match_action);
+
+    HttpFilters::RBACFilter::ActionValidationVisitor validation_visitor;
+    RBAC::RoleBasedAccessControlMatcherEngineImpl engine(matcher, factory_context,
+                                                         validation_visitor);
+    const bool allow = action == envoy::config::rbac::v3::RBAC::ALLOW;
+
+    info.downstream_connection_info_provider_->setLocalAddress(
+        Envoy::Network::Utility::parseInternetAddressNoThrow("1.2.3.4", 123, false));
+    EXPECT_EQ(allow, engine.handleAction(std::nullopt, info, nullptr));
+
+    info.downstream_connection_info_provider_->setLocalAddress(
+        Envoy::Network::Utility::parseInternetAddressNoThrow("1.2.3.4", 456, false));
+    EXPECT_EQ(!allow, engine.handleAction(std::nullopt, info, nullptr));
+  }
+}
+
 // Log tests
 TEST(RoleBasedAccessControlEngineImpl, DisabledLog) {
   NiceMock<Server::Configuration::MockServerFactoryContext> factory_context;

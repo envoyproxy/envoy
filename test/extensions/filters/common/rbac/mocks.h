@@ -23,12 +23,12 @@ public:
                                          context, mode) {};
 
   MOCK_METHOD(bool, handleAction,
-              (const Envoy::Network::Connection&, const Envoy::Http::RequestHeaderMap&,
+              (OptRef<const Envoy::Network::Connection>, const Envoy::Http::RequestHeaderMap&,
                StreamInfo::StreamInfo&, std::string* effective_policy_id),
               (const));
 
   MOCK_METHOD(bool, handleAction,
-              (const Envoy::Network::Connection&, StreamInfo::StreamInfo&,
+              (OptRef<const Envoy::Network::Connection>, StreamInfo::StreamInfo&,
                std::string* effective_policy_id),
               (const));
 };
@@ -43,12 +43,12 @@ public:
                                                 mode) {};
 
   MOCK_METHOD(bool, handleAction,
-              (const Envoy::Network::Connection&, const Envoy::Http::RequestHeaderMap&,
+              (OptRef<const Envoy::Network::Connection>, const Envoy::Http::RequestHeaderMap&,
                StreamInfo::StreamInfo&, std::string* effective_policy_id),
               (const));
 
   MOCK_METHOD(bool, handleAction,
-              (const Envoy::Network::Connection&, StreamInfo::StreamInfo&,
+              (OptRef<const Envoy::Network::Connection>, StreamInfo::StreamInfo&,
                std::string* effective_policy_id),
               (const));
 };

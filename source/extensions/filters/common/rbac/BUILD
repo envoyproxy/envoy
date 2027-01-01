@@ -33,6 +33,7 @@ envoy_cc_library(
         "principal_extension.h",
     ],
     deps = [
+        "//envoy/common:optref_lib",
         "//envoy/http:header_map_interface",
         "//envoy/network:connection_interface",
         "//envoy/server:factory_context_interface",
@@ -71,6 +72,7 @@ envoy_cc_library(
     hdrs = ["engine.h"],
     tags = ["skip_on_windows"],
     deps = [
+        "//envoy/common:optref_lib",
         "//envoy/http:filter_interface",
         "//envoy/http:header_map_interface",
         "//envoy/network:connection_interface",
