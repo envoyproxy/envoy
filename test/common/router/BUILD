@@ -791,6 +791,16 @@ envoy_cc_test(
 )
 
 envoy_cc_test(
+    name = "candidate_route_plan_test",
+    srcs = ["candidate_route_plan_test.cc"],
+    deps = [
+        "//source/common/router:candidate_route_plan_lib",
+        "//source/common/stream_info:filter_state_lib",
+        "@abseil-cpp//absl/types:variant",
+    ],
+)
+
+envoy_cc_test(
     name = "string_accessor_impl_test",
     srcs = ["string_accessor_impl_test.cc"],
     deps = [

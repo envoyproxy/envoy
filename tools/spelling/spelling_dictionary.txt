@@ -1364,6 +1364,7 @@ readded
 readonly
 readv
 realloc
+reallocatable
 rebalance
 rebalanced
 rebalancer
