@@ -49,6 +49,14 @@ fn new_http_filter_config_fn<EC: EnvoyHttpFilterConfig, EHF: EnvoyHttpFilter>(
     "send_response" => Some(Box::new(SendResponseHttpFilterConfig::new(config))),
     "http_filter_scheduler" => Some(Box::new(HttpFilterSchedulerConfig {})),
     "continue_replay_stops_again" => Some(Box::new(ContinueReplayStopsAgainConfig {})),
+    "inject_body_after_headers" => Some(Box::new(InjectBodyAfterHeadersConfig {})),
+    "inject_held_body" => Some(Box::new(InjectHeldBodyConfig {})),
+    "inject_body_after_delay" => Some(Box::new(InjectBodyAfterDelayConfig {
+      delay: delay_from_config(config),
+    })),
+    "stop_request_headers_then_continue" => Some(Box::new(StopRequestHeadersThenContinueConfig {
+      delay: delay_from_config(config),
+    })),
     "span_across_callbacks" => Some(Box::new(SpanAcrossCallbacksConfig {})),
     "fake_external_cache" => Some(Box::new(FakeExternalCachingFilterConfig {})),
     "stats_callbacks" => {
@@ -1489,6 +1497,260 @@ impl Drop for ContinueReplayStopsAgainFilter {
     if let Some(ticker) = self.ticker.borrow_mut().take() {
       ticker.join().expect("Failed to join thread");
     }
+  }
+}
+
+struct InjectBodyAfterHeadersConfig {}
+
+impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for InjectBodyAfterHeadersConfig {
+  fn new_http_filter(&self, _envoy: &mut EHF) -> Box<dyn HttpFilter<EHF>> {
+    Box::new(InjectBodyAfterHeadersFilter {
+      scheduler: RefCell::new(None),
+      dropped_in_hooks: Cell::new(true),
+    })
+  }
+}
+
+/// The bodies the inject_body_after_headers filter gives a header-only request and response.
+const INJECTED_REQUEST_BODY: &[u8] = b"injected request body";
+const INJECTED_RESPONSE_BODY: &[u8] = b"injected response body";
+
+/// This gives a header-only request and a header-only response a body. Each headers hook returns
+/// `ContinueAndDontEndStream` and schedules an event, from which the filter injects the body with
+/// the end of the stream. An injection from inside a headers hook has to be dropped, so the filter
+/// injects from the events only when Envoy dropped both. The unit tests of the filter pin the drop
+/// itself.
+struct InjectBodyAfterHeadersFilter {
+  scheduler: RefCell<Option<Box<dyn EnvoyHttpFilterScheduler>>>,
+  dropped_in_hooks: Cell<bool>,
+}
+
+impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for InjectBodyAfterHeadersFilter {
+  fn on_request_headers(
+    &self,
+    envoy_filter: &mut EHF,
+    end_of_stream: bool,
+  ) -> envoy_dynamic_module_type_on_http_filter_request_headers_status {
+    if !end_of_stream {
+      return envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue;
+    }
+    if envoy_filter.inject_request_data(INJECTED_REQUEST_BODY, true) {
+      self.dropped_in_hooks.set(false);
+    }
+    let scheduler: Box<dyn EnvoyHttpFilterScheduler> = Box::new(envoy_filter.new_scheduler());
+    scheduler.commit(0);
+    *self.scheduler.borrow_mut() = Some(scheduler);
+    envoy_dynamic_module_type_on_http_filter_request_headers_status::ContinueAndDontEndStream
+  }
+
+  fn on_response_headers(
+    &self,
+    envoy_filter: &mut EHF,
+    end_of_stream: bool,
+  ) -> envoy_dynamic_module_type_on_http_filter_response_headers_status {
+    if !end_of_stream {
+      return envoy_dynamic_module_type_on_http_filter_response_headers_status::Continue;
+    }
+    if envoy_filter.inject_response_data(INJECTED_RESPONSE_BODY, true) {
+      self.dropped_in_hooks.set(false);
+    }
+    if let Some(scheduler) = self.scheduler.borrow().as_ref() {
+      scheduler.commit(1);
+    }
+    envoy_dynamic_module_type_on_http_filter_response_headers_status::ContinueAndDontEndStream
+  }
+
+  fn on_scheduled(&self, envoy_filter: &mut EHF, event_id: u64) {
+    if !self.dropped_in_hooks.get() {
+      return;
+    }
+    match event_id {
+      0 => {
+        envoy_filter.inject_request_data(INJECTED_REQUEST_BODY, true);
+      },
+      1 => {
+        envoy_filter.inject_response_data(INJECTED_RESPONSE_BODY, true);
+      },
+      _ => {},
+    }
+  }
+}
+
+struct InjectHeldBodyConfig {}
+
+impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for InjectHeldBodyConfig {
+  fn new_http_filter(&self, _envoy: &mut EHF) -> Box<dyn HttpFilter<EHF>> {
+    Box::new(InjectHeldBodyFilter {
+      scheduler: RefCell::new(None),
+      held: RefCell::new(Vec::new()),
+    })
+  }
+}
+
+/// This holds every request body chunk with `StopIterationNoBuffer` and, once the body ends,
+/// injects it upper-cased from a scheduled event. An injection from inside the body hook has to be
+/// dropped, so only then does the filter upper-case the body and inject it from the event, and an
+/// allowed in-hook injection sends the body unchanged, which the test catches.
+struct InjectHeldBodyFilter {
+  scheduler: RefCell<Option<Box<dyn EnvoyHttpFilterScheduler>>>,
+  held: RefCell<Vec<u8>>,
+}
+
+impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for InjectHeldBodyFilter {
+  fn on_request_body(
+    &self,
+    envoy_filter: &mut EHF,
+    end_of_stream: bool,
+  ) -> envoy_dynamic_module_type_on_http_filter_request_body_status {
+    if let Some(chunks) = envoy_filter.get_received_request_body() {
+      let mut held = self.held.borrow_mut();
+      for chunk in &chunks {
+        held.extend_from_slice(chunk.as_slice());
+      }
+    }
+    if end_of_stream && !envoy_filter.inject_request_data(&self.held.borrow(), true) {
+      self.held.borrow_mut().make_ascii_uppercase();
+      let scheduler: Box<dyn EnvoyHttpFilterScheduler> = Box::new(envoy_filter.new_scheduler());
+      scheduler.commit(0);
+      *self.scheduler.borrow_mut() = Some(scheduler);
+    }
+    envoy_dynamic_module_type_on_http_filter_request_body_status::StopIterationNoBuffer
+  }
+
+  fn on_scheduled(&self, envoy_filter: &mut EHF, _event_id: u64) {
+    envoy_filter.inject_request_data(&self.held.borrow(), true);
+  }
+}
+
+/// A delay in milliseconds, given as the filter config.
+fn delay_from_config(config: &[u8]) -> Duration {
+  Duration::from_millis(std::str::from_utf8(config).unwrap().parse().unwrap())
+}
+
+/// Commits `event_id` on `scheduler` after `delay`, from a thread of the module that the filter
+/// joins when it is dropped.
+fn commit_after(
+  scheduler: impl EnvoyHttpFilterScheduler + 'static,
+  delay: Duration,
+  event_id: u64,
+) -> std::thread::JoinHandle<()> {
+  std::thread::spawn(move || {
+    std::thread::sleep(delay);
+    scheduler.commit(event_id);
+  })
+}
+
+/// Joins the thread a filter started with `commit_after`, if it started one.
+fn join_commit_thread(thread: &RefCell<Option<std::thread::JoinHandle<()>>>) {
+  if let Some(thread) = thread.borrow_mut().take() {
+    thread.join().expect("the commit thread panicked");
+  }
+}
+
+struct InjectBodyAfterDelayConfig {
+  delay: Duration,
+}
+
+impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for InjectBodyAfterDelayConfig {
+  fn new_http_filter(&self, _envoy: &mut EHF) -> Box<dyn HttpFilter<EHF>> {
+    Box::new(InjectBodyAfterDelayFilter {
+      delay: self.delay,
+      thread: RefCell::new(None),
+    })
+  }
+}
+
+/// This gives a header-only request a body. Its request headers hook returns
+/// ContinueAndDontEndStream, and after the configured delay it injects INJECTED_REQUEST_BODY with
+/// the end of the stream from a scheduled event.
+struct InjectBodyAfterDelayFilter {
+  delay: Duration,
+  thread: RefCell<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for InjectBodyAfterDelayFilter {
+  fn on_request_headers(
+    &self,
+    envoy_filter: &mut EHF,
+    end_of_stream: bool,
+  ) -> envoy_dynamic_module_type_on_http_filter_request_headers_status {
+    if !end_of_stream {
+      return envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue;
+    }
+    *self.thread.borrow_mut() = Some(commit_after(envoy_filter.new_scheduler(), self.delay, 0));
+    envoy_dynamic_module_type_on_http_filter_request_headers_status::ContinueAndDontEndStream
+  }
+
+  fn on_scheduled(&self, envoy_filter: &mut EHF, _event_id: u64) {
+    envoy_filter.inject_request_data(INJECTED_REQUEST_BODY, true);
+  }
+}
+
+impl Drop for InjectBodyAfterDelayFilter {
+  fn drop(&mut self) {
+    join_commit_thread(&self.thread);
+  }
+}
+
+struct StopRequestHeadersThenContinueConfig {
+  delay: Duration,
+}
+
+impl<EHF: EnvoyHttpFilter> HttpFilterConfig<EHF> for StopRequestHeadersThenContinueConfig {
+  fn new_http_filter(&self, _envoy: &mut EHF) -> Box<dyn HttpFilter<EHF>> {
+    Box::new(StopRequestHeadersThenContinueFilter {
+      delay: self.delay,
+      thread: RefCell::new(None),
+      continued: Cell::new(false),
+    })
+  }
+}
+
+/// This stops the request headers and continues decoding from a scheduled event after the
+/// configured delay, as a filter that waits for a callout does, and buffers any body that reaches
+/// it before then, so the request stays where it is until the filter continues. When the headers
+/// it stops do not end the stream it adds `x-stopped-before-the-end: true`, so a test sees that it
+/// ran after a filter that returned ContinueAndDontEndStream.
+struct StopRequestHeadersThenContinueFilter {
+  delay: Duration,
+  thread: RefCell<Option<std::thread::JoinHandle<()>>>,
+  continued: Cell<bool>,
+}
+
+impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for StopRequestHeadersThenContinueFilter {
+  fn on_request_headers(
+    &self,
+    envoy_filter: &mut EHF,
+    end_of_stream: bool,
+  ) -> envoy_dynamic_module_type_on_http_filter_request_headers_status {
+    if !end_of_stream {
+      envoy_filter.set_request_header("x-stopped-before-the-end", b"true");
+    }
+    *self.thread.borrow_mut() = Some(commit_after(envoy_filter.new_scheduler(), self.delay, 0));
+    envoy_dynamic_module_type_on_http_filter_request_headers_status::StopIteration
+  }
+
+  fn on_request_body(
+    &self,
+    _envoy_filter: &mut EHF,
+    _end_of_stream: bool,
+  ) -> envoy_dynamic_module_type_on_http_filter_request_body_status {
+    if self.continued.get() {
+      envoy_dynamic_module_type_on_http_filter_request_body_status::Continue
+    } else {
+      envoy_dynamic_module_type_on_http_filter_request_body_status::StopIterationAndBuffer
+    }
+  }
+
+  fn on_scheduled(&self, envoy_filter: &mut EHF, _event_id: u64) {
+    self.continued.set(true);
+    envoy_filter.continue_decoding();
+  }
+}
+
+impl Drop for StopRequestHeadersThenContinueFilter {
+  fn drop(&mut self) {
+    join_commit_thread(&self.thread);
   }
 }
 

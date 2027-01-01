@@ -175,6 +175,27 @@ filter_config:
   void expectCppHookExceptionResetsTheStream(const std::string& hook);
   void expectNoCppHookAfterThrow(uint64_t after_throw);
   IntegrationStreamDecoderPtr sendRequestAboveTheWatermark(const std::string& hook);
+  void injectBehindStoppedRequestHeaders(uint32_t inject_delay_ms, uint32_t continue_delay_ms,
+                                         bool per_filter_buffer);
+
+  // Prepends one more filter of the test module, under its own HCM filter name, so it runs after
+  // the filter that a later initializeFilter() call prepends.
+  void prependModuleFilter(const std::string& filter_name, const std::string& config) {
+    const std::string module_name =
+        GetParam() == "rust_static" ? "http_integration_test_static" : "http_integration_test";
+    config_helper_.prependFilter(fmt::format(R"EOF(
+name: envoy.extensions.filters.http.dynamic_modules.later
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.dynamic_modules.v3.DynamicModuleFilter
+  dynamic_module_config:
+    name: {}
+  filter_name: {}
+  filter_config:
+    "@type": type.googleapis.com/google.protobuf.StringValue
+    value: "{}"
+)EOF",
+                                             module_name, filter_name, config));
+  }
 
   // Whether initializeFilter adds cluster_1, a copy of cluster_0 on a second upstream.
   bool add_cluster_1_ = false;
@@ -1479,6 +1500,132 @@ TEST_P(DynamicModulesIntegrationTest, ContinueAfterAReplayedBodyStopsAgain) {
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("200", response->headers().Status()->value().getStringView());
+}
+
+// A module gives a header-only request and a header-only response a body. Each headers hook returns
+// `ContinueAndDontEndStream`, and a scheduled event injects the body with the end of the stream, so
+// the upstream and the client see the headers without the end of the stream and then the body.
+// Without the injection the upstream never sees the end of the request, and the wait for it fails.
+TEST_P(DynamicModulesIntegrationTest, InjectBodyAfterContinueAndDontEndStream) {
+  if (GetParam() != "rust" && GetParam() != "rust_static") {
+    GTEST_SKIP() << "the inject_body_after_headers filter is only in the rust test module";
+  }
+  initializeFilter("inject_body_after_headers");
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_, true);
+  auto response = std::move(encoder_decoder.second);
+  // Keep the decoder alive while closing a stalled stream after an assertion failure.
+  Cleanup cleanup([this]() { cleanupUpstreamAndDownstream(); });
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ("injected request body", upstream_request_->body().toString());
+
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("injected response body", response->body());
+}
+
+// A module returns `ContinueAndDontEndStream` on a header-only request and injects its body after
+// `inject_delay_ms`, in front of a module filter that stops the request headers and continues after
+// `continue_delay_ms`. `per_filter_buffer` turns on
+// envoy.reloadable_features.filter_manager_per_filter_buffer, and otherwise the guard keeps its
+// default, off.
+void DynamicModulesIntegrationTest::injectBehindStoppedRequestHeaders(uint32_t inject_delay_ms,
+                                                                      uint32_t continue_delay_ms,
+                                                                      bool per_filter_buffer) {
+  if (per_filter_buffer) {
+    config_helper_.addRuntimeOverride("envoy.reloadable_features.filter_manager_per_filter_buffer",
+                                      "true");
+  }
+  prependModuleFilter("stop_request_headers_then_continue", std::to_string(continue_delay_ms));
+  // Quoted, since the filter config template takes a bare number as an integer.
+  initializeFilter("inject_body_after_delay", absl::StrCat("\"", inject_delay_ms, "\""));
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+  const MonotonicTime start = timeSystem().monotonicTime();
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_, true);
+  auto response = std::move(encoder_decoder.second);
+  // Keep the decoder alive while closing a stalled stream after an assertion failure.
+  Cleanup cleanup([this]() { cleanupUpstreamAndDownstream(); });
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  if (continue_delay_ms < inject_delay_ms) {
+    // The later filter continued first, so the headers reach the upstream before the body does.
+    ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+    EXPECT_FALSE(upstream_request_->complete());
+    EXPECT_EQ(0U, upstream_request_->bodyLength());
+  }
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  // The request ends only once both the injection and the later filter's continue happened, so it
+  // takes at least the longer delay, whichever order they run in.
+  EXPECT_GE(timeSystem().monotonicTime() - start,
+            std::chrono::milliseconds(std::max(inject_delay_ms, continue_delay_ms)));
+  EXPECT_EQ("injected request body", upstream_request_->body().toString());
+  // The later filter saw headers that did not end the stream, so it ran after the module.
+  const auto stopped_before_the_end =
+      upstream_request_->headers().get(Http::LowerCaseString("x-stopped-before-the-end"));
+  ASSERT_EQ(1U, stopped_before_the_end.size());
+  EXPECT_EQ("true", stopped_before_the_end[0]->value().getStringView());
+
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
+// The later filter continues after the module injected the body, which waits at that filter until
+// it continues. The inject docs' limit with the per-filter buffer guard off is about the other
+// order, so this order runs with the guard at its default, off.
+TEST_P(DynamicModulesIntegrationTest, InjectBodyBeforeALaterFilterContinuesTheRequestHeaders) {
+  if (GetParam() != "rust" && GetParam() != "rust_static") {
+    GTEST_SKIP() << "the inject_body_after_delay filter is only in the rust test module";
+  }
+  injectBehindStoppedRequestHeaders(0, 500, false);
+}
+
+// The later filter continues before the module injects the body. With the per-filter buffer guard
+// on, the filter manager continues the headers without the end of the stream, so the injection
+// still ends the request. With the guard off the headers end the request and the body is lost,
+// which the inject docs state as a limit and https://github.com/envoyproxy/envoy/issues/50010
+// tracks, so this runs with the guard on only.
+TEST_P(DynamicModulesIntegrationTest, InjectBodyAfterALaterFilterContinuesTheRequestHeaders) {
+  if (GetParam() != "rust" && GetParam() != "rust_static") {
+    GTEST_SKIP() << "the inject_body_after_delay filter is only in the rust test module";
+  }
+  // The injection waits a whole second, so a slow host still sees the headers well before it.
+  injectBehindStoppedRequestHeaders(1000, 0, true);
+}
+
+// A module holds the request body with `StopIterationNoBuffer` and injects it upper-cased from a
+// scheduled event once the body ends, as a filter that transforms a body off its hooks does. Every
+// SDK's test module carries the filter, so this covers each SDK's inject call.
+TEST_P(DynamicModulesIntegrationTest, InjectHeldRequestBody) {
+  initializeFilter("inject_held_body");
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_);
+  auto response = std::move(encoder_decoder.second);
+  // Keep the decoder alive while closing a stalled stream after an assertion failure.
+  Cleanup cleanup([this]() { cleanupUpstreamAndDownstream(); });
+  Buffer::OwnedImpl first_chunk("held ");
+  codec_client_->sendData(encoder_decoder.first, first_chunk, false);
+  Buffer::OwnedImpl last_chunk("body");
+  codec_client_->sendData(encoder_decoder.first, last_chunk, true);
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ("HELD BODY", upstream_request_->body().toString());
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
 }
 
 // A module spawns a child span in on_request_headers, does off-thread work, and finishes the span

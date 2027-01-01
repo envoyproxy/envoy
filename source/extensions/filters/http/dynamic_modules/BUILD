@@ -39,6 +39,7 @@ envoy_cc_library(
     deps = [
         ":filter_config_lib",
         "//envoy/event:dispatcher_interface",
+        "//source/common/buffer:buffer_lib",
         "//source/common/event:deferred_task",
         "//source/common/tracing:null_span_lib",
         "//source/extensions/dynamic_modules:scheduler_lib",

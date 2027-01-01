@@ -31,6 +31,7 @@ func init() {
 		"http_callouts":                &HttpCalloutsConfigFactory{},
 		"send_response":                &SendResponseConfigFactory{},
 		"http_filter_scheduler":        &HttpFilterSchedulerConfigFactory{},
+		"inject_held_body":             &InjectHeldBodyConfigFactory{},
 		"span_across_callbacks":        &SpanAcrossCallbacksConfigFactory{},
 		"fake_external_cache":          &FakeExternalCacheConfigFactory{},
 		"stats_callbacks":              &StatsCallbacksConfigFactory{},
@@ -779,6 +780,52 @@ func (p *HttpCalloutsFilter) OnHttpCalloutDone(calloutID uint64, result shared.H
 
 	p.handle.SendLocalResponse(200, [][2]string{{"some_header", "some_value"}},
 		[]byte("local_response_body"), "callout_success")
+}
+
+// -----------------------------------------------------------------------------
+// InjectHeldBody
+// -----------------------------------------------------------------------------
+
+type InjectHeldBodyConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+}
+
+func (f *InjectHeldBodyConfigFactory) Create(handle shared.HttpFilterConfigHandle,
+	c []byte) (shared.HttpFilterFactory, error) {
+	return &InjectHeldBodyFilterFactory{}, nil
+}
+
+type InjectHeldBodyFilterFactory struct {
+	shared.EmptyHttpFilterFactory
+}
+
+func (f *InjectHeldBodyFilterFactory) Create(h shared.HttpFilterHandle) shared.HttpFilter {
+	return &InjectHeldBodyFilter{handle: h}
+}
+
+// InjectHeldBodyFilter holds every request body chunk with BodyStatusStopNoBuffer and, once the
+// body ends, injects it upper-cased from a scheduled function. An injection from inside the body
+// hook has to be dropped, so only then does the filter upper-case the body and inject it from the
+// function, and an allowed in-hook injection sends the body unchanged, which the test catches.
+type InjectHeldBodyFilter struct {
+	shared.EmptyHttpFilter
+	handle shared.HttpFilterHandle
+	held   []byte
+}
+
+func (p *InjectHeldBodyFilter) OnRequestBody(body shared.BodyBuffer,
+	endOfStream bool) shared.BodyStatus {
+	for _, chunk := range body.GetChunks() {
+		p.held = append(p.held, chunk.ToBytes()...)
+	}
+	if !endOfStream || p.handle.InjectRequestData(p.held, true) {
+		return shared.BodyStatusStopNoBuffer
+	}
+	held := []byte(strings.ToUpper(string(p.held)))
+	p.handle.GetScheduler().Schedule(func() {
+		p.handle.InjectRequestData(held, true)
+	})
+	return shared.BodyStatusStopNoBuffer
 }
 
 // -----------------------------------------------------------------------------
