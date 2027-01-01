@@ -826,6 +826,7 @@ envoy_cc_test(
     deps = [
         "//source/common/common:regex_lib",
         "//source/common/router:path_rewrite_utility_lib",
+        "//test/test_common:utility_lib",
     ],
 )
 

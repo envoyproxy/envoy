@@ -4,6 +4,8 @@
 #include "source/common/common/regex.h"
 #include "source/common/router/path_rewrite_utility.h"
 
+#include "test/test_common/utility.h"
+
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -63,6 +65,27 @@ TEST(RewritePathByPrefixOrRegexTest, RegexRewriteAppliesToThePathOnly) {
 TEST(RewritePathByPrefixOrRegexTest, RegexResultOverTheBoundIsRejected) {
   const Regex::CompiledGoogleReMatcherNoSafetyChecks matcher("/foo");
   EXPECT_EQ(std::nullopt, rewritePathByPrefixOrRegex("/foo", "", "", &matcher, "/way-too-long", 4));
+}
+
+TEST(ApplyPathRewriteTest, KeepsTheOldPath) {
+  Http::TestRequestHeaderMapImpl headers{{":path", "/old"}};
+  applyPathRewrite(headers, "/new", true);
+  EXPECT_EQ("/new", headers.getPathValue());
+  EXPECT_EQ("/old", headers.getEnvoyOriginalPathValue());
+}
+
+TEST(ApplyPathRewriteTest, DropsTheOldPath) {
+  Http::TestRequestHeaderMapImpl headers{{":path", "/old"}};
+  applyPathRewrite(headers, "/new", false);
+  EXPECT_EQ("/new", headers.getPathValue());
+  EXPECT_EQ(nullptr, headers.EnvoyOriginalPath());
+}
+
+TEST(ApplyPathRewriteTest, EmptyPathIsIgnored) {
+  Http::TestRequestHeaderMapImpl headers{{":path", "/old"}};
+  applyPathRewrite(headers, "", true);
+  EXPECT_EQ("/old", headers.getPathValue());
+  EXPECT_EQ(nullptr, headers.EnvoyOriginalPath());
 }
 
 } // namespace

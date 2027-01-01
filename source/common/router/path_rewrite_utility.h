@@ -4,6 +4,8 @@
 #include <optional>
 #include <string>
 
+#include "envoy/http/header_map.h"
+
 #include "source/common/common/regex.h"
 
 #include "absl/strings/string_view.h"
@@ -31,6 +33,12 @@ std::optional<std::string> rewritePathByPrefixOrRegex(absl::string_view path,
                                                       const Regex::CompiledMatcher* regex_rewrite,
                                                       absl::string_view regex_rewrite_substitution,
                                                       size_t max_bytes);
+
+// Sets the path header to new_path, first saving the current path in x-envoy-original-path if
+// keep_old_path is true. An empty new_path means that there is no rewrite or that the rewrite
+// failed, and leaves the headers unchanged.
+void applyPathRewrite(Http::RequestHeaderMap& headers, absl::string_view new_path,
+                      bool keep_old_path);
 
 } // namespace Router
 } // namespace Envoy

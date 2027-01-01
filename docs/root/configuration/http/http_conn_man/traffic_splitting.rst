@@ -105,3 +105,23 @@ The weights assigned to each cluster can be dynamically adjusted using the
 following runtime variables: ``routing.traffic_split.helloworld.helloworld_v1``,
 ``routing.traffic_split.helloworld.helloworld_v2`` and
 ``routing.traffic_split.helloworld.helloworld_v3``.
+
+Path rewrites for weighted clusters
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A weighted cluster can override the route's path rewrite with
+:ref:`prefix_rewrite <envoy_v3_api_field_config.route.v3.WeightedCluster.ClusterWeight.prefix_rewrite>`
+or :ref:`regex_rewrite <envoy_v3_api_field_config.route.v3.WeightedCluster.ClusterWeight.regex_rewrite>`.
+Envoy applies at most one rewrite. The route's rewrite applies only when the selected cluster
+has no rewrite configured.
+
+For example, suppose a route matches the prefix ``/api`` and replaces it with ``/default``.
+For a request to ``/api/users?q=1``, the upstream path depends on the selected cluster.
+
+* A cluster that replaces the prefix with ``/v1`` receives ``/v1/users?q=1``.
+* A cluster with no rewrite receives ``/default/users?q=1``.
+* A cluster with a regex that matches only ``^/api/orders$`` receives ``/api/users?q=1``.
+  The regex does not match, so Envoy preserves the original path.
+
+If :ref:`refresh_cluster_on_retry <envoy_v3_api_field_config.route.v3.RetryPolicy.refresh_cluster_on_retry>`
+selects a different cluster, the retry retains the path from the initial attempt.

@@ -29,7 +29,8 @@ public:
     }
   }
 
-  void initializeConfig(const std::vector<uint64_t>& weights, bool test_header_mutation = false) {
+  void initializeConfig(const std::vector<uint64_t>& weights, bool test_header_mutation = false,
+                        bool test_path_rewrite = false) {
     // Set the cluster configuration for `cluster_1`
     config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
       auto* cluster = bootstrap.mutable_static_resources()->add_clusters();
@@ -96,9 +97,45 @@ public:
           cluster->set_cluster_header(std::string(Envoy::RepickClusterFilter::ClusterHeaderName));
           cluster->mutable_weight()->set_value(weights[1]);
         });
+    if (test_path_rewrite) {
+      addPathRewrites();
+    }
 
     HttpIntegrationTest::initialize();
   }
+
+  // Gives each weighted cluster its own path rewrite, on top of a route-level rewrite, and retries
+  // on another cluster.
+  void addPathRewrites() {
+    config_helper_.addConfigModifier(
+        [](envoy::extensions::filters::network::http_connection_manager::v3::HttpConnectionManager&
+               hcm) {
+          auto* route = hcm.mutable_route_config()->mutable_virtual_hosts(0)->mutable_routes(0);
+          route->mutable_match()->set_prefix("/test");
+          auto* action = route->mutable_route();
+          action->set_prefix_rewrite("/fallback");
+          action->mutable_retry_policy()->set_retry_on("5xx");
+          action->mutable_retry_policy()->mutable_num_retries()->set_value(1);
+          action->mutable_retry_policy()->set_refresh_cluster_on_retry(true);
+
+          auto* clusters = action->mutable_weighted_clusters()->mutable_clusters();
+          clusters->at(0).set_prefix_rewrite("/v0");
+          auto* regex_rewrite = clusters->at(1).mutable_regex_rewrite();
+          regex_rewrite->mutable_pattern()->set_regex("^/test/(.*)$");
+          regex_rewrite->set_substitution("/v1/\\1");
+        });
+  }
+
+  void expectUpstreamPath(absl::string_view path) {
+    EXPECT_EQ(path, upstream_request_->headers().getPathValue());
+    EXPECT_EQ("/test/long/url?q=1", upstream_request_->headers().getEnvoyOriginalPathValue());
+  }
+
+  const Http::TestRequestHeaderMapImpl path_rewrite_request_headers_{
+      {":method", "GET"},
+      {":path", "/test/long/url?q=1"},
+      {":scheme", "http"},
+      {":authority", "host"}};
 
   const std::vector<uint64_t>& getDefaultWeights() { return default_weights_; }
 
@@ -223,6 +260,60 @@ TEST_P(WeightedClusterIntegrationTest, SplitTrafficRandomly) {
     target_name = absl::StrFormat("cluster.cluster_%d.upstream_cx_total", i);
     EXPECT_GE(test_server_->counter(target_name)->value(), 1);
   }
+}
+
+// The upstream receives the path that is rewritten by the selected cluster.
+TEST_P(WeightedClusterIntegrationTest, PathRewriteByPrefix) {
+  setDeterministicValue();
+  initializeConfig(getDefaultWeights(), false, true);
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  sendRequestAndWaitForResponse(path_rewrite_request_headers_, 0, default_response_headers_, 0, 0);
+  expectUpstreamPath("/v0/long/url?q=1");
+  cleanupUpstreamAndDownstream();
+}
+
+TEST_P(WeightedClusterIntegrationTest, PathRewriteByRegex) {
+  // The weight of the first cluster is the start of the range of the second one.
+  setDeterministicValue(getDefaultWeights()[0]);
+  initializeConfig(getDefaultWeights(), false, true);
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  sendRequestAndWaitForResponse(path_rewrite_request_headers_, 0, default_response_headers_, 0, 1);
+  expectUpstreamPath("/v1/long/url?q=1");
+  cleanupUpstreamAndDownstream();
+}
+
+// A retry that selects another cluster keeps the path of the initial attempt.
+TEST_P(WeightedClusterIntegrationTest, PathRewriteWithRefreshClusterOnRetry) {
+  setDeterministicValue();
+  initializeConfig(getDefaultWeights(), false, true);
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeHeaderOnlyRequest(path_rewrite_request_headers_);
+
+  waitForNextUpstreamRequest(0);
+  expectUpstreamPath("/v0/long/url?q=1");
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "503"}}, true);
+
+  // The retry goes to the second cluster, over a new upstream connection.
+  FakeHttpConnectionPtr retry_connection;
+  ASSERT_TRUE(fake_upstreams_[1]->waitForHttpConnection(*dispatcher_, retry_connection));
+  ASSERT_TRUE(retry_connection->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  expectUpstreamPath("/v0/long/url?q=1");
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_0.upstream_rq_total")->value());
+  EXPECT_EQ(1, test_server_->counter("cluster.cluster_1.upstream_rq_total")->value());
+
+  upstream_request_.reset();
+  ASSERT_TRUE(retry_connection->close());
+  ASSERT_TRUE(retry_connection->waitForDisconnect());
+  cleanupUpstreamAndDownstream();
 }
 
 } // namespace
