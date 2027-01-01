@@ -1034,6 +1034,121 @@ TEST_P(CompositeFilterChainIntegrationTest, TestNoMatchBypassesFilterChain) {
   EXPECT_THAT(response->headers(), Http::HttpStatusIs("200"));
 }
 
+// Verifies that a filter in a delegated filter chain that pauses the stream and resumes it later
+// hands the stream on to the rest of the chain, as a downstream and as an upstream filter.
+class CompositeFilterChainResumeIntegrationTest
+    : public testing::TestWithParam<std::tuple<Network::Address::IpVersion, bool>>,
+      public HttpIntegrationTest {
+public:
+  CompositeFilterChainResumeIntegrationTest()
+      : HttpIntegrationTest(Http::CodecType::HTTP1, std::get<0>(GetParam())),
+        downstream_filter_(std::get<1>(GetParam())) {}
+
+  // Delegates requests carrying the match header to a filter chain made of `filters_yaml`, a list
+  // of TypedExtensionConfig.
+  void prependCompositeFilterChain(const std::string& filters_yaml) {
+    const std::string matcher_yaml = absl::StrCat(R"EOF(          matcher_tree:
+            input:
+              name: request-headers
+              typed_config:
+                "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+                header_name: match-header
+            exact_match_map:
+              map:
+                match:
+                  action:
+                    name: composite-action
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.composite.v3.ExecuteFilterAction
+                      filter_chain:
+                        typed_config:
+)EOF",
+                                                  filters_yaml);
+    config_helper_.prependFilter(buildCompositeFilterConfig("composite", true, matcher_yaml),
+                                 downstream_filter_);
+  }
+
+  void initialize() override {
+    if (!downstream_filter_) {
+      setUpstreamProtocol(Http::CodecType::HTTP2);
+    }
+    HttpIntegrationTest::initialize();
+  }
+
+  static std::string paramsToString(
+      const ::testing::TestParamInfo<std::tuple<Network::Address::IpVersion, bool>>& params) {
+    return absl::StrCat(TestUtility::ipVersionToString(std::get<0>(params.param)),
+                        std::get<1>(params.param) ? "_Downstream" : "_Upstream");
+  }
+
+  // Stops iteration on a header-only request or response and resumes it from a zero delay timer.
+  static constexpr absl::string_view kPauseFilterYaml = R"EOF(
+                          - name: stop-iteration-and-continue-filter
+                            typed_config:
+                              "@type": type.googleapis.com/test.integration.filters.StopAndContinueConfig
+)EOF";
+
+  const bool downstream_filter_;
+  const Http::TestRequestHeaderMapImpl match_request_headers_{{":method", "GET"},
+                                                              {":path", "/somepath"},
+                                                              {":scheme", "http"},
+                                                              {"match-header", "match"},
+                                                              {":authority", "blah"}};
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsAndFilterLocations, CompositeFilterChainResumeIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()), testing::Bool()),
+    CompositeFilterChainResumeIntegrationTest::paramsToString);
+
+// The filter after the paused one runs once the request resumes, and can still respond directly.
+TEST_P(CompositeFilterChainResumeIntegrationTest, DecodeRunsFiltersAfterPausedFilter) {
+  prependCompositeFilterChain(absl::StrCat(kPauseFilterYaml, R"EOF(
+                          - name: set-response-code
+                            typed_config:
+                              "@type": type.googleapis.com/test.integration.filters.SetResponseCodeFilterConfigDual
+                              prefix: "/respond-directly"
+                              code: 418
+)EOF"));
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  {
+    auto response = codec_client_->makeHeaderOnlyRequest(match_request_headers_);
+    waitForNextUpstreamRequest();
+    upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->headers(), Http::HttpStatusIs("200"));
+  }
+
+  {
+    Http::TestRequestHeaderMapImpl request_headers = match_request_headers_;
+    request_headers.setPath("/respond-directly");
+    auto response = codec_client_->makeHeaderOnlyRequest(request_headers);
+    ASSERT_TRUE(response->waitForEndStream());
+    EXPECT_THAT(response->headers(), Http::HttpStatusIs("418"));
+  }
+}
+
+// Encoding runs the chain in reverse, so the paused filter is the last one in the chain, and the
+// filter before it replaces the response with a local reply once the response resumes.
+TEST_P(CompositeFilterChainResumeIntegrationTest, EncodeRunsFiltersAfterPausedFilter) {
+  prependCompositeFilterChain(absl::StrCat(R"EOF(
+                          - name: local-reply-during-encode
+                            typed_config:
+                              "@type": type.googleapis.com/test.integration.filters.LocalReplyDuringEncodeConfig
+)EOF",
+                                           kPauseFilterYaml));
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  auto response = codec_client_->makeHeaderOnlyRequest(match_request_headers_);
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_THAT(response->headers(), Http::HttpStatusIs("500"));
+}
+
 // Tests that a named filter chain defined in Composite config can be referenced by
 // filter_chain_name.
 class NamedFilterChainIntegrationTest : public testing::TestWithParam<CompositeFilterTestParams>,
