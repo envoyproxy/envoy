@@ -31,9 +31,11 @@ Calculating the minRTT
 The minRTT is periodically measured by pinning the concurrency limit to the configured
 ``min_concurrency`` and measuring the latency under these ideal conditions. The calculation is also
 triggered in scenarios where the concurrency limit is determined to be the minimum configured value
-for 5 consecutive sampling windows. The length of this minRTT calculation window is variable
-depending on the number of requests the filter is configured to aggregate to represent the expected
-latency of an upstream.
+for 5 consecutive sampling windows. If ``min_concurrency_limit`` is configured above
+``min_concurrency``, holding that minimum triggers at most one calculation between two periodic
+ones, since each calculation drops the limit from ``min_concurrency_limit`` to ``min_concurrency``.
+The length of this minRTT calculation window is variable depending on the number of requests the
+filter is configured to aggregate to represent the expected latency of an upstream.
 
 A configurable *jitter* value is used to randomly delay the start of the minRTT calculation window
 by some amount of time. This is not necessary and can be disabled; however, it is recommended to

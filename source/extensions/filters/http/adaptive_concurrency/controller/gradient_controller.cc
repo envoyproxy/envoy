@@ -151,6 +151,14 @@ void GradientController::updateMinRTT() {
   deferred_limit_value_.store(0);
   stats_.min_rtt_calculation_active_.set(0);
 
+  // A calculation that holding the floor did not start was a scheduled one, after which holding the
+  // floor may start one again.
+  if (floor_recalculation_running_) {
+    floor_recalculation_running_ = false;
+  } else {
+    floor_recalculation_used_ = false;
+  }
+
   min_rtt_calc_timer_->enableTimer(
       applyJitter(config_.minRTTCalcInterval(), config_.jitterPercent()));
   sample_reset_timer_->enableTimer(config_.sampleRTTCalcInterval());
@@ -269,8 +277,14 @@ void GradientController::updateConcurrencyLimit(const uint32_t new_limit) {
   concurrency_limit_.store(new_limit);
   stats_.concurrency_limit_.set(concurrency_limit_.load());
 
-  if (!inMinRTTSamplingWindow() && old_limit == config_.minConcurrencyLimit() &&
-      new_limit == config_.minConcurrencyLimit()) {
+  // A configured `min_concurrency_limit` above `min_concurrency` is a floor the operator chose, and
+  // each minRTT calculation drops the limit from it to `min_concurrency`. Holding that floor starts
+  // at most one minRTT calculation between two scheduled ones. That one still corrects a stale
+  // minRTT, and a limit held at the floor by overload is not dropped every few sample windows.
+  const uint32_t min_limit = config_.minConcurrencyLimit();
+  const bool floor_above_calc_concurrency = min_limit > config_.minRTTCalcConcurrency();
+  if (!inMinRTTSamplingWindow() && old_limit == min_limit && new_limit == min_limit &&
+      !(floor_above_calc_concurrency && floor_recalculation_used_)) {
     ++consecutive_min_concurrency_set_;
   } else {
     consecutive_min_concurrency_set_ = 0;
@@ -286,6 +300,10 @@ void GradientController::updateConcurrencyLimit(const uint32_t new_limit) {
   // this, there is an explicit check when entering the minRTT measurement that ensures there is
   // only a single minRTT measurement active at a time.
   if (consecutive_min_concurrency_set_ >= 5 && isMinRTTSamplingEnabled()) {
+    if (floor_above_calc_concurrency) {
+      floor_recalculation_used_ = true;
+      floor_recalculation_running_ = true;
+    }
     min_rtt_calc_timer_->enableTimer(std::chrono::milliseconds(0));
   }
 }

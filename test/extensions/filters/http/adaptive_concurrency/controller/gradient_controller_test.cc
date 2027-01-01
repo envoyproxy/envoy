@@ -1017,6 +1017,76 @@ min_rtt_calc_params:
   }
 }
 
+// Test that holding the concurrency limit at a configured minimum above the minRTT calculation
+// concurrency starts at most one minRTT recalculation between two scheduled ones. Each
+// recalculation drops the limit from the configured minimum to the minRTT calculation concurrency.
+TEST_F(GradientControllerTest, MinConcurrencyLimitAboveMinRTTCalcConcurrencyOneEarlyReset) {
+  const std::string yaml = R"EOF(
+sample_aggregate_percentile:
+  value: 50
+concurrency_limit_params:
+  min_concurrency_limit: 20
+  concurrency_update_interval: 0.1s
+min_rtt_calc_params:
+  jitter:
+    value: 0.0
+  interval: 30s
+  request_count: 5
+  buffer:
+    value: 0
+  min_concurrency: 7
+)EOF";
+
+  // Completes a minRTT calculation with requests sent after it started.
+  const auto complete_min_rtt_calculation = [&](const GradientControllerSharedPtr& controller) {
+    for (int i = 0; i < 5; ++i) {
+      tryForward(controller, true);
+    }
+    time_system_.advanceTimeAndRun(std::chrono::milliseconds(5), *dispatcher_,
+                                   Event::Dispatcher::RunType::Block);
+    for (int i = 0; i < 5; ++i) {
+      sampleLatency(controller, std::chrono::milliseconds(5));
+    }
+  };
+
+  auto controller = makeController(yaml);
+  EXPECT_EQ(controller->concurrencyLimit(), 7);
+
+  // Force a minRTT of 5ms.
+  advancePastMinRTTStage(controller, yaml, std::chrono::milliseconds(5));
+  verifyMinRTTValue(std::chrono::milliseconds(5));
+
+  // Latencies well above the minRTT hold the limit at the configured minimum. After 5 consecutive
+  // sample windows there, one minRTT recalculation starts.
+  driveSampleRTTWindows(controller, std::chrono::milliseconds(50), 6);
+  verifyMinRTTActive();
+  EXPECT_EQ(controller->concurrencyLimit(), 7);
+  complete_min_rtt_calculation(controller);
+  verifyMinRTTInactive();
+  verifyMinRTTValue(std::chrono::milliseconds(5));
+  EXPECT_EQ(controller->concurrencyLimit(), 20);
+
+  // The limit is held at the configured minimum again, and no other recalculation starts.
+  driveSampleRTTWindows(controller, std::chrono::milliseconds(50), 10);
+  verifyMinRTTInactive();
+  verifyMinRTTValue(std::chrono::milliseconds(5));
+  EXPECT_EQ(controller->concurrencyLimit(), 20);
+
+  // The scheduled recalculation still starts and completes.
+  time_system_.advanceTimeAndRun(std::chrono::seconds(30), *dispatcher_,
+                                 Event::Dispatcher::RunType::Block);
+  verifyMinRTTActive();
+  EXPECT_EQ(controller->concurrencyLimit(), 7);
+  complete_min_rtt_calculation(controller);
+  verifyMinRTTInactive();
+  EXPECT_EQ(controller->concurrencyLimit(), 20);
+
+  // After it, holding the configured minimum may start one recalculation again.
+  driveSampleRTTWindows(controller, std::chrono::milliseconds(50), 6);
+  verifyMinRTTActive();
+  EXPECT_EQ(controller->concurrencyLimit(), 7);
+}
+
 // Verify interactions in multi-thread latency samples.
 TEST_F(GradientControllerTest, MultiThreadSampleInteractions) {
   const std::string yaml = R"EOF(
