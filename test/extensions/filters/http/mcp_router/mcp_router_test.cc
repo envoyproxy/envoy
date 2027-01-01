@@ -625,6 +625,59 @@ protected:
   Stats::TestUtil::TestStore store_;
 };
 
+// A name with a JSON escape is not found by the body rewriting.
+TEST_F(McpRouterFilterTest, ToolCallEscapedNameDoesNotAdjustContentLength) {
+  envoy::extensions::filters::http::mcp_router::v3::McpRouter proto_config;
+  auto* time_server = proto_config.add_servers();
+  time_server->set_name("time");
+  time_server->mutable_mcp_cluster()->set_cluster("time_cluster");
+  auto* calc_server = proto_config.add_servers();
+  calc_server->set_name("calc");
+  calc_server->mutable_mcp_cluster()->set_cluster("calc_cluster");
+
+  setMcpToolCallMetadata("time__get_time");
+  auto config = createConfig(proto_config);
+
+  std::vector<Http::AsyncClient::StreamCallbacks*> http_callbacks;
+  std::vector<std::unique_ptr<NiceMock<Http::MockAsyncClientStream>>> http_streams;
+  factory_context_.server_factory_context_.cluster_manager_.initializeThreadLocalClusters(
+      {"time_cluster", "calc_cluster"});
+  std::string captured_content_length = "unset";
+  EXPECT_CALL(
+      factory_context_.server_factory_context_.cluster_manager_.thread_local_cluster_.async_client_,
+      start(_, _))
+      .WillRepeatedly([&http_callbacks, &http_streams,
+                       &captured_content_length](Http::AsyncClient::StreamCallbacks& callbacks,
+                                                 const Http::AsyncClient::StreamOptions&) {
+        http_callbacks.push_back(&callbacks);
+        http_streams.emplace_back(std::make_unique<NiceMock<Http::MockAsyncClientStream>>());
+        auto* stream = http_streams.back().get();
+        EXPECT_CALL(*stream, sendHeaders(_, false))
+            .WillRepeatedly([&captured_content_length](Http::RequestHeaderMap& headers, bool) {
+              captured_content_length =
+                  headers.ContentLength() ? std::string(headers.getContentLengthValue()) : "";
+            });
+        return stream;
+      });
+
+  McpRouterFilter filter(config);
+  filter.setDecoderFilterCallbacks(decoder_callbacks_);
+
+  const std::string body =
+      R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"time__get\u005ftime"}})";
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"},
+                                         {":path", "/mcp"},
+                                         {"content-type", "application/json"},
+                                         {"content-length", absl::StrCat(body.size())}};
+  filter.decodeHeaders(headers, false);
+  Buffer::OwnedImpl data(body);
+  filter.decodeData(data, true);
+
+  // The escaped name is not found verbatim by the raw-buffer rewrite, so the
+  // body is unchanged and no adjusted Content-Length may be sent upstream.
+  EXPECT_EQ(captured_content_length, "");
+}
+
 TEST_F(McpRouterFilterTest, UsingClusterConfigForListOfServers) {
   envoy::extensions::filters::http::mcp_router::v3::McpRouter proto_config;
   auto* server = proto_config.add_servers();

@@ -193,6 +193,9 @@ private:
   std::string server_response_id_;     // Prefixed ID from client response (e.g., "time__42")
   std::string original_response_id_;   // Original ID after stripping prefix (e.g., "42")
   bool needs_body_rewrite_{false};     // Whether tool/prompt name or URI rewriting is needed
+  // Whether the rewrite target was present verbatim in the first data chunk.
+  // If not, the body is left unchanged and Content-Length must not be adjusted.
+  bool body_rewrite_target_in_first_chunk_{false};
 
   std::string route_name_{"default"};
   std::string session_subject_;
