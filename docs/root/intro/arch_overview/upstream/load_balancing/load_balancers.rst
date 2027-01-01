@@ -37,8 +37,8 @@ errors-per-second (EPS) and utilization to adaptively balance load.
 
 Endpoint weights are recomputed periodically from each endpoint's most recent ORCA
 report as ``qps / (utilization + eps/qps * error_utilization_penalty)``, where
-``qps`` is the report's ``rps_fractional`` field. Both ``qps`` and the final
-``utilization`` (resolved utilization plus any error penalty) must be greater than 0;
+``qps`` is the report's ``rps_fractional`` field. Both ``qps`` and the resolved
+``utilization`` must be greater than 0 before any error penalty is applied;
 a report that fails either requirement is ignored. Utilization is resolved in the
 following order, taking the first source whose value is greater than 0 (precedence
 may be flipped by the ``envoy.reloadable_features.orca_weight_manager_use_named_metrics_first``

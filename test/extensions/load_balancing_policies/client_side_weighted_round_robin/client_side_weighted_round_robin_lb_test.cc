@@ -728,6 +728,17 @@ TEST(ClientSideWeightedRoundRobinLoadBalancerTest,
             1428);
 }
 
+TEST(ClientSideWeightedRoundRobinLoadBalancerTest,
+     CalculateWeightFromOrcaReport_NoUtilizationWithErrorPenalty) {
+  xds::data::orca::v3::OrcaLoadReport orca_load_report;
+  orca_load_report.set_rps_fractional(100);
+  orca_load_report.set_eps(1);
+  EXPECT_EQ(ClientSideWeightedRoundRobinLoadBalancerFriend::calculateWeightFromOrcaReport(
+                orca_load_report, {"named_metrics.foo"}, 1.0)
+                .status(),
+            absl::InvalidArgumentError("Utilization must be positive"));
+}
+
 TEST(ClientSideWeightedRoundRobinConfigTest, OobConfigDefaultsAndOverridePropagate) {
   envoy::extensions::load_balancing_policies::client_side_weighted_round_robin::v3::
       ClientSideWeightedRoundRobin proto;

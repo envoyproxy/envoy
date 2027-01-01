@@ -9,6 +9,7 @@
 #include "test/mocks/upstream/cluster_info.h"
 #include "test/mocks/upstream/priority_set.h"
 #include "test/test_common/status_utility.h"
+#include "test/test_common/test_runtime.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -93,6 +94,47 @@ TEST(CswrrOobConfigResolution, OobReportingConfigIgnoredWhenNotEnabled) {
   Upstream::ClientSideWeightedRoundRobinLbConfig config(proto, dispatcher, tls);
 
   EXPECT_FALSE(config.enable_oob_load_report);
+}
+
+TEST(ClientSideWeightedRoundRobinConfigTest, ErrorUtilizationPenaltyDefault) {
+  envoy::extensions::load_balancing_policies::client_side_weighted_round_robin::v3::
+      ClientSideWeightedRoundRobin proto;
+  NiceMock<Event::MockDispatcher> dispatcher;
+  NiceMock<ThreadLocal::MockInstance> tls;
+
+  {
+    Upstream::ClientSideWeightedRoundRobinLbConfig config(proto, dispatcher, tls);
+    EXPECT_DOUBLE_EQ(config.error_utilization_penalty, 1.0);
+  }
+
+  {
+    TestScopedRuntime scoped_runtime;
+    scoped_runtime.mergeValues(
+        {{"envoy.reloadable_features.cswrr_default_error_utilization_penalty", "false"}});
+    Upstream::ClientSideWeightedRoundRobinLbConfig config(proto, dispatcher, tls);
+    EXPECT_DOUBLE_EQ(config.error_utilization_penalty, 0.0);
+  }
+}
+
+TEST(ClientSideWeightedRoundRobinConfigTest, ErrorUtilizationPenaltyExplicitValues) {
+  NiceMock<Event::MockDispatcher> dispatcher;
+  NiceMock<ThreadLocal::MockInstance> tls;
+
+  {
+    envoy::extensions::load_balancing_policies::client_side_weighted_round_robin::v3::
+        ClientSideWeightedRoundRobin proto;
+    proto.mutable_error_utilization_penalty()->set_value(0.0f);
+    Upstream::ClientSideWeightedRoundRobinLbConfig config(proto, dispatcher, tls);
+    EXPECT_DOUBLE_EQ(config.error_utilization_penalty, 0.0);
+  }
+
+  {
+    envoy::extensions::load_balancing_policies::client_side_weighted_round_robin::v3::
+        ClientSideWeightedRoundRobin proto;
+    proto.mutable_error_utilization_penalty()->set_value(2.5f);
+    Upstream::ClientSideWeightedRoundRobinLbConfig config(proto, dispatcher, tls);
+    EXPECT_DOUBLE_EQ(config.error_utilization_penalty, 2.5);
+  }
 }
 
 } // namespace
