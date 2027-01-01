@@ -380,6 +380,37 @@ getSameSiteString(envoy::extensions::filters::http::oauth2::v3::CookieConfig_Sam
   return EMPTY_STRING;
 }
 
+// OAuth2/OIDC parameters managed by Envoy or security-critical to the authorization request that
+// must not be forwarded from untrusted incoming requests.
+constexpr std::array<absl::string_view, 12> DisallowedForwardedQueryParams = {
+    "client_id",     "code_challenge", "code_challenge_method",
+    "nonce",         "redirect_uri",   "request",
+    "request_uri",   "resource",       "response_mode",
+    "response_type", "scope",          "state",
+};
+
+bool isDisallowedForwardedQueryParam(absl::string_view param) {
+  return std::any_of(
+      DisallowedForwardedQueryParams.begin(), DisallowedForwardedQueryParams.end(),
+      [param](absl::string_view disallowed) { return absl::EqualsIgnoreCase(param, disallowed); });
+}
+
+std::string decodeFormQueryComponent(absl::string_view encoded) {
+  std::string with_spaces(encoded);
+  std::replace(with_spaces.begin(), with_spaces.end(), '+', ' ');
+  return Http::Utility::PercentEncoding::decode(with_spaces);
+}
+
+Http::Utility::QueryParamsMulti parseAndDecodeFormQueryString(absl::string_view url) {
+  const size_t start = url.find('?');
+  if (start == absl::string_view::npos) {
+    return {};
+  }
+  std::string query(url.substr(start + 1));
+  std::replace(query.begin(), query.end(), '+', ' ');
+  return Http::Utility::QueryParamsMulti::parseParameters(query, 0, /*decode_params=*/true);
+}
+
 Http::Utility::QueryParamsMulti buildAutorizationQueryParams(
     const envoy::extensions::filters::http::oauth2::v3::OAuth2Config& proto_config) {
   auto query_params =
@@ -798,6 +829,9 @@ FilterConfig::FilterConfig(
       end_session_endpoint_(proto_config.end_session_endpoint()),
       disable_post_logout_redirect_uri_(proto_config.post_logout_redirect_uri().disabled()),
       authorization_query_params_(buildAutorizationQueryParams(proto_config)),
+      forward_authorization_query_parameters_(
+          proto_config.forward_authorization_query_parameters().begin(),
+          proto_config.forward_authorization_query_parameters().end()),
       client_id_(proto_config.credentials().client_id()),
       allowed_redirect_domains_(proto_config.allowed_redirect_domains().begin(),
                                 proto_config.allowed_redirect_domains().end()),
@@ -912,6 +946,15 @@ FilterConfig::FilterConfig(
         fmt::format("OAuth2 filter: invalid authorization endpoint URL '{}' in config.",
                     authorization_endpoint_));
     return;
+  }
+  for (const auto& param : forward_authorization_query_parameters_) {
+    if (isDisallowedForwardedQueryParam(param)) {
+      creation_status = absl::InvalidArgumentError(
+          fmt::format("OAuth2 filter: query parameter '{}' is reserved and cannot be configured in "
+                      "forward_authorization_query_parameters.",
+                      param));
+      return;
+    }
   }
   if (!end_session_endpoint_.empty()) {
     bool is_oidc = false;
@@ -1494,6 +1537,27 @@ void OAuth2Filter::redirectToOAuthServer(Http::RequestHeaderMap& headers) {
   // The flow id is included in the state to allow retrieval of flow-specific cookies later.
   const std::string state = encodeState(original_url, csrf_token, flow_id);
   auto query_params = config_->authorizationQueryParams();
+
+  if (!config_->forwardAuthorizationQueryParameters().empty()) {
+    const auto incoming_query_params = parseAndDecodeFormQueryString(headers.getPathValue());
+    for (const auto& param : config_->forwardAuthorizationQueryParameters()) {
+      const auto value = incoming_query_params.getFirstValueView(param);
+      if (value.has_value() && !value->empty()) {
+        std::vector<std::string> keys_to_remove;
+        for (const auto& [existing_key, _] : query_params.data()) {
+          if (decodeFormQueryComponent(existing_key) == param) {
+            keys_to_remove.push_back(existing_key);
+          }
+        }
+        for (const auto& key : keys_to_remove) {
+          query_params.remove(key);
+        }
+        query_params.overwrite(Http::Utility::PercentEncoding::urlEncode(param),
+                               Http::Utility::PercentEncoding::urlEncode(*value));
+      }
+    }
+  }
+
   query_params.overwrite(queryParamsState, state);
 
   // Format redirect_uri — needed for the query param sent to the identity provider.

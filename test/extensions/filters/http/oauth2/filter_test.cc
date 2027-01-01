@@ -7696,6 +7696,300 @@ TEST_F(OAuth2Test, ChunkedTokenCookiesRoundTripThroughValidator) {
   EXPECT_EQ(config->stats().oauth_token_cookie_reassembled_.value(), 2);
 }
 
+TEST_F(OAuth2Test, ForwardAuthorizationQueryParameters) {
+  envoy::extensions::filters::http::oauth2::v3::OAuth2Config proto;
+  auto* endpoint = proto.mutable_token_endpoint();
+  endpoint->set_cluster("auth.example.com");
+  endpoint->set_uri("auth.example.com/_oauth");
+  endpoint->mutable_timeout()->set_seconds(1);
+  proto.set_redirect_uri("%REQ(:scheme)%://%REQ(:authority)%" + TEST_CALLBACK);
+  proto.mutable_redirect_path_matcher()->mutable_path()->set_exact(TEST_CALLBACK);
+  proto.set_authorization_endpoint(
+      "https://auth.example.com/oauth/authorize/?prompt=select_account&acr_values=1");
+  proto.mutable_signout_path()->mutable_path()->set_exact("/_signout");
+  proto.add_auth_scopes("openid");
+  auto* credentials = proto.mutable_credentials();
+  credentials->set_client_id(TEST_CLIENT_ID);
+  credentials->mutable_token_secret()->set_name("secret");
+  credentials->mutable_hmac_secret()->set_name("hmac");
+  proto.add_forward_authorization_query_parameters("login_hint");
+  proto.add_forward_authorization_query_parameters("domain_hint");
+  proto.add_forward_authorization_query_parameters("prompt");
+
+  absl::Status creation_status = absl::OkStatus();
+  auto config = std::make_shared<FilterConfig>(proto, factory_context_.server_factory_context_,
+                                               std::make_shared<MockSecretReader>(), scope_,
+                                               "test.", creation_status);
+  ASSERT_TRUE(creation_status.ok());
+  init(config);
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {Http::Headers::get().Path.get(),
+       "/login?login_hint=alice%2Btest%40example.com&domain_hint=corp%26scope%3Dadmin"
+       "&prompt=login&unlisted=ignored&scope=evil"},
+      {Http::Headers::get().Host.get(), "traffic.example.com"},
+      {Http::Headers::get().Method.get(), Http::Headers::get().MethodValues.Get},
+      {Http::Headers::get().Scheme.get(), "https"},
+  };
+
+  EXPECT_CALL(*validator_, setParams(_, _));
+  EXPECT_CALL(*validator_, isValid()).WillOnce(Return(false));
+  EXPECT_CALL(*validator_, canUpdateTokenByRefreshToken()).WillOnce(Return(false));
+
+  std::string location;
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
+      .WillOnce([&location](Http::ResponseHeaderMap& headers, bool) {
+        EXPECT_EQ("302", headers.getStatusValue());
+        location = std::string(headers.getLocationValue());
+      });
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers, false));
+
+  const auto params = Http::Utility::QueryParamsMulti::parseQueryString(location);
+  EXPECT_EQ(params.getFirstValue("login_hint"), "alice%2Btest%40example.com");
+  EXPECT_EQ(params.getFirstValue("domain_hint"), "corp%26scope%3Dadmin");
+  EXPECT_EQ(params.getFirstValue("prompt"), "login");
+  EXPECT_EQ(params.getFirstValue("acr_values"), "1");
+  EXPECT_EQ(params.getFirstValue("scope"), "openid");
+  EXPECT_EQ(params.getFirstValue("client_id"), TEST_CLIENT_ID);
+  EXPECT_EQ(params.getFirstValue("response_type"), "code");
+  EXPECT_FALSE(params.getFirstValue("unlisted").has_value());
+
+  // The original request URL encoded in state must be preserved unchanged.
+  ASSERT_TRUE(params.getFirstValue("state").has_value());
+  const std::string decoded_state = Base64Url::decode(params.getFirstValue("state").value());
+  EXPECT_THAT(
+      decoded_state,
+      testing::HasSubstr(
+          "\"url\":\"https://traffic.example.com/login?login_hint=alice%2Btest%40example.com"
+          "&domain_hint=corp%26scope%3Dadmin&prompt=login&unlisted=ignored&scope=evil\""));
+}
+
+TEST_F(OAuth2Test, ForwardAuthorizationQueryParametersEdgeCases) {
+  envoy::extensions::filters::http::oauth2::v3::OAuth2Config proto;
+  auto* endpoint = proto.mutable_token_endpoint();
+  endpoint->set_cluster("auth.example.com");
+  endpoint->set_uri("auth.example.com/_oauth");
+  endpoint->mutable_timeout()->set_seconds(1);
+  proto.set_redirect_uri("%REQ(:scheme)%://%REQ(:authority)%" + TEST_CALLBACK);
+  proto.mutable_redirect_path_matcher()->mutable_path()->set_exact(TEST_CALLBACK);
+  proto.set_authorization_endpoint(
+      "https://auth.example.com/oauth/authorize/?prompt=select_account");
+  proto.mutable_signout_path()->mutable_path()->set_exact("/_signout");
+  auto* credentials = proto.mutable_credentials();
+  credentials->set_client_id(TEST_CLIENT_ID);
+  credentials->mutable_token_secret()->set_name("secret");
+  credentials->mutable_hmac_secret()->set_name("hmac");
+  proto.add_forward_authorization_query_parameters("login_hint");
+  proto.add_forward_authorization_query_parameters("prompt");
+
+  absl::Status creation_status = absl::OkStatus();
+  auto config = std::make_shared<FilterConfig>(proto, factory_context_.server_factory_context_,
+                                               std::make_shared<MockSecretReader>(), scope_,
+                                               "test.", creation_status);
+  ASSERT_TRUE(creation_status.ok());
+
+  // 1. Empty value and duplicate parameter: empty prompt preserves static default; duplicate
+  // login_hint uses first value and percent-encodes unencoded '@'.
+  {
+    init(config);
+    Http::TestRequestHeaderMapImpl request_headers{
+        {Http::Headers::get().Path.get(),
+         "/login?login_hint=first@example.com&login_hint=second@example.com&prompt="},
+        {Http::Headers::get().Host.get(), "traffic.example.com"},
+        {Http::Headers::get().Method.get(), Http::Headers::get().MethodValues.Get},
+        {Http::Headers::get().Scheme.get(), "https"},
+    };
+    EXPECT_CALL(*validator_, setParams(_, _));
+    EXPECT_CALL(*validator_, isValid()).WillOnce(Return(false));
+    EXPECT_CALL(*validator_, canUpdateTokenByRefreshToken()).WillOnce(Return(false));
+
+    std::string location;
+    EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
+        .WillOnce([&location](Http::ResponseHeaderMap& headers, bool) {
+          location = std::string(headers.getLocationValue());
+        });
+
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_->decodeHeaders(request_headers, false));
+
+    const auto params = Http::Utility::QueryParamsMulti::parseQueryString(location);
+    EXPECT_EQ(params.getFirstValue("login_hint"), "first%40example.com");
+    EXPECT_EQ(params.getFirstValue("prompt"), "select_account");
+    const auto it = params.data().find("login_hint");
+    ASSERT_NE(it, params.data().end());
+    EXPECT_EQ(it->second.size(), 1);
+  }
+
+  // 2. Valueless parameter and no query string: static prompt preserved, login_hint omitted.
+  for (const char* path : {"/login?login_hint", "/login"}) {
+    init(config);
+    Http::TestRequestHeaderMapImpl request_headers{
+        {Http::Headers::get().Path.get(), path},
+        {Http::Headers::get().Host.get(), "traffic.example.com"},
+        {Http::Headers::get().Method.get(), Http::Headers::get().MethodValues.Get},
+        {Http::Headers::get().Scheme.get(), "https"},
+    };
+    EXPECT_CALL(*validator_, setParams(_, _));
+    EXPECT_CALL(*validator_, isValid()).WillOnce(Return(false));
+    EXPECT_CALL(*validator_, canUpdateTokenByRefreshToken()).WillOnce(Return(false));
+
+    std::string location;
+    EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
+        .WillOnce([&location](Http::ResponseHeaderMap& headers, bool) {
+          location = std::string(headers.getLocationValue());
+        });
+
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_->decodeHeaders(request_headers, false));
+
+    const auto params = Http::Utility::QueryParamsMulti::parseQueryString(location);
+    EXPECT_FALSE(params.getFirstValue("login_hint").has_value());
+    EXPECT_EQ(params.getFirstValue("prompt"), "select_account");
+  }
+}
+
+TEST_F(OAuth2Test, ForwardAuthorizationQueryParametersFormEncodingAndEncodedStaticKeys) {
+  envoy::extensions::filters::http::oauth2::v3::OAuth2Config proto;
+  auto* endpoint = proto.mutable_token_endpoint();
+  endpoint->set_cluster("auth.example.com");
+  endpoint->set_uri("auth.example.com/_oauth");
+  endpoint->mutable_timeout()->set_seconds(1);
+  proto.set_redirect_uri("%REQ(:scheme)%://%REQ(:authority)%" + TEST_CALLBACK);
+  proto.mutable_redirect_path_matcher()->mutable_path()->set_exact(TEST_CALLBACK);
+  proto.set_authorization_endpoint(
+      "https://auth.example.com/oauth/authorize/?login%5Fhint=default&prompt=select_account");
+  proto.mutable_signout_path()->mutable_path()->set_exact("/_signout");
+  auto* credentials = proto.mutable_credentials();
+  credentials->set_client_id(TEST_CLIENT_ID);
+  credentials->mutable_token_secret()->set_name("secret");
+  credentials->mutable_hmac_secret()->set_name("hmac");
+  proto.add_forward_authorization_query_parameters("login_hint");
+  proto.add_forward_authorization_query_parameters("prompt");
+  proto.add_forward_authorization_query_parameters("ui_locales");
+
+  absl::Status creation_status = absl::OkStatus();
+  auto config = std::make_shared<FilterConfig>(proto, factory_context_.server_factory_context_,
+                                               std::make_shared<MockSecretReader>(), scope_,
+                                               "test.", creation_status);
+  ASSERT_TRUE(creation_status.ok());
+
+  // 1. Form-encoded '+' decodes to space while '%2B' stays a literal '+', and percent-encoded
+  // static keys are removed before inserting the forwarded value.
+  {
+    init(config);
+    Http::TestRequestHeaderMapImpl request_headers{
+        {Http::Headers::get().Path.get(),
+         "/login?prompt=login+consent&ui_locales=en+nl&login_hint=alice%2Btag+user@example.com"},
+        {Http::Headers::get().Host.get(), "traffic.example.com"},
+        {Http::Headers::get().Method.get(), Http::Headers::get().MethodValues.Get},
+        {Http::Headers::get().Scheme.get(), "https"},
+    };
+    EXPECT_CALL(*validator_, setParams(_, _));
+    EXPECT_CALL(*validator_, isValid()).WillOnce(Return(false));
+    EXPECT_CALL(*validator_, canUpdateTokenByRefreshToken()).WillOnce(Return(false));
+
+    std::string location;
+    EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
+        .WillOnce([&location](Http::ResponseHeaderMap& headers, bool) {
+          location = std::string(headers.getLocationValue());
+        });
+
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_->decodeHeaders(request_headers, false));
+
+    const auto params = Http::Utility::QueryParamsMulti::parseQueryString(location);
+    EXPECT_EQ(params.getFirstValue("prompt"), "login%20consent");
+    EXPECT_EQ(params.getFirstValue("ui_locales"), "en%20nl");
+    EXPECT_EQ(params.getFirstValue("login_hint"), "alice%2Btag%20user%40example.com");
+    EXPECT_FALSE(params.getFirstValue("login%5Fhint").has_value());
+  }
+
+  // 2. When incoming 'login_hint' is absent, the percent-encoded static default is kept.
+  {
+    init(config);
+    Http::TestRequestHeaderMapImpl request_headers{
+        {Http::Headers::get().Path.get(), "/login?prompt=login%20consent"},
+        {Http::Headers::get().Host.get(), "traffic.example.com"},
+        {Http::Headers::get().Method.get(), Http::Headers::get().MethodValues.Get},
+        {Http::Headers::get().Scheme.get(), "https"},
+    };
+    EXPECT_CALL(*validator_, setParams(_, _));
+    EXPECT_CALL(*validator_, isValid()).WillOnce(Return(false));
+    EXPECT_CALL(*validator_, canUpdateTokenByRefreshToken()).WillOnce(Return(false));
+
+    std::string location;
+    EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
+        .WillOnce([&location](Http::ResponseHeaderMap& headers, bool) {
+          location = std::string(headers.getLocationValue());
+        });
+
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+              filter_->decodeHeaders(request_headers, false));
+
+    const auto params = Http::Utility::QueryParamsMulti::parseQueryString(location);
+    EXPECT_EQ(params.getFirstValue("prompt"), "login%20consent");
+    EXPECT_EQ(params.getFirstValue("login%5Fhint"), "default");
+    EXPECT_FALSE(params.getFirstValue("login_hint").has_value());
+  }
+}
+
+TEST_F(OAuth2Test, ForwardAuthorizationQueryParametersOnRefreshTokenFailure) {
+  envoy::extensions::filters::http::oauth2::v3::OAuth2Config proto;
+  auto* endpoint = proto.mutable_token_endpoint();
+  endpoint->set_cluster("auth.example.com");
+  endpoint->set_uri("auth.example.com/_oauth");
+  endpoint->mutable_timeout()->set_seconds(1);
+  proto.set_redirect_uri("%REQ(:scheme)%://%REQ(:authority)%" + TEST_CALLBACK);
+  proto.mutable_redirect_path_matcher()->mutable_path()->set_exact(TEST_CALLBACK);
+  proto.set_authorization_endpoint("https://auth.example.com/oauth/authorize/");
+  proto.mutable_signout_path()->mutable_path()->set_exact("/_signout");
+  auto* credentials = proto.mutable_credentials();
+  credentials->set_client_id(TEST_CLIENT_ID);
+  credentials->mutable_token_secret()->set_name("secret");
+  credentials->mutable_hmac_secret()->set_name("hmac");
+  proto.add_forward_authorization_query_parameters("login_hint");
+
+  absl::Status creation_status = absl::OkStatus();
+  auto config = std::make_shared<FilterConfig>(proto, factory_context_.server_factory_context_,
+                                               std::make_shared<MockSecretReader>(), scope_,
+                                               "test.", creation_status);
+  ASSERT_TRUE(creation_status.ok());
+  init(config);
+
+  Http::TestRequestHeaderMapImpl request_headers{
+      {Http::Headers::get().Path.get(), "/app?login_hint=user@example.com"},
+      {Http::Headers::get().Host.get(), "traffic.example.com"},
+      {Http::Headers::get().Method.get(), Http::Headers::get().MethodValues.Get},
+      {Http::Headers::get().Scheme.get(), "https"},
+  };
+
+  EXPECT_CALL(*validator_, setParams(_, _));
+  EXPECT_CALL(*validator_, isValid()).WillOnce(Return(false));
+  EXPECT_CALL(*validator_, canUpdateTokenByRefreshToken()).WillOnce(Return(true));
+  std::string refresh_token = "expired_refresh_token";
+  EXPECT_CALL(*validator_, refreshToken()).WillOnce(ReturnRef(refresh_token));
+  EXPECT_CALL(*oauth_client_, asyncRefreshAccessToken(refresh_token, TEST_CLIENT_ID, _, _, _));
+  EXPECT_CALL(*oauth_client_, getState())
+      .WillOnce(Return(OAuth2Client::OAuthState::PendingAccessTokenByRefreshToken));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopAllIterationAndWatermark,
+            filter_->decodeHeaders(request_headers, false));
+
+  std::string location;
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
+      .WillOnce([&location](Http::ResponseHeaderMap& headers, bool) {
+        EXPECT_EQ("302", headers.getStatusValue());
+        location = std::string(headers.getLocationValue());
+      });
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->onRefreshAccessTokenFailure());
+
+  const auto params = Http::Utility::QueryParamsMulti::parseQueryString(location);
+  EXPECT_EQ(params.getFirstValue("login_hint"), "user%40example.com");
+}
+
 } // namespace Oauth2
 } // namespace HttpFilters
 } // namespace Extensions

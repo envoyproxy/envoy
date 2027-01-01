@@ -112,6 +112,60 @@ external issuer and accept the token's subject and audience. The JWT is forwarde
 does not validate it or obtain a replacement token. The separate ``hmac_secret`` is still required
 to protect the browser session cookies.
 
+Forwarding authorization query parameters
+-----------------------------------------
+
+By default, only static query parameters present in
+:ref:`authorization_endpoint <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.authorization_endpoint>`
+and filter-managed OAuth2 parameters (such as ``client_id``, ``response_type``, ``scope``,
+``redirect_uri``, ``state``, and PKCE parameters) are included when redirecting unauthenticated
+requests to the authorization server.
+
+Set :ref:`forward_authorization_query_parameters <envoy_v3_api_field_extensions.filters.http.oauth2.v3.OAuth2Config.forward_authorization_query_parameters>`
+to an explicit allowlist of query parameter names to forward from incoming requests to
+``authorization_endpoint`` (for example, OIDC hints such as ``login_hint``, ``domain_hint``,
+``ui_locales``, or ``prompt``):
+
+.. validated-code-block:: yaml
+  :type-name: envoy.extensions.filters.http.oauth2.v3.OAuth2
+
+  config:
+    token_endpoint:
+      cluster: oauth
+      uri: oauth.com/token
+      timeout: 3s
+    authorization_endpoint: https://oauth.com/oauth/authorize/
+    redirect_uri: "%REQ(x-forwarded-proto)%://%REQ(:authority)%/callback"
+    redirect_path_matcher:
+      path:
+        exact: /callback
+    signout_path:
+      path:
+        exact: /signout
+    credentials:
+      client_id: foo
+      token_secret:
+        name: token
+        sds_config:
+          path: "/etc/envoy/token-secret.yaml"
+      hmac_secret:
+        name: hmac
+        sds_config:
+          path: "/etc/envoy/hmac.yaml"
+    forward_authorization_query_parameters:
+    - login_hint
+    - domain_hint
+    - ui_locales
+
+When an allowlisted parameter is present with a non-empty value, Envoy decodes its first value,
+percent-encodes it, and adds it to the authorization redirect URL (overriding any static parameter
+with the same name on ``authorization_endpoint``). Absent or empty values are ignored so static
+defaults are preserved, and the original request URL stored in ``state`` is left unchanged.
+Security-critical and filter-managed OAuth2/OIDC parameters (``client_id``, ``code_challenge``,
+``code_challenge_method``, ``nonce``, ``redirect_uri``, ``request``, ``request_uri``, ``resource``,
+``response_mode``, ``response_type``, ``scope``, and ``state``) cannot be configured in this
+allowlist and are rejected case-insensitively at configuration load time.
+
 Logout
 ------
 
