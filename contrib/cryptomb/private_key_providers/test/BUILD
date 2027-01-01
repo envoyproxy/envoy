@@ -85,6 +85,18 @@ envoy_cc_test(
     ],
 )
 
+envoy_cc_test(
+    name = "ipp_crypto_test",
+    srcs = ["ipp_crypto_test.cc"],
+    data = ["//contrib/cryptomb/private_key_providers/test/test_data:certs"],
+    external_deps = ["ssl"],
+    target_compatible_with = envoy_contrib_linux_x86_64_constraints(),
+    deps = [
+        "//contrib/cryptomb/private_key_providers/source:ipp_crypto_wrapper_lib",
+        "//test/test_common:environment_lib",
+    ],
+)
+
 envoy_cc_benchmark_binary(
     name = "speed_test",
     srcs = ["speed_test.cc"],
