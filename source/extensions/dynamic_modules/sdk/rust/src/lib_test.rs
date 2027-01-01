@@ -10972,6 +10972,8 @@ thread_local! {
   static LB_SIGNAL_INIT_COMPLETE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
   static LB_SIGNAL_INIT_COMPLETE_RESULT: std::cell::Cell<bool> =
     const { std::cell::Cell::new(true) };
+  static LB_ENABLED_UPSTREAM_REQUEST_RESULTS: std::cell::Cell<bool> =
+    const { std::cell::Cell::new(false) };
   static LB_LAST_CONFIG_PTR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -11060,6 +11062,15 @@ pub extern "C" fn envoy_dynamic_module_callback_lb_config_signal_init_complete(
   LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(lb_config_envoy_ptr as usize));
   LB_SIGNAL_INIT_COMPLETE.with(|recorded| recorded.set(true));
   LB_SIGNAL_INIT_COMPLETE_RESULT.with(|recorded| recorded.get())
+}
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_config_enable_upstream_request_results(
+  lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+) -> bool {
+  LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(lb_config_envoy_ptr as usize));
+  LB_ENABLED_UPSTREAM_REQUEST_RESULTS.with(|recorded| recorded.set(true));
+  true
 }
 
 #[no_mangle]
@@ -20447,6 +20458,12 @@ fn test_lb_config_default_hooks_are_noops() {
   );
   inner.on_timer_fired(&dummy_envoy_config);
   inner.on_server_initialized(&dummy_envoy_config);
+  inner.on_upstream_request_result(
+    &dummy_envoy_config,
+    EnvoyBuffer::default(),
+    None,
+    std::time::Duration::ZERO,
+  );
 
   let module_ptr = Box::into_raw(Box::new(inner));
   unsafe {
@@ -20467,6 +20484,16 @@ fn test_lb_config_default_hooks_are_noops() {
     envoy_dynamic_module_on_lb_config_server_initialized(
       std::ptr::null_mut(),
       module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
+    );
+    envoy_dynamic_module_on_lb_config_upstream_request_result(
+      std::ptr::null_mut(),
+      module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
+      abi::envoy_dynamic_module_type_envoy_buffer {
+        ptr: std::ptr::null(),
+        length: 0,
+      },
+      0,
+      0,
     );
     drop(Box::from_raw(module_ptr));
   }
@@ -20583,6 +20610,74 @@ fn test_lb_config_timer_and_schedule_forward_to_the_abi() {
   assert!(config.signal_init_complete());
   LB_SIGNAL_INIT_COMPLETE.with(|recorded| assert!(recorded.get()));
   assert_eq!(0x5678, LB_LAST_CONFIG_PTR.with(|recorded| recorded.get()));
+}
+
+/// Tests that enabling upstream request results forwards to the Envoy ABI, and that the
+/// result hook hands the module the host address, the status and the latency.
+#[test]
+fn test_lb_config_upstream_request_results() {
+  LB_ENABLED_UPSTREAM_REQUEST_RESULTS.with(|recorded| recorded.set(false));
+  LB_LAST_CONFIG_PTR.with(|recorded| recorded.set(0));
+  let dummy_config_ptr = 0x5678 as abi::envoy_dynamic_module_type_lb_config_envoy_ptr;
+  assert!(EnvoyLbConfigImpl::new(dummy_config_ptr).enable_upstream_request_results());
+  LB_ENABLED_UPSTREAM_REQUEST_RESULTS.with(|recorded| assert!(recorded.get()));
+  assert_eq!(0x5678, LB_LAST_CONFIG_PTR.with(|recorded| recorded.get()));
+
+  type Results = std::sync::Arc<std::sync::Mutex<Vec<(Vec<u8>, Option<u32>, std::time::Duration)>>>;
+  struct ResultLbConfig {
+    results: Results,
+  }
+  impl LoadBalancerConfig for ResultLbConfig {
+    fn new_load_balancer(&self, _envoy_lb: &dyn EnvoyLoadBalancer) -> Box<dyn LoadBalancer> {
+      unimplemented!()
+    }
+    fn on_upstream_request_result(
+      &self,
+      _envoy_config: &dyn EnvoyLbConfig,
+      host_address: EnvoyBuffer,
+      response_code: Option<u32>,
+      latency: std::time::Duration,
+    ) {
+      self
+        .results
+        .lock()
+        .unwrap()
+        .push((host_address.as_slice().to_vec(), response_code, latency));
+    }
+  }
+
+  let results = Results::default();
+  let inner: Box<dyn LoadBalancerConfig> = Box::new(ResultLbConfig {
+    results: results.clone(),
+  });
+  let module_ptr = Box::into_raw(Box::new(inner));
+  let address = b"10.0.0.1:443";
+  unsafe {
+    for (response_code, latency_ns) in [(200, 1_500_000), (0, 30_000_000)] {
+      envoy_dynamic_module_on_lb_config_upstream_request_result(
+        dummy_config_ptr,
+        module_ptr as abi::envoy_dynamic_module_type_lb_config_module_ptr,
+        abi::envoy_dynamic_module_type_envoy_buffer {
+          ptr: address.as_ptr() as *const _,
+          length: address.len(),
+        },
+        response_code,
+        latency_ns,
+      );
+    }
+    drop(Box::from_raw(module_ptr));
+  }
+  assert_eq!(
+    vec![
+      (
+        address.to_vec(),
+        Some(200),
+        std::time::Duration::from_micros(1500)
+      ),
+      (address.to_vec(), None, std::time::Duration::from_millis(30)),
+    ],
+    *results.lock().unwrap()
+  );
 }
 
 // The mock reads only the upstream source, key "connection.state", and fields "ip" (the string

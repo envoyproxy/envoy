@@ -1068,4 +1068,18 @@ bool envoy_dynamic_module_callback_lb_config_signal_init_complete(
   return config->signalInitComplete();
 }
 
+bool envoy_dynamic_module_callback_lb_config_enable_upstream_request_results(
+    envoy_dynamic_module_type_lb_config_envoy_ptr lb_config_envoy_ptr) {
+  if (!Envoy::Thread::MainThread::isMainOrTestThread()) {
+    IS_ENVOY_BUG("envoy_dynamic_module_callback_lb_config_enable_upstream_request_results "
+                 "must be called on the main thread");
+    return false;
+  }
+  if (!lb_config_envoy_ptr) {
+    return false;
+  }
+  auto* config = static_cast<DynamicModuleLbConfig*>(lb_config_envoy_ptr);
+  return config->enableUpstreamRequestResults();
+}
+
 } // extern "C"

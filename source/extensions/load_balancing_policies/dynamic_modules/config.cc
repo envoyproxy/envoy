@@ -2,6 +2,8 @@
 
 #include "envoy/server/factory_context.h"
 
+#include "source/common/common/assert.h"
+#include "source/common/common/thread.h"
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/extensions/dynamic_modules/dynamic_module_stats.h"
@@ -20,13 +22,47 @@ namespace {
  */
 class ThreadAwareLb : public Upstream::ThreadAwareLoadBalancer {
 public:
-  ThreadAwareLb(Upstream::LoadBalancerFactorySharedPtr factory) : factory_(std::move(factory)) {}
+  ThreadAwareLb(Upstream::LoadBalancerFactorySharedPtr factory,
+                DynamicModuleLbConfigSharedPtr config, const Upstream::PrioritySet& priority_set,
+                bool attach_host_lb_policy_data)
+      : factory_(std::move(factory)), config_(std::move(config)), priority_set_(priority_set),
+        attach_host_lb_policy_data_(attach_host_lb_policy_data) {}
 
   Upstream::LoadBalancerFactorySharedPtr factory() override { return factory_; }
-  absl::Status initialize() override { return absl::OkStatus(); }
+  absl::Status initialize() override {
+    if (!attach_host_lb_policy_data_) {
+      return absl::OkStatus();
+    }
+    // The hosts are shared with the workers, so their data is added only on the main thread, and a
+    // policy initialized off it, which no in-tree caller does, attaches nothing.
+    if (!Thread::MainThread::isMainOrTestThread()) {
+      IS_ENVOY_BUG("dynamic module load balancer host data must be attached on the main thread");
+      return absl::OkStatus();
+    }
+    for (const auto& host_set : priority_set_.hostSetsPerPriority()) {
+      addHostLbPolicyData(host_set->hosts());
+    }
+    priority_update_cb_ = priority_set_.addPriorityUpdateCb(
+        [this](uint32_t, const Upstream::HostVector& hosts_added, const Upstream::HostVector&) {
+          addHostLbPolicyData(hosts_added);
+        });
+    return absl::OkStatus();
+  }
 
 private:
+  void addHostLbPolicyData(const Upstream::HostVector& hosts) {
+    for (const auto& host : hosts) {
+      if (!host->typedLbPolicyData<DynamicModuleHostLbPolicyData>().has_value()) {
+        host->addLbPolicyData(std::make_unique<DynamicModuleHostLbPolicyData>(config_, *host));
+      }
+    }
+  }
+
   Upstream::LoadBalancerFactorySharedPtr factory_;
+  const DynamicModuleLbConfigSharedPtr config_;
+  const Upstream::PrioritySet& priority_set_;
+  const bool attach_host_lb_policy_data_;
+  Envoy::Common::CallbackHandlePtr priority_update_cb_;
 };
 
 /**
@@ -53,18 +89,24 @@ private:
 Upstream::ThreadAwareLoadBalancerPtr
 Factory::create(OptRef<const Upstream::LoadBalancerConfig> lb_config,
                 const Upstream::ClusterInfo& cluster_info,
-                const Upstream::PrioritySet& /*priority_set*/, Runtime::Loader&,
+                const Upstream::PrioritySet& priority_set, Runtime::Loader&,
                 Random::RandomGenerator& /*random*/, TimeSource& /*time_source*/) {
   const auto* typed_config = dynamic_cast<const TypedDynamicModuleLbConfig*>(lb_config.ptr());
   ASSERT(typed_config != nullptr, "Invalid dynamic module load balancer config");
 
+  // Host data must be added on the main thread before the cluster's hosts reach the workers. A
+  // cluster's own policy always initializes there, while subset builds its child inside every
+  // thread's load balancer, so only a cluster's own policy can enable the results.
+  const bool attach_host_lb_policy_data = typed_config->config()->receivesUpstreamRequestResults();
   return std::make_unique<ThreadAwareLb>(
-      std::make_shared<LbFactory>(typed_config->config(), cluster_info.name()));
+      std::make_shared<LbFactory>(typed_config->config(), cluster_info.name()),
+      typed_config->config(), priority_set, attach_host_lb_policy_data);
 }
 
 absl::StatusOr<Upstream::LoadBalancerConfigPtr>
 Factory::createConfigInternal(Server::Configuration::ServerFactoryContext& context,
-                              Init::Manager& init_manager, const Protobuf::Message& config) {
+                              Init::Manager& init_manager, const Protobuf::Message& config,
+                              bool cluster_policy) {
   const auto& typed_config = dynamic_cast<const DynamicModulesLbProto&>(config);
   const auto& module_config = typed_config.dynamic_module_config();
 
@@ -117,7 +159,7 @@ Factory::createConfigInternal(Server::Configuration::ServerFactoryContext& conte
   }
 
   auto typed_lb_config_or_error = TypedDynamicModuleLbConfig::create(
-      std::move(lb_config_or_error.value()), context, init_manager);
+      std::move(lb_config_or_error.value()), context, init_manager, cluster_policy);
   if (!typed_lb_config_or_error.ok()) {
     return fail(typed_lb_config_or_error.status().message());
   }

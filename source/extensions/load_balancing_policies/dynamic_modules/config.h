@@ -34,19 +34,23 @@ public:
   absl::StatusOr<Upstream::LoadBalancerConfigPtr>
   loadConfig(Server::Configuration::ServerFactoryContext& context,
              const Protobuf::Message& config) override {
-    return createConfigInternal(context, context.initManager(), config);
+    return createConfigInternal(context, context.initManager(), config, /*cluster_policy=*/false);
   }
 
   absl::StatusOr<Upstream::LoadBalancerConfigPtr>
   createLoadBalancerConfig(Server::Configuration::UpstreamFactoryContext& context,
                            const Protobuf::Message& config) override {
-    return createConfigInternal(context.serverFactoryContext(), context.initManager(), config);
+    return createConfigInternal(context.serverFactoryContext(), context.initManager(), config,
+                                /*cluster_policy=*/true);
   }
 
 private:
+  // A cluster creates its own policy through createLoadBalancerConfig, while a composite policy
+  // such as subset loads its child through loadConfig.
   absl::StatusOr<Upstream::LoadBalancerConfigPtr>
   createConfigInternal(Server::Configuration::ServerFactoryContext& context,
-                       Init::Manager& init_manager, const Protobuf::Message& config);
+                       Init::Manager& init_manager, const Protobuf::Message& config,
+                       bool cluster_policy);
 };
 
 DECLARE_FACTORY(Factory);

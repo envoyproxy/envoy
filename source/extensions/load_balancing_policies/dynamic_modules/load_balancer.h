@@ -13,6 +13,27 @@ namespace LoadBalancingPolicies {
 namespace DynamicModules {
 
 /**
+ * Delivers the upstream request results of its host to the dynamic module load balancer config
+ * that enabled them.
+ */
+class DynamicModuleHostLbPolicyData : public Upstream::HostLbPolicyData {
+public:
+  DynamicModuleHostLbPolicyData(DynamicModuleLbConfigSharedPtr config,
+                                const Upstream::HostDescription& host)
+      : config_(std::move(config)), host_(host) {}
+
+  // Upstream::HostLbPolicyData
+  bool receivesOrcaLoadReport() const override { return false; }
+  bool receivesUpstreamRequestResult() const override { return true; }
+  void onUpstreamRequestResult(const Upstream::UpstreamRequestResult& result) override;
+
+private:
+  const DynamicModuleLbConfigSharedPtr config_;
+  // The host owns this data, so the host outlives it.
+  const Upstream::HostDescription& host_;
+};
+
+/**
  * A load balancer implementation that delegates host selection to a dynamic module.
  */
 class DynamicModuleLoadBalancer : public Upstream::LoadBalancer,

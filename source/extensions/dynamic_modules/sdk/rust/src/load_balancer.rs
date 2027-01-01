@@ -807,9 +807,10 @@ impl From<InitMode> for abi::envoy_dynamic_module_type_lb_config_init_mode {
 /// metrics. It can also be stored by the user and used at runtime, such as during host
 /// selection, to record metric values from any thread, since the underlying C++
 /// `DynamicModuleLbConfig` is thread-safe for metric operations. The callout, timer,
-/// `schedule_on_server_initialized`, and `signal_init_complete` methods must run on the main
-/// thread. Elsewhere a debug build aborts and other builds refuse the call. Load balancer configs
-/// do not provide a worker-to-main thread scheduler yet.
+/// `schedule_on_server_initialized`, `signal_init_complete`, and
+/// `enable_upstream_request_results` methods must run on the main thread. Elsewhere a debug
+/// build aborts and other builds refuse the call. Load balancer configs do not provide a
+/// worker-to-main thread scheduler yet.
 #[cfg_attr(any(test, feature = "mock"), automock)]
 #[allow(clippy::needless_lifetimes)]
 pub trait EnvoyLbConfig: Send + Sync {
@@ -996,6 +997,15 @@ pub trait EnvoyLbConfig: Send + Sync {
   /// Must be called on the main thread; off the main thread a debug build aborts, and other
   /// builds return `false`.
   fn signal_init_complete(&self) -> bool;
+
+  /// Opts in to [`LoadBalancerConfig::on_upstream_request_result`]. Call from config creation.
+  /// The opt-in spares a configuration that leaves the hook at its default a call per request
+  /// attempt, since the SDK always exports it.
+  ///
+  /// Must be called on the main thread; off the main thread a debug build aborts. Returns `true`
+  /// if enabled, or `false` if called after config creation, off the main thread in release
+  /// builds, or when the configuration is the child of another policy, which gets no calls.
+  fn enable_upstream_request_results(&self) -> bool;
 }
 
 /// Implementation of [`EnvoyLbConfig`] that calls into the Envoy ABI.
@@ -1377,6 +1387,12 @@ impl EnvoyLbConfig for EnvoyLbConfigImpl {
   fn signal_init_complete(&self) -> bool {
     unsafe { abi::envoy_dynamic_module_callback_lb_config_signal_init_complete(self.raw) }
   }
+
+  fn enable_upstream_request_results(&self) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_lb_config_enable_upstream_request_results(self.raw)
+    }
+  }
 }
 
 /// Trait for the load balancer configuration.
@@ -1419,6 +1435,56 @@ pub trait LoadBalancerConfig: Sync {
   /// (including initial CDS responses) or for nested policies (such as under subset), which run
   /// inline during configuration. Default is a no-op.
   fn on_server_initialized(&self, _envoy_config: &dyn EnvoyLbConfig) {}
+
+  /// Called at most once for each attempt of an HTTP request that Envoy sent to a host of the
+  /// cluster through an upstream HTTP filter chain, as the router and a TCP proxy tunnel with
+  /// upstream HTTP filters do, and only if [`EnvoyLbConfig::enable_upstream_request_results`] ran
+  /// during config creation. It is called when the host's final response headers arrive, before
+  /// upstream HTTP filters and the router see them, or when the attempt ends without final response
+  /// headers after the whole request was sent, such as on a timeout, a reset, a cancelled hedge, a
+  /// downstream disconnect or an upstream HTTP filter local reply. Retried attempts are reported
+  /// too. An attempt that ends without final response headers before the whole request was sent,
+  /// such as on an upstream HTTP filter local reply, a client disconnect or a host reset during the
+  /// upload, is not reported, and neither is a response that Envoy synthesizes before the request
+  /// headers are sent, as the TCP and UDP upstreams do. A response that an upstream extension
+  /// makes after that, as a dynamic module HTTP-TCP bridge can, is reported as the host's.
+  ///
+  /// `host_address` is the host's current address, in the form
+  /// [`EnvoyLoadBalancer::get_host_address`] returns, so for a logical DNS host, whose connections
+  /// outlive a re-resolution, it can differ from the address the attempt's connection used. It is
+  /// valid only during the call.
+  /// `response_code` is the status of the final response headers the host sent, as the codec
+  /// decoded them, so the 200 of a successful HTTP/2 or HTTP/3 upgrade arrives as 101, or `None`
+  /// when the attempt ended before final response headers arrived, which by itself does not say
+  /// the host failed, since a downstream disconnect or a cancelled hedge ends an attempt the same
+  /// way. `latency` runs from when the codec took the whole request, or its headers if the
+  /// response headers arrived first, until the host's response headers arrived. When no final
+  /// response headers arrived, it runs from when the codec took the whole request until the
+  /// attempt ended, which says how long Envoy waited, not how fast the host answered. For a
+  /// CONNECT or upgrade request whose body Envoy holds until the host answers, the request headers
+  /// count as the whole request.
+  ///
+  /// Only a cluster's own load balancing policy gets calls. A configuration that is the child of
+  /// another policy, such as subset, override host, host allowlist or load-aware locality, gets
+  /// none. Attempts in flight when a host leaves the cluster, or when the cluster is updated or
+  /// removed, can still be reported until the host is destroyed, so `host_address` can name a
+  /// host the load balancer no longer has.
+  ///
+  /// Runs inline on the thread that runs the request, which can be the main thread, and
+  /// concurrently on multiple threads, so it should be cheap and must not block. A call can come
+  /// after every load balancer of the configuration was dropped, but never after the configuration
+  /// is. Call only the methods of `envoy_config` that update metrics from it. The define methods
+  /// return `Err(Frozen)` once the configuration is created, and the others are for the main
+  /// thread, so called on a worker they abort a debug build and fail in other builds.
+  /// Default is a no-op.
+  fn on_upstream_request_result(
+    &self,
+    _envoy_config: &dyn EnvoyLbConfig,
+    _host_address: EnvoyBuffer,
+    _response_code: Option<u32>,
+    _latency: std::time::Duration,
+  ) {
+  }
 }
 
 /// Represents the result of a host selection decision, containing the priority level
@@ -1681,5 +1747,39 @@ ffi_export! {
     };
     let envoy_config = EnvoyLbConfigImpl::new(lb_config_envoy_ptr);
     lb_config.on_server_initialized(&envoy_config);
+  }
+}
+
+ffi_export! {
+  /// # Safety
+  ///
+  /// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+  /// by the Envoy dynamic module ABI.
+  unsafe fn envoy_dynamic_module_on_lb_config_upstream_request_result(
+    lb_config_envoy_ptr: abi::envoy_dynamic_module_type_lb_config_envoy_ptr,
+    lb_config_module_ptr: abi::envoy_dynamic_module_type_lb_config_module_ptr,
+    host_address: abi::envoy_dynamic_module_type_envoy_buffer,
+    response_code: u32,
+    latency_ns: u64,
+  ) {
+    let lb_config = {
+      let raw = lb_config_module_ptr as *const *const dyn LoadBalancerConfig;
+      &**raw
+    };
+    let envoy_config = EnvoyLbConfigImpl::new(lb_config_envoy_ptr);
+    let host_address = unsafe {
+      EnvoyBuffer::new_from_raw(host_address.ptr as *const u8, host_address.length)
+    };
+    let response_code = if response_code == 0 {
+      None
+    } else {
+      Some(response_code)
+    };
+    lb_config.on_upstream_request_result(
+      &envoy_config,
+      host_address,
+      response_code,
+      std::time::Duration::from_nanos(latency_ns),
+    );
   }
 }

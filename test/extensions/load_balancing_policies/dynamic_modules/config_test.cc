@@ -454,6 +454,16 @@ TEST_F(DynamicModulesLoadBalancerConfigTest, LoadConfigWithStructConfig) {
   EXPECT_OK(lb_config_or_error);
 }
 
+TEST_F(DynamicModulesLoadBalancerConfigTest, EnableUpstreamRequestResultsAfterCreationFails) {
+  NiceMock<Init::MockManager> cluster_init_manager;
+  auto lb_config_or_error =
+      loadLbConfigWithClusterInit(cluster_init_manager, "lb_upstream_request_result");
+  ASSERT_OK(lb_config_or_error);
+  DynamicModuleLbConfig* config = abiConfig(*lb_config_or_error.value());
+  EXPECT_TRUE(config->receivesUpstreamRequestResults());
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_config_enable_upstream_request_results(config));
+}
+
 // =============================================================================
 // Factory::create Tests
 // =============================================================================
@@ -528,12 +538,47 @@ protected:
         .WillByDefault(ReturnRef(priority_set_.host_sets_));
   }
 
+  // Builds the thread-aware load balancer for the module the way a cluster builds its own policy,
+  // or the way a composite policy such as subset builds its child.
+  Upstream::ThreadAwareLoadBalancerPtr createThreadAwareLb(const std::string& module_name,
+                                                           bool cluster_policy,
+                                                           const std::string& module_config = "",
+                                                           bool initialize = true) {
+    envoy::extensions::load_balancing_policies::dynamic_modules::v3::
+        DynamicModulesLoadBalancerConfig config;
+    config.mutable_dynamic_module_config()->set_name(module_name);
+    config.set_lb_policy_name("test_lb");
+    if (!module_config.empty()) {
+      Protobuf::StringValue module_config_value;
+      module_config_value.set_value(module_config);
+      std::ignore = config.mutable_lb_policy_config()->PackFrom(module_config_value);
+    }
+    Factory factory;
+    NiceMock<Server::Configuration::MockUpstreamFactoryContext> upstream_context;
+    ON_CALL(upstream_context, serverFactoryContext()).WillByDefault(ReturnRef(factory_context_));
+    ON_CALL(upstream_context, initManager()).WillByDefault(ReturnRef(cluster_init_manager_));
+    auto lb_config_or_error = cluster_policy
+                                  ? factory.createLoadBalancerConfig(upstream_context, config)
+                                  : factory.loadConfig(factory_context_, config);
+    EXPECT_OK(lb_config_or_error);
+    lb_configs_.push_back(std::move(lb_config_or_error.value()));
+    auto thread_aware_lb =
+        factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_configs_.back()),
+                       cluster_info_, priority_set_, runtime_, random_, time_source_);
+    if (initialize) {
+      EXPECT_OK(thread_aware_lb->initialize());
+    }
+    return thread_aware_lb;
+  }
+
   // Re-opens stat creation so tests can call `define_*` from the test thread.
   static void unfreezeStatCreation(DynamicModuleLbConfig& config) {
     config.stat_creation_frozen_ = false;
   }
 
   NiceMock<Server::Configuration::MockServerFactoryContext> factory_context_;
+  NiceMock<Init::MockManager> cluster_init_manager_;
+  std::vector<Upstream::LoadBalancerConfigPtr> lb_configs_;
   NiceMock<Upstream::MockClusterInfo> cluster_info_;
   NiceMock<Upstream::MockPrioritySet> priority_set_;
   NiceMock<Runtime::MockLoader> runtime_;
@@ -546,6 +591,169 @@ protected:
   std::shared_ptr<NiceMock<Upstream::MockHost>> host2_;
   std::shared_ptr<NiceMock<Upstream::MockHost>> host3_;
 };
+
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsReachTheModule) {
+  auto module = newDynamicModule(testSharedObjectPath("lb_upstream_request_result", "c"), true);
+  ASSERT_OK(module);
+  auto& result_module = *module.value();
+  result_module.getFunctionPointer<void (*)()>("lb_upstream_request_result_reset").value()();
+  auto result_count =
+      result_module.getFunctionPointer<int (*)()>("lb_upstream_request_result_count").value();
+  auto last_host_address =
+      result_module
+          .getFunctionPointer<const char* (*)()>("lb_upstream_request_result_last_host_address")
+          .value();
+  auto last_response_code =
+      result_module
+          .getFunctionPointer<uint32_t (*)()>("lb_upstream_request_result_last_response_code")
+          .value();
+  auto last_latency_ns =
+      result_module.getFunctionPointer<uint64_t (*)()>("lb_upstream_request_result_last_latency_ns")
+          .value();
+  auto bad_pointer_count =
+      result_module.getFunctionPointer<int (*)()>("lb_upstream_request_result_bad_pointer_count")
+          .value();
+  auto destroy_count =
+      result_module.getFunctionPointer<int (*)()>("lb_upstream_request_result_destroy_count")
+          .value();
+
+  auto thread_aware_lb = createThreadAwareLb("lb_upstream_request_result", /*cluster_policy=*/true);
+  EXPECT_EQ(
+      1,
+      result_module.getFunctionPointer<int (*)()>("lb_upstream_request_result_enabled").value()());
+
+  Upstream::HostUtility::reportUpstreamRequestResult(*host2_,
+                                                     {200, std::chrono::microseconds(1500)});
+  EXPECT_EQ(1, result_count());
+  EXPECT_EQ("10.0.0.2:8080", std::string(last_host_address()));
+  EXPECT_EQ(200, last_response_code());
+  EXPECT_EQ(1500000, last_latency_ns());
+
+  Upstream::HostUtility::reportUpstreamRequestResult(*host1_,
+                                                     {std::nullopt, std::chrono::milliseconds(30)});
+  EXPECT_EQ(2, result_count());
+  EXPECT_EQ("10.0.0.1:8080", std::string(last_host_address()));
+  EXPECT_EQ(0, last_response_code());
+  EXPECT_EQ(30000000, last_latency_ns());
+
+  // A host added later gets the data once, however many updates name it.
+  auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  ON_CALL(*host4, address())
+      .WillByDefault(
+          Return(Network::Utility::parseInternetAddressNoThrow("10.0.0.4", 8080, false)));
+  priority_set_.runUpdateCallbacks(0, {host4}, {});
+  priority_set_.runUpdateCallbacks(0, {host4}, {});
+  EXPECT_EQ(1U, host4->lbPolicyDataCount());
+  Upstream::HostUtility::reportUpstreamRequestResult(*host4, {204, std::chrono::milliseconds(1)});
+  EXPECT_EQ(3, result_count());
+  EXPECT_EQ("10.0.0.4:8080", std::string(last_host_address()));
+
+  // A logical DNS host returns a new address object once it re-resolves, so the host data holds
+  // the one it reads for the call. Under ASan this fails if the address dies before the module
+  // reads it.
+  auto host5 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  ON_CALL(*host5, address()).WillByDefault([]() {
+    return Network::Utility::parseInternetAddressNoThrow("10.0.0.5", 8080, false);
+  });
+  priority_set_.runUpdateCallbacks(0, {host5}, {});
+  Upstream::HostUtility::reportUpstreamRequestResult(*host5, {200, std::chrono::milliseconds(1)});
+  EXPECT_EQ(4, result_count());
+  EXPECT_EQ("10.0.0.5:8080", std::string(last_host_address()));
+
+  // The host's own reference keeps the module config alive, so a host still reports after the
+  // load balancer and the config object it was built from are gone.
+  const int destroys = destroy_count();
+  thread_aware_lb.reset();
+  lb_configs_.clear();
+  EXPECT_EQ(destroys, destroy_count());
+  Upstream::HostUtility::reportUpstreamRequestResult(*host4, {503, std::chrono::milliseconds(2)});
+  EXPECT_EQ(5, result_count());
+  EXPECT_EQ(503, last_response_code());
+  EXPECT_EQ(0, bad_pointer_count());
+}
+
+// The hosts of every priority get the data, the ones present at initialization and the ones an
+// update adds.
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsReachEveryPriority) {
+  auto host_p1 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  auto* host_set_p1 = priority_set_.getMockHostSet(1);
+  host_set_p1->hosts_ = {host_p1};
+  ON_CALL(*host_set_p1, hosts()).WillByDefault(ReturnRef(host_set_p1->hosts_));
+
+  auto thread_aware_lb = createThreadAwareLb("lb_upstream_request_result", /*cluster_policy=*/true);
+  EXPECT_EQ(1U, host_p1->lbPolicyDataCount());
+
+  auto host_p1_added = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.runUpdateCallbacks(1, {host_p1_added}, {});
+  EXPECT_EQ(1U, host_p1_added->lbPolicyDataCount());
+}
+
+// A module that exports the hook without enabling it, as every Rust SDK module can, gets no host
+// data.
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsNeedEnabling) {
+  auto thread_aware_lb =
+      createThreadAwareLb("lb_upstream_request_result", /*cluster_policy=*/true, "no_enable");
+
+  auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.runUpdateCallbacks(0, {host4}, {});
+  EXPECT_EQ(0U, host1_->lbPolicyDataCount());
+  EXPECT_EQ(0U, host4->lbPolicyDataCount());
+}
+
+// A composite policy such as subset builds its child inside every thread's load balancer, after
+// the hosts reached the workers, so a child cannot enable the results and attaches no host data.
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsOnlyForTheClusterPolicy) {
+  auto module = newDynamicModule(testSharedObjectPath("lb_upstream_request_result", "c"), true);
+  ASSERT_OK(module);
+  auto thread_aware_lb =
+      createThreadAwareLb("lb_upstream_request_result", /*cluster_policy=*/false);
+  EXPECT_EQ(0, module.value()
+                   ->getFunctionPointer<int (*)()>("lb_upstream_request_result_enabled")
+                   .value()());
+
+  auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.runUpdateCallbacks(0, {host4}, {});
+  EXPECT_EQ(0U, host1_->lbPolicyDataCount());
+  EXPECT_EQ(0U, host4->lbPolicyDataCount());
+}
+
+// A module that asks for the results without exporting the hook is refused, even as a cluster's
+// own policy, so its hosts get no data that would call a missing hook.
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsNeedTheHook) {
+  auto module =
+      newDynamicModule(testSharedObjectPath("lb_upstream_request_result_no_hook", "c"), true);
+  ASSERT_OK(module);
+  auto thread_aware_lb =
+      createThreadAwareLb("lb_upstream_request_result_no_hook", /*cluster_policy=*/true);
+  EXPECT_EQ(0, module.value()
+                   ->getFunctionPointer<int (*)()>("lb_upstream_request_result_no_hook_enabled")
+                   .value()());
+
+  auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.runUpdateCallbacks(0, {host4}, {});
+  EXPECT_EQ(0U, host1_->lbPolicyDataCount());
+  EXPECT_EQ(0U, host4->lbPolicyDataCount());
+}
+
+// Hosts are shared with the workers, so their data is attached only on the main thread. A policy
+// initialized off it attaches nothing.
+TEST_F(DynamicModulesLoadBalancerTest, UpstreamRequestResultsAttachOnlyOnTheMainThread) {
+  auto thread_aware_lb = createThreadAwareLb("lb_upstream_request_result", /*cluster_policy=*/true,
+                                             /*module_config=*/"", /*initialize=*/false);
+  EXPECT_ENVOY_BUG(
+      {
+        std::thread worker([&] { EXPECT_OK(thread_aware_lb->initialize()); });
+        worker.join();
+      },
+      "dynamic module load balancer host data must be attached on the main thread");
+
+  // Where the bug is fatal it aborts the death test's child, so these checks bind only in release
+  // and coverage builds.
+  auto host4 = std::make_shared<NiceMock<Upstream::MockHost>>();
+  priority_set_.runUpdateCallbacks(0, {host4}, {});
+  EXPECT_EQ(0U, host1_->lbPolicyDataCount());
+  EXPECT_EQ(0U, host4->lbPolicyDataCount());
+}
 
 TEST_F(DynamicModulesLoadBalancerTest, RoundRobinHostSelection) {
   envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig

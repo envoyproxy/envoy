@@ -284,6 +284,10 @@ test_program(name = "lb_server_initialized_test")
 
 test_program(name = "lb_server_initialized_no_schedule")
 
+test_program(name = "lb_upstream_request_result")
+
+test_program(name = "lb_upstream_request_result_no_hook")
+
 test_program(name = "lb_callout_timer")
 
 test_program(name = "lb_integration_test")

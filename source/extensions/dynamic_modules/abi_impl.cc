@@ -1228,6 +1228,9 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_lb_config_schedule_on_server_initi
 WEAK_STUB(bool, envoy_dynamic_module_callback_lb_config_signal_init_complete, false,
           envoy_dynamic_module_type_lb_config_envoy_ptr)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_lb_config_enable_upstream_request_results, false,
+          envoy_dynamic_module_type_lb_config_envoy_ptr)
+
 // ---------------------- Matcher callbacks ------------------------
 // These are weak symbols that provide default stub implementations. The actual implementations
 // are provided in the matcher extension abi_impl.cc when the matcher extension is used.
