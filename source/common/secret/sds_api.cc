@@ -199,6 +199,7 @@ SdsApi::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& added_reso
 void SdsApi::onConfigUpdateFailed(Envoy::Config::ConfigUpdateFailureReason reason,
                                   const EnvoyException*) {
   ASSERT(Envoy::Config::ConfigUpdateFailureReason::ConnectionFailure != reason);
+  update_failure_callback_manager_.runCallbacks();
   // We need to allow server startup to continue, even if we have a bad config.
   init_target_.ready();
 }

@@ -56,6 +56,17 @@ public:
   addRemoveCallback(std::function<absl::Status()> callback) PURE;
 
   /**
+   * Add secret update failure callback into the secret provider, which is triggered
+   * when the subscription reports a failure, e.g. the initial fetch timed out or an
+   * update was rejected. A previously received secret is kept. It is safe to call this
+   * method by main thread and callback is safe to be invoked on main thread.
+   * @param callback callback that is executed by secret provider.
+   * @return CallbackHandle the handle which can remove that update failure callback.
+   */
+  ABSL_MUST_USE_RESULT virtual Common::CallbackHandlePtr
+  addUpdateFailureCallback(std::function<void()> callback) PURE;
+
+  /**
    * @return const Init::Target* A shared init target that can be used by multiple init managers.
    * nullptr if the provider isn't dynamic.
    */

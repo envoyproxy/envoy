@@ -75,6 +75,7 @@ protected:
   virtual void validateConfig(const envoy::extensions::transport_sockets::tls::v3::Secret&) PURE;
   Common::CallbackManager<absl::Status> update_callback_manager_;
   Common::CallbackManager<absl::Status> remove_callback_manager_;
+  Common::CallbackManager<void> update_failure_callback_manager_;
 
   // Config::SubscriptionCallbacks
   absl::Status onConfigUpdate(const std::vector<Config::DecodedResourceRef>& resources,
@@ -174,6 +175,10 @@ public:
   ABSL_MUST_USE_RESULT Common::CallbackHandlePtr
   addRemoveCallback(std::function<absl::Status()> callback) override {
     return remove_callback_manager_.add(callback);
+  }
+  ABSL_MUST_USE_RESULT Common::CallbackHandlePtr
+  addUpdateFailureCallback(std::function<void()> callback) override {
+    return update_failure_callback_manager_.add(callback);
   }
 
   const Init::Target* initTarget() override { return &init_target_; }
