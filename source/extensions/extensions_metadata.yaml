@@ -1509,6 +1509,13 @@ envoy.quic.deterministic_connection_id_generator:
   status: stable
   type_urls:
   - envoy.extensions.quic.connection_id_generator.v3.DeterministicConnectionIdGeneratorConfig
+envoy.quic.connection_id_generator.listener_generation:
+  categories:
+  - envoy.quic.connection_id_generator
+  security_posture: unknown
+  status: alpha
+  type_urls:
+  - envoy.extensions.quic.connection_id_generator.listener_generation.v3.Config
 envoy.quic.connection_id_generator.quic_lb:
   categories:
   - envoy.quic.connection_id_generator

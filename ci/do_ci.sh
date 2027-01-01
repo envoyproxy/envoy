@@ -720,7 +720,9 @@ case $CI_TARGET in
             --strategy=TestRunner=local \
             --test_env=ENVOY_BPF_REQUIRED=1 \
             --test_env=ENVOY_TEST_BPFFS=/bpffs \
-            //test/common/bpf:bpf_environment_test
+            //test/common/bpf:bpf_environment_test \
+            //test/extensions/quic/connection_id_generator/listener_generation:route_bpf_test \
+            //test/extensions/quic/connection_id_generator/listener_generation:listener_generation_e2e_test
         ;;
 
     clean|expunge)

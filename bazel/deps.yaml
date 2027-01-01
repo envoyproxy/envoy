@@ -257,6 +257,7 @@ elfutils:
   - dataplane_ext
   extensions:
   - envoy.extensions.network.socket_interface.sockmap
+  - envoy.quic.connection_id_generator.listener_generation
   license: "LGPL-3.0-or-later OR GPL-2.0-or-later"
   license_url: "https://sourceware.org/git/?p=elfutils.git;a=blob_plain;f=COPYING-LGPLV3;hb=elfutils-{version}"
 
@@ -543,6 +544,7 @@ libbpf:
   - dataplane_ext
   extensions:
   - envoy.extensions.network.socket_interface.sockmap
+  - envoy.quic.connection_id_generator.listener_generation
   license: "LGPL-2.1-only OR BSD-2-Clause"
   license_url: "https://github.com/libbpf/libbpf/blob/v{version}/LICENSE"
 

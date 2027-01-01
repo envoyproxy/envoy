@@ -110,6 +110,7 @@ public:
   MOCK_METHOD(SysCallIntResult, open, (const char* pathname, int flags), (const));
   MOCK_METHOD(SysCallIntResult, open, (const char* pathname, int flags, mode_t mode), (const));
   MOCK_METHOD(SysCallIntResult, unlink, (const char* pathname), (const));
+  MOCK_METHOD(SysCallIntResult, flock, (os_fd_t fd, int operation), (const));
   MOCK_METHOD(SysCallIntResult, linkat,
               (os_fd_t olddirfd, const char* oldpath, os_fd_t newdirfd, const char* newpath,
                int flags),

@@ -10,3 +10,4 @@ HTTP
   upgrades
   http_proxy
   http3
+  http3_listener_generation

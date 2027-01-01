@@ -1,0 +1,32 @@
+syntax = "proto3";
+
+package envoy.extensions.quic.connection_id_generator.listener_generation.v3;
+
+import "xds/annotations/v3/status.proto";
+
+import "udpa/annotations/status.proto";
+import "validate/validate.proto";
+
+option java_package = "io.envoyproxy.envoy.extensions.quic.connection_id_generator.listener_generation.v3";
+option java_outer_classname = "ListenerGenerationProto";
+option java_multiple_files = true;
+option go_package = "github.com/envoyproxy/go-control-plane/envoy/extensions/quic/connection_id_generator/listener_generation/v3;listener_generationv3";
+option (udpa.annotations.file_status).package_version_status = ACTIVE;
+
+// [#protodoc-title: Listener generation connection ID generator config]
+// [#extension: envoy.quic.connection_id_generator.listener_generation]
+
+// Configuration for a listener generation connection ID generator, which keeps QUIC connections on
+// their listener across hot restarts and listener updates, see the :ref:`architecture overview
+// <arch_overview_http3_listener_generation>`.
+message Config {
+  option (xds.annotations.v3.message_status).work_in_progress = true;
+
+  // Absolute path of a directory on a BPF file system where the routing program of each reuseport
+  // group is pinned, defaults to ``/sys/fs/bpf/envoy``. Changing it is not supported.
+  string bpffs_pin_dir = 1 [(validate.rules).string = {prefix: "/" ignore_empty: true}];
+
+  // Leaves the listener generation and worker index in connection IDs readable to observers, which
+  // saves a hash per datagram in the kernel. Changing it requires a full restart.
+  bool unmasked_connection_ids = 2;
+}

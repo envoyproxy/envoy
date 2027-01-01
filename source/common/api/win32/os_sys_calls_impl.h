@@ -56,6 +56,7 @@ public:
   SysCallIntResult open(const char* pathname, int flags) const override;
   SysCallIntResult open(const char* pathname, int flags, mode_t mode) const override;
   SysCallIntResult unlink(const char* pathname) const override;
+  SysCallIntResult flock(os_fd_t fd, int operation) const override;
   SysCallIntResult linkat(os_fd_t olddirfd, const char* oldpath, os_fd_t newdirfd,
                           const char* newpath, int flags) const override;
   SysCallIntResult mkstemp(char* tmplate) const override;

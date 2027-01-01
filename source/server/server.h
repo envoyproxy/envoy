@@ -215,6 +215,7 @@ public:
   Router::Context& routerContext() override { return server_.routerContext(); }
   ProcessContextOptRef processContext() override { return server_.processContext(); }
   Envoy::Server::DrainManager& drainManager() override { return server_.drainManager(); }
+  Envoy::Server::HotRestart& hotRestart() override { return server_.hotRestart(); }
   ServerLifecycleNotifier& lifecycleNotifier() override { return server_.lifecycleNotifier(); }
   Regex::Engine& regexEngine() override { return server_.regexEngine(); }
   Configuration::StatsConfig& statsConfig() override { return server_.statsConfig(); }
