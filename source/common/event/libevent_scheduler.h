@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <vector>
 
@@ -113,9 +114,10 @@ public:
 
   /**
    * Start writing stats once thread-local storage is ready to receive them (see
-   * ThreadLocalStoreImpl::initializeThreading).
+   * ThreadLocalStoreImpl::initializeThreading). |cpu_stats| may be null, and then the thread CPU
+   * clock is never read.
    */
-  void initializeStats(DispatcherStats* stats);
+  void initializeStats(DispatcherStats* stats, DispatcherCpuStats* cpu_stats);
 
 private:
   static void onPrepareForCallback(evwatch*, const evwatch_prepare_cb_info* info, void* arg);
@@ -142,6 +144,10 @@ private:
   timeval timeout_{};        // the poll timeout for the current event loop iteration, if available
   timeval prepare_time_{};   // timestamp immediately before polling
   timeval check_time_{};     // timestamp immediately after polling
+  DispatcherCpuStats* cpu_stats_{}; // owned by the containing DispatcherImpl, or null
+  // Thread CPU time immediately after polling, read after check_time_, if check_cpu_time_set_.
+  std::chrono::nanoseconds check_cpu_time_{};
+  bool check_cpu_time_set_{};
   OnPrepareCallback prepare_callback_; // callback to be called from onPrepareForCallback()
   OnCheckCallback check_callback_;     // callback to be called from onCheckForCallback()
   EvwatchObserverManagerPtr evwatch_manager_;

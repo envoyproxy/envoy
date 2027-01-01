@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <ctime>
 
 #include "source/common/common/assert.h"
 #include "source/common/event/evwatch_observer_manager_impl.h"
@@ -16,6 +17,22 @@ namespace Event {
 namespace {
 void recordTimeval(Stats::Histogram& histogram, const timeval& tv) {
   histogram.recordValue(tv.tv_sec * 1000000 + tv.tv_usec);
+}
+
+// Reads the CPU time the calling thread has consumed. Returns false when the read fails or the
+// platform has no per-thread CPU clock, and loop_cpu_time then records nothing for the iteration.
+bool readThreadCpuTime(std::chrono::nanoseconds& cpu_time) {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+  timespec ts;
+  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) {
+    return false;
+  }
+  cpu_time = std::chrono::seconds(ts.tv_sec) + std::chrono::nanoseconds(ts.tv_nsec);
+  return true;
+#else
+  UNREFERENCED_PARAMETER(cpu_time);
+  return false;
+#endif
 }
 } // namespace
 
@@ -107,8 +124,9 @@ void LibeventScheduler::registerOnCheckCallback(OnCheckCallback&& callback) {
   evwatch_check_new(libevent_.get(), &onCheckForCallback, this);
 }
 
-void LibeventScheduler::initializeStats(DispatcherStats* stats) {
+void LibeventScheduler::initializeStats(DispatcherStats* stats, DispatcherCpuStats* cpu_stats) {
   stats_ = stats;
+  cpu_stats_ = cpu_stats;
   // These are thread safe.
   evwatch_prepare_new(libevent_.get(), &onPrepareForStats, this);
   evwatch_check_new(libevent_.get(), &onCheckForStats, this);
@@ -131,6 +149,11 @@ void LibeventScheduler::onPrepareForStats(evwatch*, const evwatch_prepare_cb_inf
   // `self` is `this`, passed in from evwatch_prepare_new.
   auto self = static_cast<LibeventScheduler*>(arg);
 
+  // Read the thread CPU clock before the wall clock, and in onCheckForStats after it, so that the
+  // span loop_cpu_time measures lies inside the one loop_duration measures.
+  std::chrono::nanoseconds cpu_time{};
+  const bool cpu_time_set = self->cpu_stats_ != nullptr && readThreadCpuTime(cpu_time);
+
   // Record poll timeout and prepare time for this iteration of the event loop. The timeout is the
   // expected polling duration, whereas the actual polling duration will be the difference measured
   // between the prepare time and the check time immediately after polling. These are compared in
@@ -145,6 +168,15 @@ void LibeventScheduler::onPrepareForStats(evwatch*, const evwatch_prepare_cb_inf
     evutil_timersub(&self->prepare_time_, &self->check_time_, &delta);
     recordTimeval(self->stats_->loop_duration_us_, delta);
   }
+
+  // Record the CPU time this thread spent over that span, so that an iteration that waited for a
+  // CPU, or blocked, shows a loop_cpu_time below its loop_duration. The check side holds a reading
+  // only from the second iteration on, the same iterations loop_duration records.
+  if (cpu_time_set && self->check_cpu_time_set_) {
+    const auto cpu_us =
+        std::chrono::duration_cast<std::chrono::microseconds>(cpu_time - self->check_cpu_time_);
+    self->cpu_stats_->loop_cpu_time_.recordValue(std::max<int64_t>(cpu_us.count(), 0));
+  }
 }
 
 void LibeventScheduler::onCheckForStats(evwatch*, const evwatch_check_cb_info*, void* arg) {
@@ -155,6 +187,8 @@ void LibeventScheduler::onCheckForStats(evwatch*, const evwatch_check_cb_info*, 
   // from above to compute the actual polling duration, and store it for the next iteration of the
   // event loop to compute the loop duration.
   evutil_gettimeofday(&self->check_time_, nullptr);
+  self->check_cpu_time_set_ =
+      self->cpu_stats_ != nullptr && readThreadCpuTime(self->check_cpu_time_);
   if (self->timeout_set_) {
     timeval delta, delay;
     evutil_timersub(&self->check_time_, &self->prepare_time_, &delta);

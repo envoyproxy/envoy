@@ -397,6 +397,11 @@ RUNTIME_GUARD(envoy_restart_features_xds_prefix_glob_subscription);
 // Opt in to reverse-tunnel listener drain handling and responder exclusion of draining nodes.
 // TODO: flip to true after operators have validated the new drain behavior.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_reverse_tunnel_listener_drain);
+// Creates and records the loop_cpu_time dispatcher stat, which reads the thread CPU clock twice in
+// every event loop iteration of a dispatcher with stats enabled, a system call per read on Linux.
+// TODO: replace with a bootstrap option before flipping it, since a flip to true would put that
+// cost on every enable_dispatcher_stats user.
+FALSE_RUNTIME_GUARD(envoy_restart_features_dispatcher_loop_cpu_time);
 // Sentinel and test flag.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_test_feature_false);
 // Test flag.

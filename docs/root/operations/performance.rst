@@ -6,7 +6,7 @@ Performance
 Envoy is architected to optimize scalability and resource utilization by running an event loop on a
 :ref:`small number of threads <arch_overview_threading>`. The "main" thread is responsible for
 control plane processing, and each "worker" thread handles a portion of the data plane processing.
-Envoy exposes two statistics to monitor performance of the event loops on all these threads.
+Envoy exposes up to three statistics to monitor performance of the event loops on all these threads.
 
 * **Loop duration:** Some amount of processing is done on each iteration of the event loop. This
   amount will naturally vary with changes in load. However, if one or more threads have an unusually
@@ -22,6 +22,15 @@ Envoy exposes two statistics to monitor performance of the event loops on all th
   slice" or "quantum"---this depends on the specific operating system on which Envoy is
   running---but if this number elevates substantially above its normal observed baseline, it likely
   indicates kernel scheduler delays.
+
+* **Loop CPU time:** Within the span of each loop duration, the event dispatcher can also read
+  the thread's CPU clock. When the sum of a thread's loop durations over a flush interval runs well
+  above the sum of its loop CPU times, the thread spent that time waiting, for a CPU under a
+  throttled quota or on a blocking call, rather than computing. On Linux each read of that clock is
+  a system call, and the dispatcher reads it twice in each iteration of the event loop, so this
+  statistic is created and recorded only when the restart feature
+  ``envoy.restart_features.dispatcher_loop_cpu_time`` is set to true at startup. It is false by
+  default.
 
 These statistics can be enabled by setting :ref:`enable_dispatcher_stats <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.enable_dispatcher_stats>`
 to true.
@@ -47,6 +56,7 @@ the event dispatcher for each worker thread has a statistics tree rooted at
 
   loop_duration_us, Histogram, Event loop durations in microseconds
   poll_delay_us, Histogram, Polling delays in microseconds
+  loop_cpu_time, Histogram, "CPU time in microseconds that the thread used within each event loop duration, present only with the restart feature above and recorded only on platforms with a thread CPU clock"
 
 Note that any auxiliary threads are not included here.
 

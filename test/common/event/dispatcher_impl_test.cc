@@ -1,3 +1,5 @@
+#include <atomic>
+#include <ctime>
 #include <functional>
 
 #include "envoy/common/scope_tracker.h"
@@ -373,6 +375,161 @@ TEST_F(DispatcherImplTest, InitializeStats) {
               histogram("test.dispatcher.poll_delay_us", Stats::Histogram::Unit::Microseconds));
   dispatcher_->initializeStats(scope_, "test.");
 }
+
+// With the restart feature on, the dispatcher also creates loop_cpu_time.
+TEST_F(DispatcherImplTest, InitializeStatsWithLoopCpuTime) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.restart_features.dispatcher_loop_cpu_time", "true"}});
+  EXPECT_CALL(store_,
+              histogram("test.dispatcher.loop_duration_us", Stats::Histogram::Unit::Microseconds));
+  EXPECT_CALL(store_,
+              histogram("test.dispatcher.poll_delay_us", Stats::Histogram::Unit::Microseconds));
+  EXPECT_CALL(store_,
+              histogram("test.dispatcher.loop_cpu_time", Stats::Histogram::Unit::Microseconds));
+  dispatcher_->initializeStats(scope_, "test.");
+  // initializeStats reads the feature in a posted callback, so wait for the posts to run before the
+  // scoped runtime goes away.
+  dispatcher_->post([this]() {
+    {
+      Thread::LockGuard lock(mu_);
+      work_finished_ = true;
+    }
+    cv_.notifyOne();
+  });
+  Thread::LockGuard lock(mu_);
+  while (!work_finished_) {
+    cv_.wait(mu_);
+  }
+}
+
+#ifdef CLOCK_THREAD_CPUTIME_ID
+// What the dispatcher's loop_duration_us and loop_cpu_time histograms recorded, written on the
+// dispatcher thread and read on the test thread.
+struct LoopSamples {
+  Thread::MutexBasicLockable mu;
+  uint64_t durations ABSL_GUARDED_BY(mu){0};
+  // Pairs of (loop_duration_us, loop_cpu_time) recorded for one event loop iteration.
+  std::vector<std::pair<uint64_t, uint64_t>> iterations ABSL_GUARDED_BY(mu);
+  // A loop_cpu_time sample with no loop_duration_us sample of its own iteration before it.
+  uint64_t unpaired_cpu ABSL_GUARDED_BY(mu){0};
+  // A loop_duration_us sample that the next one followed with no loop_cpu_time sample between.
+  uint64_t unpaired_durations ABSL_GUARDED_BY(mu){0};
+  bool duration_pending ABSL_GUARDED_BY(mu){false};
+  uint64_t last_duration ABSL_GUARDED_BY(mu){0};
+};
+
+class DispatcherLoopCpuTimeTest : public DispatcherImplTest {
+protected:
+  // The dispatcher thread records until the fixture joins it, so the samples outlive the test body.
+  std::shared_ptr<LoopSamples> recordSamples() {
+    auto samples = std::make_shared<LoopSamples>();
+    ON_CALL(store_, deliverHistogramToSinks(_, _))
+        .WillByDefault([samples](const Stats::Histogram& histogram, uint64_t value) {
+          Thread::LockGuard lock(samples->mu);
+          if (histogram.name() == "test.dispatcher.loop_duration_us") {
+            ++samples->durations;
+            if (samples->duration_pending) {
+              ++samples->unpaired_durations;
+            }
+            samples->duration_pending = true;
+            samples->last_duration = value;
+          } else if (histogram.name() == "test.dispatcher.loop_cpu_time") {
+            if (!samples->duration_pending) {
+              ++samples->unpaired_cpu;
+            }
+            samples->duration_pending = false;
+            samples->iterations.emplace_back(samples->last_duration, value);
+          }
+        });
+    return samples;
+  }
+
+  // Waits up to ten seconds for the samples to satisfy `done`.
+  static bool waitFor(LoopSamples& samples, const std::function<bool(LoopSamples&)>& done) {
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+      {
+        Thread::LockGuard lock(samples.mu);
+        if (done(samples)) {
+          return true;
+        }
+      }
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+    return false;
+  }
+
+  static bool waitForIteration(LoopSamples& samples,
+                               const std::function<bool(uint64_t, uint64_t)>& matches) {
+    return waitFor(samples, [&matches](LoopSamples& s) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+      for (const auto& [duration, cpu] : s.iterations) {
+        if (matches(duration, cpu)) {
+          return true;
+        }
+      }
+      return false;
+    });
+  }
+};
+
+// With the restart feature on, loop_cpu_time reads the thread CPU clock inside the span
+// loop_duration_us measures, so an iteration that sleeps shows a long loop duration with little CPU
+// time, while one that computes shows CPU time close to its loop duration.
+TEST_F(DispatcherLoopCpuTimeTest, SeparatesWaitingFromComputing) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.restart_features.dispatcher_loop_cpu_time", "true"}});
+  auto samples = recordSamples();
+  dispatcher_->initializeStats(scope_, "test.");
+  // The iteration that runs the posted initializeStats is never recorded, so wait for a recorded
+  // one before posting the work to measure.
+  ASSERT_TRUE(waitFor(*samples, [](LoopSamples& s) ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    return !s.iterations.empty();
+  }));
+
+  // An iteration that sleeps for 100 ms uses almost no CPU of its own, while another thread of the
+  // process spins, so a process CPU clock in place of the thread clock would read about 100 ms.
+  std::atomic<bool> spin{true};
+  Thread::ThreadPtr spinner = api_->threadFactory().createThread([&spin]() {
+    while (spin.load()) {
+    }
+  });
+  dispatcher_->post([]() { absl::SleepFor(absl::Milliseconds(100)); });
+  EXPECT_TRUE(waitForIteration(
+      *samples, [](uint64_t duration, uint64_t cpu) { return duration >= 100000 && cpu < 20000; }));
+  spin = false;
+  spinner->join();
+
+  // An iteration that spins until the thread has used 50 ms of CPU records at least that much, and
+  // no more than its loop duration.
+  dispatcher_->post([]() {
+    timespec start, now;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &start);
+    do {
+      clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
+    } while ((now.tv_sec - start.tv_sec) * 1000000000L + (now.tv_nsec - start.tv_nsec) < 50000000L);
+  });
+  EXPECT_TRUE(waitForIteration(*samples, [](uint64_t duration, uint64_t cpu) {
+    return cpu >= 50000 && cpu <= duration + 1000;
+  }));
+
+  // Every loop_cpu_time sample follows the loop_duration_us sample of its own iteration, and every
+  // recorded iteration has both.
+  Thread::LockGuard lock(samples->mu);
+  EXPECT_EQ(0U, samples->unpaired_cpu);
+  EXPECT_EQ(0U, samples->unpaired_durations);
+}
+
+// With the restart feature at its default, loop_duration_us records and loop_cpu_time does not.
+TEST_F(DispatcherLoopCpuTimeTest, OffByDefault) {
+  auto samples = recordSamples();
+  dispatcher_->initializeStats(scope_, "test.");
+  dispatcher_->post([]() { absl::SleepFor(absl::Milliseconds(10)); });
+  ASSERT_TRUE(waitFor(*samples, [](LoopSamples& s)
+                                    ABSL_NO_THREAD_SAFETY_ANALYSIS { return s.durations >= 2; }));
+  Thread::LockGuard lock(samples->mu);
+  EXPECT_TRUE(samples->iterations.empty());
+  EXPECT_EQ(0U, samples->unpaired_cpu);
+}
+#endif
 
 TEST_F(DispatcherImplTest, Post) {
   dispatcher_->post([this]() {

@@ -123,7 +123,12 @@ void DispatcherImpl::initializeStats(Stats::Scope& scope,
                                   stats_prefix.name());
     stats_ = std::make_unique<DispatcherStats>(
         DispatcherStats{ALL_DISPATCHER_STATS(POOL_HISTOGRAM(helper))});
-    base_scheduler_.initializeStats(stats_.get());
+    // A restart feature, so the main thread and the workers read the same value at startup.
+    if (Runtime::runtimeFeatureEnabled("envoy.restart_features.dispatcher_loop_cpu_time")) {
+      cpu_stats_ = std::make_unique<DispatcherCpuStats>(
+          DispatcherCpuStats{ALL_DISPATCHER_CPU_STATS(POOL_HISTOGRAM(helper))});
+    }
+    base_scheduler_.initializeStats(stats_.get(), cpu_stats_.get());
     ENVOY_LOG(debug, "running {} on thread {}", scope.symbolTable().toString(stats_prefix.name()),
               run_tid_.debugString());
   });

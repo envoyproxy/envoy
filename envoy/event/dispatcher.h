@@ -42,6 +42,19 @@ struct DispatcherStats {
   ALL_DISPATCHER_STATS(GENERATE_HISTOGRAM_STRUCT)
 };
 
+/**
+ * Dispatcher stats that read the thread CPU clock, created only when the restart feature
+ * envoy.restart_features.dispatcher_loop_cpu_time is true. @see stats_macros.h
+ */
+#define ALL_DISPATCHER_CPU_STATS(HISTOGRAM) HISTOGRAM(loop_cpu_time, Microseconds)
+
+/**
+ * Struct definition for the dispatcher stats that read the thread CPU clock.
+ */
+struct DispatcherCpuStats {
+  ALL_DISPATCHER_CPU_STATS(GENERATE_HISTOGRAM_STRUCT)
+};
+
 using DispatcherStatsPtr = std::unique_ptr<DispatcherStats>;
 
 /**
