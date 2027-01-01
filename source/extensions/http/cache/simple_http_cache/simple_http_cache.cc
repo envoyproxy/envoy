@@ -92,10 +92,11 @@ private:
 
 class SimpleInsertContext : public InsertContext {
 public:
-  SimpleInsertContext(SimpleLookupContext& lookup_context, SimpleHttpCache& cache)
-      : dispatcher_(lookup_context.dispatcher()), key_(lookup_context.request().key()),
-        request_headers_(lookup_context.request().requestHeaders()),
-        vary_allow_list_(lookup_context.request().varyAllowList()), cache_(cache) {}
+  SimpleInsertContext(std::unique_ptr<SimpleLookupContext> lookup_context, SimpleHttpCache& cache)
+      : lookup_context_(std::move(lookup_context)), dispatcher_(lookup_context_->dispatcher()),
+        key_(lookup_context_->request().key()),
+        request_headers_(lookup_context_->request().requestHeaders()),
+        vary_allow_list_(lookup_context_->request().varyAllowList()), cache_(cache) {}
 
   void post(InsertCallback cb, bool result) {
     dispatcher_.post([cb = std::move(cb), result = result, cancelled = cancelled_]() mutable {
@@ -153,6 +154,8 @@ private:
     }
   }
 
+  // Owns the request headers that are used in commit().
+  const std::unique_ptr<SimpleLookupContext> lookup_context_;
   Event::Dispatcher& dispatcher_;
   std::shared_ptr<bool> cancelled_ = std::make_shared<bool>(false);
   Key key_;
@@ -316,11 +319,11 @@ bool SimpleHttpCache::varyInsert(const Key& request_key,
 
 InsertContextPtr SimpleHttpCache::makeInsertContext(LookupContextPtr&& lookup_context,
                                                     Http::StreamFilterCallbacks&) {
-  ASSERT(lookup_context != nullptr);
-  auto ret = std::make_unique<SimpleInsertContext>(
-      dynamic_cast<SimpleLookupContext&>(*lookup_context), *this);
-  lookup_context->onDestroy();
-  return ret;
+  auto simple_lookup_context = std::unique_ptr<SimpleLookupContext>(
+      dynamic_cast<SimpleLookupContext*>(lookup_context.release()));
+  ASSERT(simple_lookup_context != nullptr);
+  simple_lookup_context->onDestroy();
+  return std::make_unique<SimpleInsertContext>(std::move(simple_lookup_context), *this);
 }
 
 constexpr absl::string_view Name = "envoy.extensions.http.cache.simple";
