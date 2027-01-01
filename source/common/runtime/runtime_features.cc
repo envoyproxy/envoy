@@ -359,6 +359,10 @@ RUNTIME_GUARD(envoy_reloadable_features_validate_retry_priority_config_at_load);
 // route configuration instead of sending another VHDS request and waiting for the response.
 RUNTIME_GUARD(envoy_reloadable_features_vhds_answered_alias_cache);
 RUNTIME_GUARD(envoy_reloadable_features_vhds_overrides_rds_virtual_hosts_with_same_name);
+// When a Wasm dispatch_http_call(), dispatch_grpc_call() or open_grpc_stream() completes inline,
+// e.g. with a local reply from an upstream HTTP filter of the target cluster, deliver the result to
+// the plugin instead of failing the dispatch.
+RUNTIME_GUARD(envoy_reloadable_features_wasm_deliver_inline_async_response);
 // Create a tracing span for the HTTP and gRPC calls made by Wasm filters.
 RUNTIME_GUARD(envoy_reloadable_features_wasm_emit_client_span);
 RUNTIME_GUARD(envoy_reloadable_features_xds_continue_on_watch_update_error);

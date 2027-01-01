@@ -519,8 +519,9 @@ public:
    * @param request the request to send.
    * @param callbacks the callbacks to be notified of request status.
    * @param options the data struct to control the request sending.
-   * @return a request handle or nullptr if no request could be created. NOTE: In this case
-   *         onFailure() has already been called inline. The client owns the request and the
+   * @return a request handle or nullptr if the request has already completed. NOTE: In this case
+   *         onFailure() or onSuccess() has already been called inline, e.g. onSuccess() with a
+   *         local reply from an upstream HTTP filter. The client owns the request and the
    *         handle should just be used to cancel.
    */
 
