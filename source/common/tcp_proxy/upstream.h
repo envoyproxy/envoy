@@ -193,6 +193,7 @@ public:
   bool startUpstreamSecureTransport() override;
   Ssl::ConnectionInfoConstSharedPtr getUpstreamConnectionSslInfo() override;
   StreamInfo::DetectedCloseType detectedCloseType() const override;
+  bool isTcpConnection() const override { return true; }
   absl::string_view localCloseReason() const override;
 
 private:

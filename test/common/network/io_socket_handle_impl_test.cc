@@ -1,3 +1,7 @@
+#ifdef __linux__
+#include <linux/sockios.h>
+#endif
+
 #include "source/common/common/utility.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/network/io_socket_error_impl.h"
@@ -22,6 +26,30 @@ using testing::Return;
 namespace Envoy {
 namespace Network {
 namespace {
+
+#ifdef __linux__
+TEST(IoSocketHandleImpl, TcpSendQueueSize) {
+  class MockQueueSysCalls : public Api::MockOsSysCalls {
+  public:
+    MOCK_METHOD(Api::SysCallIntResult, ioctl,
+                (os_fd_t, unsigned long, void*, unsigned long, void*, unsigned long,
+                 unsigned long*),
+                (override));
+  };
+  testing::StrictMock<MockQueueSysCalls> syscalls;
+  TestThreadsafeSingletonInjector<Api::OsSysCallsImpl> inject_syscalls(&syscalls);
+  const IoSocketHandleImpl handle;
+  EXPECT_CALL(syscalls, ioctl(INVALID_SOCKET, SIOCOUTQ, _, sizeof(int), nullptr, 0, nullptr))
+      .WillOnce([](os_fd_t, unsigned long, void* pending, unsigned long, void*, unsigned long,
+                   unsigned long*) {
+        *static_cast<int*>(pending) = 123;
+        return Api::SysCallIntResult{0, 0};
+      })
+      .WillOnce(Return(Api::SysCallIntResult{-1, ENOTTY}));
+  EXPECT_EQ(handle.tcpSendQueueSize(), 123);
+  EXPECT_EQ(handle.tcpSendQueueSize(), std::nullopt);
+}
+#endif
 
 TEST(IoSocketHandleImpl, TestIoSocketError) {
   EXPECT_DEBUG_DEATH(IoSocketError::create(SOCKET_ERROR_AGAIN),

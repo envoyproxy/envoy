@@ -46,7 +46,10 @@ public:
 protected:
   void initializeDelayedCloseTimer();
 
-  bool inDelayedClose() const { return delayed_close_state_ != DelayedCloseState::None; }
+  bool inDelayedClose() const {
+    return delayed_close_state_ != DelayedCloseState::None &&
+           delayed_close_state_ != DelayedCloseState::ResetWaitingForFilters;
+  }
 
   void raiseConnectionEvent(ConnectionEvent event);
 
@@ -63,8 +66,23 @@ protected:
     local_close_reason_ = std::string(local_close_reason);
   }
 
-  // States associated with delayed closing of the connection (i.e., when the underlying socket is
-  // not immediately close()d as a result of a ConnectionImpl::close()).
+  // Connection close transitions. A peer reset closes the socket as a remote reset.
+  //   None + FlushWrite                  -> CloseAfterFlush or immediate close
+  //   None + FlushWriteAndDelay          -> CloseAfterFlushAndWait with a timeout,
+  //                                        CloseAfterFlush or immediate close without one
+  //   Graceful wait + another flush close -> update the graceful wait to match the latest request
+  //   Open or graceful wait + supported reset drain -> ResetWaitingForFilters until filters
+  //                                                    release the close, if they hold it
+  //   Unsupported reset drain -> preserve a pending graceful close or reset immediately
+  //   ResetWaitingForFilters + local close released -> ResetAfterFlush or immediate reset
+  //   ResetWaitingForFilters + remote close released -> close as a remote close
+  //   ResetAfterFlush + empty write and TCP send queues -> reset
+  //   Either reset state + deadline -> reset
+  //   Either reset state + Abort or NoFlush -> reset immediately
+  //   Either reset state + another flush close or reset drain -> keep the original deadline
+  // ResetWaitingForFilters reports State::Open so filters can inject pending writes. Reads are
+  // discarded in both reset states. ResetAfterFlush reports State::Closing and disallows writes
+  // from filters. QUIC uses only the graceful close states.
   enum class DelayedCloseState {
     None,
     // The socket will be closed immediately after the buffer is flushed _or_ if a period of
@@ -74,7 +92,9 @@ protected:
     // The socket will be closed after a grace period of delayed_close_timeout_ has elapsed after
     // the socket is flushed _or_ if a period of inactivity after the last write event greater than
     // or equal to delayed_close_timeout_ has elapsed.
-    CloseAfterFlushAndWait
+    CloseAfterFlushAndWait,
+    ResetWaitingForFilters,
+    ResetAfterFlush,
   };
   DelayedCloseState delayed_close_state_{DelayedCloseState::None};
 

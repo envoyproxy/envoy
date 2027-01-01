@@ -1,5 +1,6 @@
 #include <string>
 
+#include "envoy/extensions/filters/network/tcp_proxy/v3/tcp_proxy.pb.h"
 #include "envoy/http/codec.h"
 #include "envoy/service/network_ext_proc/v3/network_external_processor.pb.h"
 
@@ -503,6 +504,44 @@ TEST_P(NetworkExtProcFilterIntegrationTest, MultipleClientConnections) {
   ASSERT_TRUE(processor_connection_2->close());
   ASSERT_TRUE(processor_connection_2->waitForDisconnect());
 }
+
+#if ENVOY_PLATFORM_ENABLE_SEND_RST
+TEST_P(NetworkExtProcFilterIntegrationTest, UpstreamResetDrainsPendingExtProcResponse) {
+  using TcpProxyConfig = envoy::extensions::filters::network::tcp_proxy::v3::TcpProxy;
+  config_helper_.addFilterConfigModifier<TcpProxyConfig>(
+      "envoy.filters.network.tcp_proxy", [](Protobuf::Message& config) {
+        dynamic_cast<TcpProxyConfig&>(config).mutable_upstream_reset_drain_timeout()->set_seconds(
+            5);
+      });
+  initializeWithModifier([](auto& config) { config.mutable_message_timeout()->set_seconds(10); });
+
+  auto tcp_client = makeTcpConnection(lookupPort("network_ext_proc_filter"));
+  ASSERT_TRUE(tcp_client->write("request"));
+  FakeRawConnectionPtr upstream;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForRawConnection(upstream));
+  ProcessingRequest request;
+  waitForFirstGrpcMessage(request);
+  sendReadGrpcMessage("request", false, true);
+  ASSERT_TRUE(upstream->waitForData(7));
+
+  ASSERT_TRUE(upstream->write("response"));
+  ProcessingRequest write_request;
+  ASSERT_TRUE(processor_stream_->waitForGrpcMessage(*dispatcher_, write_request));
+  ASSERT_EQ(write_request.write_data().data(), "response");
+
+  ASSERT_TRUE(upstream->close(Network::ConnectionCloseType::AbortReset));
+  ASSERT_TRUE(upstream->waitForDisconnect());
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_destroy_remote", testing::Eq(1));
+
+  const std::string response = "processed response";
+  sendWriteGrpcMessage(response, false);
+  ASSERT_TRUE(tcp_client->waitForData(response.size()));
+  tcp_client->waitForDisconnect();
+  EXPECT_EQ(tcp_client->data(), response);
+  EXPECT_EQ(tcp_client->connection()->detectedCloseType(),
+            StreamInfo::DetectedCloseType::RemoteReset);
+}
+#endif
 
 // Test that data is passed through both directions without data loss.
 TEST_P(NetworkExtProcFilterIntegrationTest, TcpProxyUpstreamHalfCloseBothWays) {

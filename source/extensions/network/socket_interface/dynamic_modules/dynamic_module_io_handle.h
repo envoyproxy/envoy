@@ -142,6 +142,7 @@ public:
   Api::IoCallUint64Result writev(const Buffer::RawSlice* slices, uint64_t num_slice) override;
   Api::IoCallUint64Result recv(void* buffer, size_t length, int flags) override;
   Api::IoCallUint64Result send(const void* buffer, size_t length) override;
+  std::optional<uint64_t> tcpSendQueueSize() const override;
   Api::IoCallUint64Result close() override;
   Api::SysCallIntResult shutdown(int how) override;
   Api::SysCallIntResult bind(Network::Address::InstanceConstSharedPtr address) override;
