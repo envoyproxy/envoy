@@ -4,8 +4,10 @@
 
 #include "source/common/http/http1/balsa_parser.h"
 
+#include "test/common/memory/memory_test_utility.h"
 #include "test/test_common/test_runtime.h"
 
+#include "absl/strings/str_cat.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -35,6 +37,18 @@ public:
 
 private:
   std::vector<std::string> header_names_;
+};
+
+// Records the method when the headers are complete: the parser frees them with the message.
+class MethodRecordingCallbacks : public RecordingCallbacks {
+public:
+  CallbackResult onHeadersComplete() override {
+    method_ = std::string(parser_->methodName());
+    return CallbackResult::Success;
+  }
+
+  const Parser* parser_ = nullptr;
+  std::string method_;
 };
 
 TEST(BalsaParserHeaderNameValidationTest, ParsesHeaderNameContainingEveryTokenCharacter) {
@@ -94,24 +108,26 @@ TEST(BalsaParserMethodValidationTest, ParsesCustomMethodContainingEveryTokenChar
   request += kValidHttpTokenCharacters;
   request += " / HTTP/1.1\r\nhost: example.com\r\n\r\n";
 
-  RecordingCallbacks callbacks;
+  MethodRecordingCallbacks callbacks;
   BalsaParser parser(MessageType::Request, &callbacks, request.size(), false, true);
+  callbacks.parser_ = &parser;
 
   EXPECT_EQ(request.size(), parser.execute(request.data(), request.size()));
   EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
-  EXPECT_EQ(kValidHttpTokenCharacters, parser.methodName());
+  EXPECT_EQ(kValidHttpTokenCharacters, callbacks.method_);
 }
 
 // The QUERY method of RFC 10008 is accepted without opting in to custom methods.
 TEST(BalsaParserMethodValidationTest, ParsesQueryMethod) {
   const std::string request = "QUERY / HTTP/1.1\r\nhost: example.com\r\n\r\n";
 
-  RecordingCallbacks callbacks;
+  MethodRecordingCallbacks callbacks;
   BalsaParser parser(MessageType::Request, &callbacks, request.size(), false, false);
+  callbacks.parser_ = &parser;
 
   EXPECT_EQ(request.size(), parser.execute(request.data(), request.size()));
   EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
-  EXPECT_EQ("QUERY", parser.methodName());
+  EXPECT_EQ("QUERY", callbacks.method_);
 }
 
 TEST(BalsaParserMethodValidationTest, RejectsQueryMethodWhenRuntimeGuardDisabled) {
@@ -136,12 +152,13 @@ TEST(BalsaParserMethodValidationTest, ParsesGetMethodWhenRuntimeGuardDisabled) {
 
   const std::string request = "GET / HTTP/1.1\r\nhost: example.com\r\n\r\n";
 
-  RecordingCallbacks callbacks;
+  MethodRecordingCallbacks callbacks;
   BalsaParser parser(MessageType::Request, &callbacks, request.size(), false, false);
+  callbacks.parser_ = &parser;
 
   EXPECT_EQ(request.size(), parser.execute(request.data(), request.size()));
   EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
-  EXPECT_EQ("GET", parser.methodName());
+  EXPECT_EQ("GET", callbacks.method_);
 }
 
 // QUERY is still accepted via `allow_custom_methods` when the runtime guard is disabled, because
@@ -152,12 +169,13 @@ TEST(BalsaParserMethodValidationTest, ParsesQueryMethodWithCustomMethodsWhenRunt
 
   const std::string request = "QUERY / HTTP/1.1\r\nhost: example.com\r\n\r\n";
 
-  RecordingCallbacks callbacks;
+  MethodRecordingCallbacks callbacks;
   BalsaParser parser(MessageType::Request, &callbacks, request.size(), false, true);
+  callbacks.parser_ = &parser;
 
   EXPECT_EQ(request.size(), parser.execute(request.data(), request.size()));
   EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
-  EXPECT_EQ("QUERY", parser.methodName());
+  EXPECT_EQ("QUERY", callbacks.method_);
 }
 
 class FoldCountingCallbacks : public RecordingCallbacks {
@@ -198,6 +216,25 @@ TEST(BalsaParserObsoleteLineFoldingTest, ReportsEachFoldedMessageOnce) {
   EXPECT_EQ(ParserStatus::Error, rejecting_parser.getStatus());
   EXPECT_EQ("obsolete line folding", rejecting_parser.errorMessage());
   EXPECT_EQ(1, rejecting_callbacks.folded_messages_);
+}
+
+// The header buffer is freed when a message completes, not when the next one starts, so an idle
+// keep-alive connection or an upgraded one, which sends no other message, does not hold it.
+TEST(BalsaParserMemoryTest, FreesHeaderBufferWhenMessageCompletes) {
+  const std::string request =
+      absl::StrCat("GET / HTTP/1.1\r\nx-pad: ", std::string(8192, 'a'), "\r\n\r\n");
+  RecordingCallbacks callbacks;
+  BalsaParser parser(MessageType::Request, &callbacks, 64 * 1024, false, false);
+
+  Memory::TestUtil::MemoryTest memory_test;
+  EXPECT_EQ(request.size(), parser.execute(request.data(), request.size()));
+  EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
+  EXPECT_MEMORY_LE(memory_test.consumedBytes(), 1024);
+
+  // The parser still handles the next message on the connection.
+  EXPECT_EQ(request.size(), parser.execute(request.data(), request.size()));
+  EXPECT_EQ(ParserStatus::Ok, parser.getStatus()) << parser.errorMessage();
+  EXPECT_EQ(2u, callbacks.headerNames().size());
 }
 
 } // namespace
