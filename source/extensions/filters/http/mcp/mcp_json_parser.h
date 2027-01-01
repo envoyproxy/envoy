@@ -237,9 +237,13 @@ private:
   bool finalized_{false};
 
   // Duplicate key detection
+  struct ScopeFrame {
+    bool is_object;
+    absl::flat_hash_set<std::string> keys;
+  };
   bool has_duplicate_keys_{false};
   bool has_seen_mcp_key_{false};
-  std::vector<absl::flat_hash_set<std::string>> scope_key_sets_;
+  std::vector<ScopeFrame> scope_stack_;
 
   // Validation
   std::vector<std::string> missing_required_fields_;
