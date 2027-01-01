@@ -40,6 +40,24 @@ const Http::LowerCaseString& endpointLoadMetricsHeaderBin() {
   CONSTRUCT_ON_FIRST_USE(Http::LowerCaseString, kEndpointLoadMetricsHeaderBin);
 }
 
+// `prefix` and `name` are only joined when building an error, so valid metrics do not allocate.
+absl::Status checkMetricValue(absl::string_view prefix, absl::string_view name, double value,
+                              bool allow_negative = false) {
+  if (std::isnan(value)) {
+    return absl::InvalidArgumentError(
+        fmt::format("custom backend load metric value({}{}) cannot be NaN.", prefix, name));
+  }
+  if (std::isinf(value)) {
+    return absl::InvalidArgumentError(
+        fmt::format("custom backend load metric value({}{}) cannot be infinity.", prefix, name));
+  }
+  if (value < 0 && !allow_negative) {
+    return absl::InvalidArgumentError(
+        fmt::format("custom backend load metric value({}{}) cannot be negative.", prefix, name));
+  }
+  return absl::OkStatus();
+}
+
 absl::Status tryCopyNamedMetricToOrcaLoadReport(absl::string_view metric_name, double metric_value,
                                                 OrcaLoadReport& orca_load_report) {
   if (metric_name.empty()) {
@@ -75,21 +93,8 @@ absl::Status tryCopyMetricToOrcaLoadReport(absl::string_view metric_name,
         "unable to parse custom backend load metric value({}): {}", metric_name, metric_value));
   }
 
-  if (std::isnan(value)) {
-    return absl::InvalidArgumentError(
-        fmt::format("custom backend load metric value({}) cannot be NaN.", metric_name));
-  }
-
-  if (std::isinf(value)) {
-    return absl::InvalidArgumentError(
-        fmt::format("custom backend load metric value({}) cannot be infinity.", metric_name));
-  }
-
-  // Check for negative values for all metrics.
-  if (value < 0) {
-    return absl::InvalidArgumentError(
-        fmt::format("custom backend load metric value({}) cannot be negative.", metric_name));
-  }
+  // The native HTTP format does not allow negative values for any metric.
+  RETURN_IF_NOT_OK(checkMetricValue("", metric_name, value));
 
   if (absl::StartsWith(metric_name, kUtilizationPrefix)) {
     absl::string_view metric_name_without_prefix =
@@ -168,6 +173,30 @@ absl::Status tryParseSerializedBinary(const absl::string_view header,
 
 } // namespace
 
+absl::Status validateOrcaLoadReport(const OrcaLoadReport& report) {
+  if (!Runtime::runtimeFeatureEnabled("envoy.reloadable_features.orca_validate_load_report")) {
+    return absl::OkStatus();
+  }
+  RETURN_IF_NOT_OK(checkMetricValue("", kCpuUtilizationField, report.cpu_utilization()));
+  RETURN_IF_NOT_OK(checkMetricValue("", kMemUtilizationField, report.mem_utilization()));
+  RETURN_IF_NOT_OK(
+      checkMetricValue("", kApplicationUtilizationField, report.application_utilization()));
+  RETURN_IF_NOT_OK(checkMetricValue("", kEpsField, report.eps()));
+  RETURN_IF_NOT_OK(checkMetricValue("", kRpsFractionalField, report.rps_fractional()));
+  for (const auto& [name, value] : report.utilization()) {
+    RETURN_IF_NOT_OK(checkMetricValue(kUtilizationPrefix, name, value));
+  }
+  // OrcaLoadReport does not restrict the sign of named metrics and request costs.
+  for (const auto& [name, value] : report.named_metrics()) {
+    RETURN_IF_NOT_OK(
+        checkMetricValue(kNamedMetricsFieldPrefix, name, value, /*allow_negative=*/true));
+  }
+  for (const auto& [name, value] : report.request_cost()) {
+    RETURN_IF_NOT_OK(checkMetricValue(kRequestCostPrefix, name, value, /*allow_negative=*/true));
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<OrcaLoadReport> parseOrcaLoadReportHeaders(const HeaderMap& headers) {
   OrcaLoadReport load_report;
 
@@ -207,6 +236,7 @@ absl::StatusOr<OrcaLoadReport> parseOrcaLoadReportHeaders(const HeaderMap& heade
     return absl::NotFoundError("no ORCA data sent from the backend");
   }
 
+  RETURN_IF_NOT_OK(validateOrcaLoadReport(load_report));
   return load_report;
 }
 

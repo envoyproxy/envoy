@@ -1,4 +1,5 @@
 #include <chrono>
+#include <limits>
 #include <memory>
 #include <sstream>
 
@@ -381,6 +382,46 @@ TEST_F(OrcaOobManagerWireTest, ReportReceivedUpdatesHostWeight) {
   respondReport(*attempt, invalid_report);
   EXPECT_EQ(oobCounter("reports_received"), 2);
   EXPECT_EQ(oobCounter("report_errors"), 1);
+
+  EXPECT_CALL(dispatcher_, deferredDelete_(_)).Times(AtLeast(1));
+  manager.reset();
+}
+
+TEST_F(OrcaOobManagerWireTest, ReportWithInvalidValueKeepsHostWeight) {
+  auto manager = makeManager();
+  ASSERT_OK(manager->initialize());
+
+  auto* attempt_timer = installAttemptTimer();
+  auto host = makeWiredHost();
+  host->addLbPolicyData(std::make_unique<OrcaHostLbPolicyData>(report_handler_));
+  priority_set_.runUpdateCallbacks(0, {host}, {});
+
+  auto attempt = makeAttempt();
+  wireConnectionFor(host, *attempt);
+  expectCreateCodecClient(*manager, *attempt);
+  attempt_timer->invokeCallback();
+  respondHeadersOk(*attempt);
+
+  xds::data::orca::v3::OrcaLoadReport report;
+  report.set_application_utilization(0.5);
+  report.set_rps_fractional(1000);
+  respondReport(*attempt, report);
+  auto data = host->typedLbPolicyData<OrcaHostLbPolicyData>();
+  ASSERT_TRUE(data.has_value());
+  EXPECT_EQ(data->weight_.load(), 2000);
+
+  // Without validation this gives the host the maximum weight.
+  report.set_rps_fractional(std::numeric_limits<double>::infinity());
+  respondReport(*attempt, report);
+  EXPECT_EQ(data->weight_.load(), 2000);
+  EXPECT_EQ(oobCounter("reports_received"), 2);
+  EXPECT_EQ(oobCounter("report_errors"), 1);
+
+  // The stream stays open and the next valid report is used.
+  EXPECT_EQ(oobCounter("stream_failures"), 0);
+  report.set_rps_fractional(500);
+  respondReport(*attempt, report);
+  EXPECT_EQ(data->weight_.load(), 1000);
 
   EXPECT_CALL(dispatcher_, deferredDelete_(_)).Times(AtLeast(1));
   manager.reset();

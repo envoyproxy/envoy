@@ -1,4 +1,8 @@
+#include <functional>
 #include <limits>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "source/common/common/base64.h"
 #include "source/common/orca/orca_parser.h"
@@ -357,6 +361,96 @@ TEST(OrcaParserUtilTest, BinHeaderPrecedence) {
       {std::string(kEndpointLoadMetricsHeaderBin), orca_load_report_header_bin}};
   EXPECT_THAT(parseOrcaLoadReportHeaders(headers),
               StatusHelpers::IsOkAndHolds(ProtoEq(exampleOrcaLoadReport())));
+}
+
+// The same report in every header format that carries a whole OrcaLoadReport.
+std::vector<std::pair<std::string, std::string>>
+reportHeaders(const xds::data::orca::v3::OrcaLoadReport& report) {
+  const std::string proto = TestUtility::getProtobufBinaryStringFromMessage(report);
+  const std::string base64 = Envoy::Base64::encode(proto.c_str(), proto.length());
+  return {{std::string(kEndpointLoadMetricsHeaderBin), base64},
+          {std::string(kEndpointLoadMetricsHeader), absl::StrCat(kHeaderFormatPrefixBin, base64)},
+          {std::string(kEndpointLoadMetricsHeader),
+           absl::StrCat(kHeaderFormatPrefixJson,
+                        MessageUtil::getJsonStringFromMessageOrError(report))}};
+}
+
+using SetMetric = std::function<void(xds::data::orca::v3::OrcaLoadReport&, double)>;
+using MetricSetters = std::vector<std::pair<std::string, SetMetric>>;
+
+const MetricSetters& nonNegativeMetrics() {
+  CONSTRUCT_ON_FIRST_USE(
+      MetricSetters,
+      {{"cpu_utilization", [](auto& r, double v) { r.set_cpu_utilization(v); }},
+       {"mem_utilization", [](auto& r, double v) { r.set_mem_utilization(v); }},
+       {"application_utilization", [](auto& r, double v) { r.set_application_utilization(v); }},
+       {"eps", [](auto& r, double v) { r.set_eps(v); }},
+       {"rps_fractional", [](auto& r, double v) { r.set_rps_fractional(v); }},
+       {"utilization.foo", [](auto& r, double v) { (*r.mutable_utilization())["foo"] = v; }}});
+}
+
+const MetricSetters& signedMetrics() {
+  CONSTRUCT_ON_FIRST_USE(
+      MetricSetters,
+      {{"named_metrics.foo", [](auto& r, double v) { (*r.mutable_named_metrics())["foo"] = v; }},
+       {"request_cost.foo", [](auto& r, double v) { (*r.mutable_request_cost())["foo"] = v; }}});
+}
+
+void expectRejected(const std::string& metric, const SetMetric& set, double value,
+                    absl::string_view reason) {
+  auto report = exampleOrcaLoadReport();
+  set(report, value);
+  for (const auto& [name, header_value] : reportHeaders(report)) {
+    SCOPED_TRACE(absl::StrCat(metric, "=", value, " in ", name, ": ", header_value));
+    Http::TestRequestHeaderMapImpl headers{{name, header_value}};
+    EXPECT_THAT(parseOrcaLoadReportHeaders(headers),
+                StatusHelpers::HasStatus(absl::InvalidArgumentError(absl::StrCat(
+                    "custom backend load metric value(", metric, ") cannot be ", reason, "."))));
+  }
+}
+
+TEST(OrcaParserUtilTest, BinaryAndJsonHeadersRejectNonFiniteValues) {
+  for (const auto* metrics : {&nonNegativeMetrics(), &signedMetrics()}) {
+    for (const auto& [metric, set] : *metrics) {
+      expectRejected(metric, set, std::numeric_limits<double>::quiet_NaN(), "NaN");
+      expectRejected(metric, set, std::numeric_limits<double>::infinity(), "infinity");
+      expectRejected(metric, set, -std::numeric_limits<double>::infinity(), "infinity");
+    }
+  }
+}
+
+TEST(OrcaParserUtilTest, BinaryAndJsonHeadersRejectNegativeValues) {
+  for (const auto& [metric, set] : nonNegativeMetrics()) {
+    expectRejected(metric, set, -1, "negative");
+  }
+}
+
+TEST(OrcaParserUtilTest, BinaryAndJsonHeadersAcceptNegativeNamedMetricsAndRequestCosts) {
+  auto report = exampleOrcaLoadReport();
+  for (const auto& [metric, set] : signedMetrics()) {
+    set(report, -1);
+  }
+  for (const auto& [name, header_value] : reportHeaders(report)) {
+    SCOPED_TRACE(header_value);
+    Http::TestRequestHeaderMapImpl headers{{name, header_value}};
+    EXPECT_THAT(parseOrcaLoadReportHeaders(headers), StatusHelpers::IsOkAndHolds(ProtoEq(report)));
+  }
+}
+
+TEST(OrcaParserUtilTest, BinaryAndJsonHeadersNotValidatedWhenRuntimeGuardDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.orca_validate_load_report", "false"}});
+  auto report = exampleOrcaLoadReport();
+  report.set_eps(-1);
+  for (const auto& [name, header_value] : reportHeaders(report)) {
+    SCOPED_TRACE(header_value);
+    Http::TestRequestHeaderMapImpl headers{{name, header_value}};
+    EXPECT_THAT(parseOrcaLoadReportHeaders(headers), StatusHelpers::IsOkAndHolds(ProtoEq(report)));
+  }
+  // The native HTTP format is not affected by the guard.
+  Http::TestRequestHeaderMapImpl text_headers{
+      {std::string(kEndpointLoadMetricsHeader), absl::StrCat(kHeaderFormatPrefixText, "eps=-1")}};
+  EXPECT_FALSE(parseOrcaLoadReportHeaders(text_headers).ok());
 }
 
 } // namespace
