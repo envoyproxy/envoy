@@ -58,6 +58,9 @@ public:
   static OverrideHostSelectionResult selectOverrideHost(const HostLookupMap* host_map,
                                                         HostStatusSet status,
                                                         LoadBalancerContext* context);
+  static OverrideHostSelectionResult
+  selectOverrideHost(const HostLookupMap* host_map, HostStatusSet status,
+                     const LoadBalancerContext::OverrideHost& override_host);
 
   // Iterate over all per-endpoint metrics, for clusters with `per_endpoint_stats` enabled.
   static void

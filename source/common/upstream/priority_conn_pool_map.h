@@ -15,6 +15,7 @@ template <typename KEY_TYPE, typename POOL_TYPE> class PriorityConnPoolMap {
 public:
   using ConnPoolMapType = ConnPoolMap<KEY_TYPE, POOL_TYPE>;
   using PoolFactory = typename ConnPoolMapType::PoolFactory;
+  using PoolFactoryRef = typename ConnPoolMapType::PoolFactoryRef;
   using IdleCb = typename ConnPoolMapType::IdleCb;
   using PoolOptRef = typename ConnPoolMapType::PoolOptRef;
 
@@ -26,7 +27,7 @@ public:
    * is reached.
    * @return The pool corresponding to `key`, or `std::nullopt`.
    */
-  PoolOptRef getPool(ResourcePriority priority, const KEY_TYPE& key, const PoolFactory& factory);
+  PoolOptRef getPool(ResourcePriority priority, const KEY_TYPE& key, PoolFactoryRef factory);
 
   /**
    * Erase a pool for the given priority and `key` if it exists and is idle.

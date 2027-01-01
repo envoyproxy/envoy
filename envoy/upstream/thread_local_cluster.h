@@ -13,10 +13,11 @@ namespace Upstream {
 // to create streams on that pool.
 class HttpPoolData {
 public:
+  // Optional callback invoked before establishing a new stream (may be empty).
   using OnNewStreamFn = std::function<void()>;
 
   HttpPoolData(OnNewStreamFn on_new_stream, Http::ConnectionPool::Instance* pool)
-      : on_new_stream_(on_new_stream), pool_(pool) {}
+      : on_new_stream_(std::move(on_new_stream)), pool_(pool) {}
 
   /**
    * See documentation of Http::ConnectionPool::Instance.
@@ -25,7 +26,9 @@ public:
   newStream(Http::ResponseDecoder& response_decoder,
             Envoy::Http::ConnectionPool::Callbacks& callbacks,
             const Http::ConnectionPool::Instance::StreamOptions& stream_options) {
-    on_new_stream_();
+    if (on_new_stream_) {
+      on_new_stream_();
+    }
     return pool_->newStream(response_decoder, callbacks, stream_options);
   }
   bool hasActiveConnections() const { return pool_->hasActiveConnections(); };
@@ -61,14 +64,17 @@ private:
 // create connections on that pool.
 class TcpPoolData {
 public:
+  // Optional callback invoked before establishing a new connection (may be empty).
   using OnNewConnectionFn = std::function<void()>;
 
   TcpPoolData(OnNewConnectionFn on_new_connection, Tcp::ConnectionPool::Instance* pool)
-      : on_new_connection_(on_new_connection), pool_(pool) {}
+      : on_new_connection_(std::move(on_new_connection)), pool_(pool) {}
 
   Envoy::Tcp::ConnectionPool::Cancellable*
   newConnection(Envoy::Tcp::ConnectionPool::Callbacks& callbacks) {
-    on_new_connection_();
+    if (on_new_connection_) {
+      on_new_connection_();
+    }
     return pool_->newConnection(callbacks);
   }
 

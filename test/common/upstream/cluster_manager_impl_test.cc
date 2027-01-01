@@ -2703,6 +2703,84 @@ TEST_F(ClusterManagerImplTest, ConnectionPoolPerDownstreamConnection_tcp) {
                                          ->tcpConnPool(ResourcePriority::Default, &lb_context)));
 }
 
+// Verify deferred socket-option merging (empty -> nullptr, downstream + upstream combined) and
+// re-entrant ScratchHashKeyGuard isolation when allocateConnPool invokes httpConnPool.
+TEST_F(ClusterManagerImplTest, HttpConnPoolDeferredSocketOptionsAndReentrantScratchKey) {
+  createWithBasicStaticCluster();
+  auto* tlc = cluster_manager_->getThreadLocalCluster("cluster_1");
+  ASSERT_NE(tlc, nullptr);
+  HostConstSharedPtr host = tlc->chooseHost(nullptr).host;
+
+  // Non-null but empty downstream options should pass nullptr upstream_options to allocateConnPool.
+  NiceMock<MockLoadBalancerContext> empty_ctx;
+  NiceMock<Network::MockConnection> empty_downstream;
+  Network::Socket::OptionsSharedPtr empty_options = std::make_shared<Network::Socket::Options>();
+  ON_CALL(empty_ctx, downstreamConnection()).WillByDefault(Return(&empty_downstream));
+  ON_CALL(empty_downstream, socketOptions()).WillByDefault(ReturnRef(empty_options));
+
+  auto* empty_pool = new NiceMock<Http::ConnectionPool::MockInstance>();
+  EXPECT_CALL(factory_, allocateConnPool_(_, _, _, _, _, _, _))
+      .WillOnce(
+          testing::WithArg<2>([empty_pool](Network::ConnectionSocket::OptionsSharedPtr options) {
+            EXPECT_EQ(options, nullptr);
+            return empty_pool;
+          }));
+  EXPECT_EQ(empty_pool, HttpPoolDataPeer::getPool(tlc->httpConnPool(
+                            host, ResourcePriority::Default, Http::Protocol::Http11, &empty_ctx)));
+
+  // Non-empty downstream + context upstream options should be merged in order and cached.
+  NiceMock<MockLoadBalancerContext> merged_ctx;
+  NiceMock<Network::MockConnection> merged_downstream;
+  Network::Socket::OptionsSharedPtr ds_options =
+      Network::SocketOptionFactory::buildIpTransparentOptions();
+  Network::Socket::OptionsSharedPtr us_options =
+      Network::SocketOptionFactory::buildIpPacketInfoOptions();
+  ON_CALL(merged_ctx, downstreamConnection()).WillByDefault(Return(&merged_downstream));
+  ON_CALL(merged_downstream, socketOptions()).WillByDefault(ReturnRef(ds_options));
+  EXPECT_CALL(merged_ctx, upstreamSocketOptions()).WillRepeatedly(Return(us_options));
+
+  auto* merged_pool = new NiceMock<Http::ConnectionPool::MockInstance>();
+  auto* reentrant_pool = new NiceMock<Http::ConnectionPool::MockInstance>();
+  EXPECT_CALL(factory_, allocateConnPool_(_, _, _, _, _, _, _))
+      .WillOnce(testing::WithArg<2>([&](Network::ConnectionSocket::OptionsSharedPtr options) {
+        EXPECT_NE(options, nullptr);
+        if (options != nullptr) {
+          EXPECT_EQ(options->size(), ds_options->size() + us_options->size());
+        }
+        // Re-enter httpConnPool on a different priority while outer ScratchHashKeyGuard is active.
+        auto nested =
+            tlc->httpConnPool(host, ResourcePriority::High, Http::Protocol::Http11, &empty_ctx);
+        EXPECT_EQ(reentrant_pool, HttpPoolDataPeer::getPool(std::move(nested)));
+        return merged_pool;
+      }))
+      .WillOnce(Return(reentrant_pool));
+
+  EXPECT_EQ(merged_pool,
+            HttpPoolDataPeer::getPool(tlc->httpConnPool(host, ResourcePriority::Default,
+                                                        Http::Protocol::Http11, &merged_ctx)));
+  // Second lookup hits the cached merged_pool (verifying outer hash_key was not corrupted).
+  EXPECT_EQ(merged_pool,
+            HttpPoolDataPeer::getPool(tlc->httpConnPool(host, ResourcePriority::Default,
+                                                        Http::Protocol::Http11, &merged_ctx)));
+}
+
+// Verify chooseHost invokes overrideHostToSelect() only once even on strict NotFound.
+TEST_F(ClusterManagerImplTest, ChooseHostStrictOverrideNotFoundSingleLookup) {
+  createWithBasicStaticCluster();
+  auto* tlc = cluster_manager_->getThreadLocalCluster("cluster_1");
+  ASSERT_NE(tlc, nullptr);
+
+  NiceMock<MockLoadBalancerContext> context;
+  LoadBalancerContext::OverrideHost override_host{"127.0.0.1:19999", /*strict=*/true,
+                                                  Http::Code::ServiceUnavailable};
+  EXPECT_CALL(context, overrideHostToSelect())
+      .WillOnce(Return(OptRef<const LoadBalancerContext::OverrideHost>(override_host)));
+
+  HostSelectionResponse response = tlc->chooseHost(&context);
+  EXPECT_EQ(response.host, nullptr);
+  EXPECT_EQ(response.failure_status, Http::Code::ServiceUnavailable);
+}
+
 TEST_F(ClusterManagerImplTest, CheckAddressesList) {
   const std::string bootstrap = R"EOF(
   static_resources:
