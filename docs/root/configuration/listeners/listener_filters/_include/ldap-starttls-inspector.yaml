@@ -1,0 +1,37 @@
+static_resources:
+  listeners:
+  - name: listener_0
+    address:
+      socket_address:
+        address: 0.0.0.0
+        port_value: 389
+    listener_filters:
+    - name: envoy.filters.listener.ldap_starttls_inspector
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.listener.ldap_starttls_inspector.v3alpha.LdapStartTlsInspector
+        max_message_size: 512
+        timeout: 10s
+    - name: envoy.filters.listener.tls_inspector
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector
+    filter_chains:
+    - filter_chain_match:
+        server_names: ["ldap.example.com"]
+      filters:
+      - name: envoy.filters.network.tcp_proxy
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy
+          stat_prefix: ldap
+          cluster: ldap_service
+  clusters:
+  - name: ldap_service
+    type: STATIC
+    load_assignment:
+      cluster_name: ldap_service
+      endpoints:
+      - lb_endpoints:
+        - endpoint:
+            address:
+              socket_address:
+                address: 127.0.0.1
+                port_value: 1389
