@@ -62,6 +62,26 @@ ThreadLocalStoreImpl::~ThreadLocalStoreImpl() {
   ASSERT(scopes_to_cleanup_.empty());
   ASSERT(central_cache_entries_to_cleanup_.empty());
   ASSERT(histograms_to_cleanup_.empty());
+  // Free any retained counters before the rest of the store is torn down.
+  Thread::LockGuard lock(lock_);
+  retained_counters_.clear();
+}
+
+void ThreadLocalStoreImpl::setEvictionEnabled(bool eviction_enabled) {
+  ASSERT_IS_MAIN_OR_TEST_THREAD();
+  eviction_enabled_ = eviction_enabled;
+  if (eviction_enabled) {
+    return;
+  }
+  // Eviction is disabled, so nothing would release the retained counters anymore. Scope
+  // destruction reads eviction_enabled_ under lock_, so once the lock is taken below no new
+  // counters are retained. The counters are destroyed outside of the lock.
+  std::vector<CounterSharedPtr> released_counters;
+  {
+    Thread::LockGuard lock(lock_);
+    released_counters.swap(retained_counters_);
+  }
+  released_counters.clear();
 }
 
 void ThreadLocalStoreImpl::setHistogramSettings(HistogramSettingsConstPtr&& histogram_settings) {
@@ -312,6 +332,9 @@ void ThreadLocalStoreImpl::shutdownThreading() {
     Thread::LockGuard lock(lock_);
     scopes_to_cleanup_.clear();
     central_cache_entries_to_cleanup_.clear();
+    // retained_counters_ is intentionally kept: the final stats flush of the server runs after
+    // shutdownThreading() and must still see counters that were not flushed yet. The retained
+    // counters are released by the destructor.
   }
 }
 
@@ -384,6 +407,16 @@ void ThreadLocalStoreImpl::releaseScopeCrossThread(ScopeImpl* scope) {
     scopes_to_cleanup_.push_back(scope->scope_id_);
     assertLocked(*scope);
     central_cache_entries_to_cleanup_.push_back(scope->centralCacheLockHeld());
+    // Keep the counters of an evictable scope alive until a later eviction pass finds them unused.
+    // Otherwise, counters that the replacement of this scope (e.g. the one of a new filter chain
+    // after a listener update) has not looked up yet would be deleted, losing their value.
+    if (scope->evictable_ && eviction_enabled_ &&
+        Runtime::runtimeFeatureEnabled(
+            "envoy.reloadable_features.retain_evictable_scope_stats_until_eviction")) {
+      for (const auto& [name, counter] : scope->centralCacheLockHeld()->counters_) {
+        retained_counters_.push_back(counter);
+      }
+    }
     lock.release();
 
     if (need_post) {
@@ -1418,6 +1451,8 @@ void ThreadLocalStoreImpl::evictUnused() {
   }
 
   auto evicted_metrics = std::make_shared<std::vector<MetricBag>>();
+  // Retained counters that are released by this pass. They are destroyed outside of the lock.
+  std::vector<CounterSharedPtr> released_counters;
   {
     Thread::LockGuard lock(lock_);
     iterateScopesLockHeld([evicted_metrics](const ScopeImplSharedPtr& scope) -> bool {
@@ -1453,7 +1488,26 @@ void ThreadLocalStoreImpl::evictUnused() {
       }
       return true;
     });
+
+    // Release the retained counters of destroyed scopes that have not been used for a whole
+    // eviction interval. This runs under the same lock acquisition as the scope loop above: that
+    // loop marks as unused the counters that a live scope still references, so they are released
+    // from here but stay alive through the scope. Holding the lock throughout also guarantees that
+    // a scope destroyed concurrently is either fully visited by the loop above or has its counters
+    // added to retained_counters_ only after this sweep, so a newly retained counter always
+    // survives at least one full eviction interval. Any counter that a live scope looked up in the
+    // meantime is still referenced by that scope's central cache, so correctness does not depend
+    // on the reference count of the counter.
+    std::erase_if(retained_counters_, [&released_counters](const CounterSharedPtr& counter) {
+      if (counter->used()) {
+        counter->markUnused();
+        return false;
+      }
+      released_counters.push_back(counter);
+      return true;
+    });
   }
+  released_counters.clear();
 
   // At this point, central caches no longer return the evicted stats, but we
   // need to keep the storage for the evicted stats until after the thread
