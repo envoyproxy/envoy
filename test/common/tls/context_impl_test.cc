@@ -50,6 +50,7 @@
 #include "gtest/gtest.h"
 #include "openssl/bytestring.h"
 #include "openssl/crypto.h"
+#include "openssl/err.h"
 #include "openssl/ssl.h"
 #include "openssl/x509v3.h"
 
@@ -554,6 +555,149 @@ TEST_F(SslContextImplTest, TestCipherSuites) {
             "-ALL:+[AES128-SHA|BOGUS1-SHA256]:BOGUS2-SHA:AES256-SHA. The following "
             "ciphers were rejected when tried individually: BOGUS1-SHA256, BOGUS2-SHA");
 }
+
+TEST_F(SslContextImplTest, Tls13CipherSuitesConfiguration) {
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls;
+  auto* params = tls.mutable_common_tls_context()->mutable_tls_params();
+  auto defaults = ClientContextConfigImpl::create(tls, factory_context_);
+  ASSERT_OK(defaults.status());
+  EXPECT_TRUE((*defaults)->tls13CipherSuites().empty());
+
+  params->add_tls13_cipher_suites("TLS_AES_128_GCM_SHA256");
+  params->add_compliance_policies(
+      envoy::extensions::transport_sockets::tls::v3::TlsParameters::FIPS_202205);
+  EXPECT_EQ(ClientContextConfigImpl::create(tls, factory_context_).status().message(),
+            "tls13_cipher_suites cannot be combined with compliance_policies");
+  params->clear_compliance_policies();
+#ifndef ENVOY_SSL_OPENSSL
+  EXPECT_EQ(ClientContextConfigImpl::create(tls, factory_context_).status().message(),
+            "tls13_cipher_suites requires an OpenSSL build");
+#else
+  for (const std::string& invalid :
+       std::vector<std::string>{"", "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256",
+                                std::string("TLS_AES_256_GCM_SHA384") + '\0' + "bad"}) {
+    params->set_tls13_cipher_suites(0, invalid);
+    EXPECT_EQ(ClientContextConfigImpl::create(tls, factory_context_).status().message(),
+              "tls13_cipher_suites requires one non-empty name per entry");
+  }
+#endif
+}
+
+TEST_F(SslContextImplTest, ClientSignatureAlgorithmsConfiguration) {
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls;
+  auto* params = tls.mutable_common_tls_context()->mutable_tls_params();
+  params->add_client_signature_algorithms("rsa_pss_rsae_sha256");
+  params->add_compliance_policies(
+      envoy::extensions::transport_sockets::tls::v3::TlsParameters::FIPS_202205);
+  EXPECT_EQ(ClientContextConfigImpl::create(tls, factory_context_).status().message(),
+            "client_signature_algorithms cannot be combined with compliance_policies");
+  params->clear_compliance_policies();
+#ifndef ENVOY_SSL_OPENSSL
+  EXPECT_EQ(ClientContextConfigImpl::create(tls, factory_context_).status().message(),
+            "client_signature_algorithms requires an OpenSSL build");
+#else
+  for (const auto* invalid : {"", "?unknown", "rsa_pss_rsae_sha256:ed25519"}) {
+    params->add_client_signature_algorithms(invalid);
+    EXPECT_EQ(ClientContextConfigImpl::create(tls, factory_context_).status().message(),
+              "client_signature_algorithms requires one non-empty name per entry");
+    params->mutable_client_signature_algorithms()->RemoveLast();
+  }
+  params->add_client_signature_algorithms("unknown");
+  auto config = ClientContextConfigImpl::create(tls, factory_context_);
+  ASSERT_OK(config.status());
+  EXPECT_THAT(manager_.createSslClientContext(*store_.rootScope(), **config).status().message(),
+              testing::HasSubstr("Failed to initialize client_signature_algorithms"));
+  EXPECT_EQ(0, ERR_peek_error());
+#endif
+}
+
+#ifdef ENVOY_SSL_OPENSSL
+TEST_F(SslContextImplTest, RejectsContextListsWithCertificateCompliancePolicy) {
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls;
+  TestUtility::loadFromYaml(TestEnvironment::substitute(R"EOF(
+    common_tls_context:
+      tls_params:
+        tls13_cipher_suites: [TLS_AES_128_GCM_SHA256]
+      tls_certificates:
+      - certificate_chain:
+          filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+        private_key:
+          filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+        tls_params:
+          compliance_policies: [FIPS_202205]
+  )EOF"),
+                            tls);
+  auto check = [&] {
+    auto config = ServerContextConfigImpl::create(tls, factory_context_, {}, false);
+    ASSERT_OK(config.status());
+    EXPECT_THAT(
+        manager_.createSslServerContext(*store_.rootScope(), **config, nullptr).status().message(),
+        testing::HasSubstr("Per-certificate compliance_policies cannot be combined"));
+  };
+  check();
+  auto* params = tls.mutable_common_tls_context()->mutable_tls_params();
+  params->clear_tls13_cipher_suites();
+  params->add_client_signature_algorithms("rsa_pss_rsae_sha256");
+  check();
+}
+
+TEST_F(SslContextImplTest, RejectsInvalidTls13CipherSuites) {
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls;
+  auto* params = tls.mutable_common_tls_context()->mutable_tls_params();
+  params->add_cipher_suites("ECDHE-RSA-AES256-GCM-SHA384");
+  const std::vector<std::vector<std::string>> invalid_lists = {
+      {"bogus"},
+      {"TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA265"},
+      {"TLS_AES_256_GCM_SHA384", "ECDHE-RSA-AES256-GCM-SHA384"},
+      {"TLS_AES_256_GCM_SHA384", "TLS_RSA_WITH_AES_128_CBC_SHA"},
+  };
+  for (const auto& suites : invalid_lists) {
+    SCOPED_TRACE(testing::PrintToString(suites));
+    params->clear_tls13_cipher_suites();
+    for (const auto& suite : suites) {
+      params->add_tls13_cipher_suites(suite);
+    }
+    auto config = ClientContextConfigImpl::create(tls, factory_context_);
+    ASSERT_OK(config.status());
+    EXPECT_THAT(manager_.createSslClientContext(*store_.rootScope(), **config).status().message(),
+                testing::HasSubstr("Failed to initialize tls13_cipher_suites"));
+    EXPECT_EQ(0, ERR_peek_error());
+  }
+}
+
+TEST_F(SslContextImplTest, Tls13CipherSuitesAreScopedToEachContext) {
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext tls;
+  auto* params = tls.mutable_common_tls_context()->mutable_tls_params();
+  params->set_tls_maximum_protocol_version(
+      envoy::extensions::transport_sockets::tls::v3::TlsParameters::TLSv1_3);
+  params->add_cipher_suites("ECDHE-RSA-AES256-GCM-SHA384");
+  params->add_tls13_cipher_suites("TLS_AES_256_GCM_SHA384");
+  params->add_tls13_cipher_suites("TLS_AES_128_GCM_SHA256");
+  auto first_config = *ClientContextConfigImpl::create(tls, factory_context_);
+  auto first = *manager_.createSslClientContext(*store_.rootScope(), *first_config);
+  auto cleanup_first = cleanUpHelper(first);
+
+  params->clear_tls13_cipher_suites();
+  params->add_tls13_cipher_suites("TLS_AES_128_GCM_SHA256");
+  auto second_config = *ClientContextConfigImpl::create(tls, factory_context_);
+  auto second = *manager_.createSslClientContext(*store_.rootScope(), *second_config);
+  auto cleanup_second = cleanUpHelper(second);
+
+  auto suites = [](Ssl::ClientContext& context) {
+    auto ssl = *dynamic_cast<ContextImpl&>(context).newSsl(nullptr, nullptr);
+    std::vector<std::string> result;
+    for (const SSL_CIPHER* cipher : SSL_get_ciphers(ssl.get())) {
+      result.emplace_back(SSL_CIPHER_get_name(cipher));
+    }
+    return result;
+  };
+  EXPECT_THAT(suites(*first),
+              testing::ElementsAre("TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256",
+                                   "ECDHE-RSA-AES256-GCM-SHA384"));
+  EXPECT_THAT(suites(*second),
+              testing::ElementsAre("TLS_AES_128_GCM_SHA256", "ECDHE-RSA-AES256-GCM-SHA384"));
+}
+#endif
 
 // Validates that multiple cipher-suites with the same contents are still equal
 // after dedup.

@@ -7,6 +7,7 @@
 #include "envoy/config/listener/v3/listener.pb.h"
 #include "envoy/config/listener/v3/listener_components.pb.h"
 #include "envoy/extensions/transport_sockets/tls/v3/cert.pb.h"
+#include "envoy/extensions/transport_sockets/tls/v3/common.pb.validate.h"
 #include "envoy/network/transport_socket.h"
 
 #include "source/common/buffer/buffer_impl.h"
@@ -6367,6 +6368,43 @@ TEST_P(SslSocketTest, TicketSessionResumption) {
                               version_);
 }
 
+#ifdef ENVOY_SSL_OPENSSL
+TEST_P(SslSocketTest, SessionResumptionWithClientSignatureAlgorithms) {
+  const std::string server = R"EOF(
+  require_client_certificate: true
+  session_ticket_keys:
+    keys:
+      filename: "{{ test_rundir }}/test/common/tls/test_data/ticket_key_a"
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/unittest_key.pem"
+    validation_context:
+      trusted_ca:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/ca_cert.pem"
+    tls_params:
+      tls13_cipher_suites: [TLS_AES_128_GCM_SHA256]
+)EOF";
+  const std::string client = R"EOF(
+  common_tls_context:
+    tls_certificates:
+      certificate_chain:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_uri_cert.pem"
+      private_key:
+        filename: "{{ test_rundir }}/test/common/tls/test_data/san_uri_key.pem"
+)EOF";
+  testTicketSessionResumption(server, {}, server, {}, client, /*expect_reuse=*/true, version_);
+  const std::string restricted = server + R"EOF(
+      client_signature_algorithms: [rsa_pss_rsae_sha256, rsa_pkcs1_sha256]
+)EOF";
+  testTicketSessionResumption(restricted, {}, restricted, {}, client, /*expect_reuse=*/true,
+                              version_);
+  testTicketSessionResumption(server, {}, restricted, {}, client, /*expect_reuse=*/false, version_);
+}
+#endif
+
 // Validates that when a session is resumed, the server can still read the SNI from the
 // connection. Retrieving the SNI relies on `SSL_get_servername()` returning the requested
 // server name for resumed sessions, which must hold for both BoringSSL and the OpenSSL
@@ -8681,6 +8719,49 @@ TEST_P(SslSocketTest, CipherSuites) {
   client_params->clear_cipher_suites();
 }
 
+#ifdef ENVOY_SSL_OPENSSL
+TEST_P(SslSocketTest, Tls13CipherSuitesAreIndependentOfTls12) {
+  using envoy::extensions::transport_sockets::tls::v3::TlsParameters;
+  envoy::config::listener::v3::Listener listener;
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server;
+  auto* cert = server.mutable_common_tls_context()->add_tls_certificates();
+  cert->mutable_certificate_chain()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_cert.pem"));
+  cert->mutable_private_key()->set_filename(
+      TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_dns_key.pem"));
+  TestUtility::loadFromYamlAndValidate(R"EOF(
+    cipher_suites:
+      - ECDHE-RSA-AES256-GCM-SHA384
+    tls13_cipher_suites:
+      - TLS_AES_256_GCM_SHA384
+      - TLS_AES_128_GCM_SHA256
+  )EOF",
+                                       *server.mutable_common_tls_context()->mutable_tls_params());
+  updateFilterChain(server, *listener.add_filter_chains());
+
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+  auto* params = client.mutable_common_tls_context()->mutable_tls_params();
+  params->set_tls_minimum_protocol_version(TlsParameters::TLSv1_3);
+  params->set_tls_maximum_protocol_version(TlsParameters::TLSv1_3);
+  for (const auto* suite : {"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384"}) {
+    params->clear_tls13_cipher_suites();
+    params->add_tls13_cipher_suites(suite);
+    TestUtilOptionsV2 options(listener, client, true, version_);
+    testUtilV2(options.setExpectedProtocolVersion("TLSv1.3").setExpectedCiphersuite(suite));
+  }
+
+  params->set_tls13_cipher_suites(0, "TLS_CHACHA20_POLY1305_SHA256");
+  TestUtilOptionsV2 rejected(listener, client, false, version_);
+  testUtilV2(rejected.setExpectedServerStats("ssl.connection_error"));
+
+  params->set_tls_minimum_protocol_version(TlsParameters::TLSv1_2);
+  params->set_tls_maximum_protocol_version(TlsParameters::TLSv1_2);
+  TestUtilOptionsV2 legacy(listener, client, true, version_);
+  testUtilV2(legacy.setExpectedProtocolVersion("TLSv1.2").setExpectedCiphersuite(
+      "ECDHE-RSA-AES256-GCM-SHA384"));
+}
+#endif
+
 TEST_P(SslSocketTest, CipherSuitesWithPolicy) {
   envoy::config::listener::v3::Listener listener;
   envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
@@ -8937,10 +9018,9 @@ BORINGSSL_TEST_P(SslSocketTest, HelloRetryRequestStats) {
   testUtilV2(match_test_options);
 }
 
-TEST_P(SslSocketTest, SignatureAlgorithms) {
-  envoy::config::listener::v3::Listener listener;
-  envoy::config::listener::v3::FilterChain* filter_chain = listener.add_filter_chains();
-  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+void configureSignatureAlgorithmCertificates(
+    envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext& tls_context,
+    envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext& client) {
   envoy::extensions::transport_sockets::tls::v3::CertificateValidationContext*
       server_validation_ctx =
           tls_context.mutable_common_tls_context()->mutable_validation_context();
@@ -8956,9 +9036,7 @@ TEST_P(SslSocketTest, SignatureAlgorithms) {
   server_cert->mutable_private_key()->set_filename(
       TestEnvironment::substitute("{{ test_rundir "
                                   "}}/test/common/tls/test_data/selfsigned_ecdsa_p256_key.pem"));
-  updateFilterChain(tls_context, *filter_chain);
 
-  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
   // Client RSA certificate.
   envoy::extensions::transport_sockets::tls::v3::TlsCertificate* client_cert =
       client.mutable_common_tls_context()->add_tls_certificates();
@@ -8966,6 +9044,14 @@ TEST_P(SslSocketTest, SignatureAlgorithms) {
       TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_uri_cert.pem"));
   client_cert->mutable_private_key()->set_filename(
       TestEnvironment::substitute("{{ test_rundir }}/test/common/tls/test_data/san_uri_key.pem"));
+}
+
+TEST_P(SslSocketTest, SignatureAlgorithms) {
+  envoy::config::listener::v3::Listener listener;
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext tls_context;
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+  configureSignatureAlgorithmCertificates(tls_context, client);
+  updateFilterChain(tls_context, *listener.add_filter_chains());
 
   for (const auto tls_version : {TlsParameters::TLSv1_2, TlsParameters::TLSv1_3}) {
     SCOPED_TRACE(TlsParameters::TlsProtocol_Name(tls_version));
@@ -8990,6 +9076,40 @@ TEST_P(SslSocketTest, SignatureAlgorithms) {
     client.set_allow_renegotiation(false);
   }
 }
+
+#ifdef ENVOY_SSL_OPENSSL
+TEST_P(SslSocketTest, ClientSignatureAlgorithms) {
+  envoy::config::listener::v3::Listener listener;
+  auto* chain = listener.add_filter_chains();
+  envoy::extensions::transport_sockets::tls::v3::DownstreamTlsContext server;
+  envoy::extensions::transport_sockets::tls::v3::UpstreamTlsContext client;
+  configureSignatureAlgorithmCertificates(server, client);
+  server.mutable_require_client_certificate()->set_value(true);
+  auto* server_params = server.mutable_common_tls_context()->mutable_tls_params();
+  auto* client_params = client.mutable_common_tls_context()->mutable_tls_params();
+
+  // Either peer can restrict the client's RSA signature independently of the server's ECDSA key.
+  for (auto* params : {server_params, client_params}) {
+    SCOPED_TRACE(params == server_params ? "server" : "client");
+    params->add_client_signature_algorithms("rsa_pss_rsae_sha384");
+    params->add_client_signature_algorithms("rsa_pkcs1_sha256");
+    updateFilterChain(server, *chain);
+    for (const auto version : {TlsParameters::TLSv1_2, TlsParameters::TLSv1_3}) {
+      SCOPED_TRACE(TlsParameters::TlsProtocol_Name(version));
+      TestUtilOptionsV2 options(listener, client, true, version_);
+      testUtilV2(options.setClientTlsVersion(version)
+                     .setExpectedClientCertUri("spiffe://lyft.com/test-team")
+                     .setExpectedServerStats("ssl.sigalgs.rsa_pss_rsae_sha384")
+                     .setExpectedClientStats("ssl.sigalgs.ecdsa_secp256r1_sha256"));
+    }
+    params->clear_client_signature_algorithms();
+  }
+  server_params->add_client_signature_algorithms("ecdsa_secp256r1_sha256");
+  updateFilterChain(server, *chain);
+  TestUtilOptionsV2 rejected(listener, client, false, version_);
+  testUtilV2ClientCertRejected(rejected.setExpectedServerStats("ssl.fail_verify_no_cert"));
+}
+#endif
 
 TEST_P(SslSocketTest, SetSignatureAlgorithms) {
   const std::string server_ctx_yaml = R"EOF(

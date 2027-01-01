@@ -33,9 +33,12 @@ public:
   virtual const std::string& alpnProtocols() const PURE;
 
   /**
-   * The ':' delimited list of supported cipher suites
+   * The ':' delimited list of supported cipher suites for TLS 1.2 and earlier.
    */
   virtual const std::string& cipherSuites() const PURE;
+
+  /** Colon-separated TLS 1.3 cipher suites, or an empty string for library defaults. */
+  virtual const std::string& tls13CipherSuites() const PURE;
 
   /**
    * The ':' delimited list of supported ECDH curves.
@@ -47,6 +50,9 @@ public:
    * See https://www.rfc-editor.org/rfc/rfc8446#page-41 for the names.
    */
   virtual const std::string& signatureAlgorithms() const PURE;
+
+  /** Colon-separated signature algorithms for client authentication, or empty to inherit. */
+  virtual const std::string& clientSignatureAlgorithms() const PURE;
 
   /**
    * @return std::vector<std::reference_wrapper<const TlsCertificateConfig>> TLS

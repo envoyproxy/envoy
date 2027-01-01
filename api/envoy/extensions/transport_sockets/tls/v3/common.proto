@@ -24,7 +24,7 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 
 // [#protodoc-title: Common TLS configuration]
 
-// [#next-free-field: 7]
+// [#next-free-field: 9]
 message TlsParameters {
   option (udpa.annotations.versioning).previous_message_type = "envoy.api.v2.auth.TlsParameters";
 
@@ -156,6 +156,22 @@ message TlsParameters {
   //   ECDHE-RSA-AES256-GCM-SHA384
   repeated string cipher_suites = 3;
 
+  // TLS 1.3 cipher suites in preference order, one
+  // `IANA name <https://www.iana.org/assignments/tls-parameters/tls-parameters.xhtml#tls-parameters-4>`_
+  // per entry, for example ``TLS_AES_128_GCM_SHA256``. An empty list keeps the TLS library
+  // defaults. This field does not enable TLS 1.3 or change the TLS 1.2 and earlier
+  // :ref:`cipher_suites <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.cipher_suites>`.
+  //
+  // Envoy accepts a non-empty list only on OpenSSL builds and only in
+  // :ref:`CommonTlsContext.tls_params <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.tls_params>`.
+  // Envoy rejects the configuration if any entry is empty or unsupported for TLS 1.3,
+  // if the context or any certificate specifies
+  // :ref:`compliance_policies <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.compliance_policies>`,
+  // or if the :ref:`custom_handshaker <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.custom_handshaker>`
+  // provides its own ciphers.
+  repeated string tls13_cipher_suites = 7
+      [(validate.rules).repeated = {items {string {min_len: 1}}}];
+
   // If specified, the TLS connection will only support the specified ECDH
   // curves. If not specified, the default curves will be used.
   //
@@ -178,7 +194,9 @@ message TlsParameters {
   repeated string ecdh_curves = 4;
 
   // If specified, the TLS connection will only support the specified signature algorithms.
-  // The list is ordered by preference.
+  // The list is ordered by preference. For client authentication, a non-empty
+  // :ref:`client_signature_algorithms <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.client_signature_algorithms>`
+  // takes precedence.
   // If not specified, the default signature algorithms defined by BoringSSL will be used.
   //
   // Default signature algorithms selected by BoringSSL (may be out of date):
@@ -214,6 +232,24 @@ message TlsParameters {
   //
   // QUIC (HTTP/3) listeners do not apply this setting yet.
   repeated string signature_algorithms = 5;
+
+  // Signature algorithms for TLS 1.2 and TLS 1.3 client authentication, in preference order.
+  // A server advertises these algorithms when requesting a client certificate. A client uses
+  // them to select a signature algorithm for its certificate. This field does not enable
+  // client authentication. An empty list uses
+  // :ref:`signature_algorithms <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.signature_algorithms>`
+  // or the TLS library defaults if both lists are empty.
+  //
+  // Specify one `signature algorithm <https://docs.openssl.org/3.5/man3/SSL_CTX_set1_sigalgs/>`_
+  // per entry, for example ``rsa_pss_rsae_sha256``. Envoy accepts a non-empty list only on
+  // OpenSSL builds and only in
+  // :ref:`CommonTlsContext.tls_params <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.tls_params>`.
+  // Envoy rejects empty or invalid entries and combinations with context or per-certificate
+  // :ref:`compliance_policies <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.compliance_policies>`
+  // or a :ref:`custom_handshaker <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.custom_handshaker>`
+  // that provides signature algorithms.
+  repeated string client_signature_algorithms = 8
+      [(validate.rules).repeated = {items {string {min_len: 1}}}];
 
   // Compliance policies configure various aspects of the TLS based on the given policy.
   // The policies are applied last during configuration and may override the other TLS
@@ -330,7 +366,8 @@ message TlsCertificate {
   // :ref:`tls_params <envoy_v3_api_field_extensions.transport_sockets.tls.v3.CommonTlsContext.tls_params>`
   // for that certificate during the TLS handshake; unset fields continue to use the context-level
   // values. This allows different cipher suites, ECDH curves, protocol versions, signature
-  // algorithms, or compliance policies per certificate.
+  // algorithms, or compliance policies per certificate. Setting ``tls13_cipher_suites`` or
+  // ``client_signature_algorithms`` here causes configuration rejection.
   //
   // These parameters do not affect certificate selection, which is based only on SNI, the key of
   // each certificate, the client's support for it, and OCSP capability. They are applied after a

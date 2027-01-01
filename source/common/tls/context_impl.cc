@@ -161,6 +161,32 @@ ContextImpl::ContextImpl(
           capabilities_.provides_sigalgs ? "" : config.signatureAlgorithms(), ctx.ssl_ctx_.get());
       RETURN_ONLY_IF_NOT_OK_REF(creation_status);
     }
+
+#ifdef ENVOY_SSL_OPENSSL
+    const auto& suites = config.tls13CipherSuites();
+    const auto& client_sigalgs = config.clientSignatureAlgorithms();
+    if ((!suites.empty() || !client_sigalgs.empty()) && ctx.tls_params_.has_value() &&
+        ctx.tls_params_->compliance_policy.has_value()) {
+      creation_status = absl::InvalidArgumentError(
+          "Per-certificate compliance_policies cannot be combined with tls13_cipher_suites or "
+          "client_signature_algorithms");
+      return;
+    }
+    if (!suites.empty() &&
+        !SSL_CTX_set_strict_tls13_cipher_list(ctx.ssl_ctx_.get(), suites.c_str())) {
+      logSslErrorChain();
+      creation_status = absl::InvalidArgumentError(
+          absl::StrCat("Failed to initialize tls13_cipher_suites: ", suites));
+      return;
+    }
+    if (!client_sigalgs.empty() &&
+        !SSL_CTX_set1_client_sigalgs_list(ctx.ssl_ctx_.get(), client_sigalgs.c_str())) {
+      logSslErrorChain();
+      creation_status = absl::InvalidArgumentError(
+          absl::StrCat("Failed to initialize client_signature_algorithms: ", client_sigalgs));
+      return;
+    }
+#endif
   }
 
   auto verify_mode_or_error = cert_validator_->initializeSslContexts(

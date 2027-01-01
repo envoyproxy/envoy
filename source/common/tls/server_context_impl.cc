@@ -354,6 +354,7 @@ enum class SessionContextIdField : uint8_t {
   CertificateValidationDigest = 6,
   ServerName = 7,
   RequireClientCertificate = 8,
+  ClientSignatureAlgorithms = 9,
 };
 
 // Hashes a field of the session context ID. With prefix_type_and_length, the type and the length
@@ -478,6 +479,16 @@ ServerContextImpl::generateHashForSessionContextId(const Envoy::Ssl::ServerConte
         md, prefix_type_and_length, SessionContextIdField::RequireClientCertificate,
         &require_client_certificate, sizeof(require_client_certificate));
   }
+
+#ifdef ENVOY_SSL_OPENSSL
+  // A resumed connection skips client authentication. Bind tickets to the configured list.
+  const auto& client_sigalgs = config.clientSignatureAlgorithms();
+  if (!client_sigalgs.empty()) {
+    updateDigestForSessionContextIdField(md, prefix_type_and_length,
+                                         SessionContextIdField::ClientSignatureAlgorithms,
+                                         client_sigalgs.data(), client_sigalgs.size());
+  }
+#endif
 
   // Hash configured SNIs for this context, so that sessions cannot be resumed across different
   // filter chains, even when using the same server certificate.

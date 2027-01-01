@@ -9,7 +9,50 @@ clusters. Support is sufficient for Envoy to perform standard edge proxy duties 
 services as well as to initiate connections with external services that have advanced TLS
 requirements (TLS1.2, SNI, etc.). Envoy supports the following TLS features:
 
-* **Configurable ciphers**: Each TLS listener and client can specify the ciphers that it supports.
+* **Configurable ciphers**: Each TLS listener and client can use
+  :ref:`cipher_suites <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.cipher_suites>`
+  for TLS 1.2 and earlier. On OpenSSL builds, use
+  :ref:`tls13_cipher_suites <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.tls13_cipher_suites>`
+  to configure TLS 1.3 independently. For example, this configuration limits TLS 1.3
+  to two AES-GCM suites and selects a separate suite for TLS 1.2.
+
+  .. code-block:: yaml
+
+    common_tls_context:
+      tls_params:
+        tls_maximum_protocol_version: TLSv1_3
+        cipher_suites:
+          - ECDHE-RSA-AES256-GCM-SHA384
+        tls13_cipher_suites:
+          - TLS_AES_256_GCM_SHA384
+          - TLS_AES_128_GCM_SHA256
+
+  An empty or omitted list keeps the TLS library defaults. Envoy rejects the entire
+  configuration if any entry is empty, unknown or belongs to an earlier TLS version.
+  BoringSSL builds reject a non-empty ``tls13_cipher_suites`` list.
+
+* **Client authentication signatures**. On OpenSSL builds,
+  :ref:`client_signature_algorithms <envoy_v3_api_field_extensions.transport_sockets.tls.v3.TlsParameters.client_signature_algorithms>`
+  lets a listener request an RSA signature from clients while using an ECDSA certificate
+  itself. An upstream cluster can use the same field to restrict how it signs with its
+  client certificate. For example, add the following to an existing mutual TLS configuration.
+
+  .. code-block:: yaml
+
+    common_tls_context:
+      tls_params:
+        client_signature_algorithms:
+          - rsa_pss_rsae_sha256
+          - rsa_pss_rsae_sha384
+          - rsa_pkcs1_sha256
+
+  An empty list inherits ``signature_algorithms`` or the library defaults. Changing the
+  client authentication list prevents downstream sessions from resuming across the change.
+
+  Both OpenSSL settings apply only to ``common_tls_context.tls_params``. Neither can be
+  combined with a context or per-certificate compliance policy, or with a custom handshaker
+  that supplies the corresponding setting.
+
 * **Client certificates**: Upstream/client connections can present a client certificate in addition
   to server certificate verification.
 * **Certificate verification and pinning**: Certificate verification options include basic chain
