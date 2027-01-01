@@ -530,8 +530,9 @@ TEST_P(ExtProcIntegrationTest, InvalidServerOnResponseInObservabilityMode) {
   auto response = sendDownstreamRequestWithBody("Replace this!", std::nullopt);
   handleUpstreamRequest();
   // Wait until response processing is complete before checking that the valid ext_proc
-  // server was not used. No fixed observation window is needed after stream completion.
-  ASSERT_TRUE(response->waitForEndStream());
+  // server was not used. No fixed observation window is needed after stream termination.
+  // The failure of the ext_proc stream resets the response if its headers were already sent.
+  ASSERT_TRUE(response->waitForAnyTermination());
   if (IsEnvoyGrpc()) {
     // Count connection attempts as well as connections already accepted by the fake server.
     EXPECT_EQ(test_server_->counter("cluster.ext_proc_server_0.upstream_cx_total")->value(), 0);
