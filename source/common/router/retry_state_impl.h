@@ -32,6 +32,8 @@ public:
   create(const RetryPolicy& route_policy, Http::RequestHeaderMap& request_headers,
          const Upstream::ClusterInfo& cluster, Server::Configuration::CommonFactoryContext& context,
          Event::Dispatcher& dispatcher, Upstream::ResourcePriority priority);
+  // Consumes all retry-related request headers so they are not propagated upstream.
+  static void stripRetryHeaders(Http::RequestHeaderMap& request_headers);
   ~RetryStateImpl() override;
 
   /**

@@ -737,8 +737,9 @@ private:
   bool request_buffer_overflowed_ : 1 = false;
   bool upstream_half_close_enabled_ : 1 = false;
   bool upstream_request_started_ : 1 = false;
-  // True if cross-cluster retry is enabled: refreshClusterOnRetry is set in the effective retry
-  // policy and there is no hedge policy (hedging is incompatible with cross-cluster retry).
+  // True if cross-cluster retry is enabled: refreshClusterOnRetry() or
+  // requiresClusterRefreshOnRetry() is set in the effective retry policy, hedging is not active,
+  // and downstreamCallbacks() is available to refresh the route cluster.
   bool cross_cluster_retry_ : 1 = false;
   // True if decodeData() skipped router body buffering for non-empty request data because the
   // stream opted out via StreamInfo::shouldDisableRequestBodyBuffering().

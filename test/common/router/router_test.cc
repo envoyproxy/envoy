@@ -3360,6 +3360,135 @@ TEST_F(RouterTest, HedgedRetryDoesNotRefreshClusterOnRetry) {
   response_decoder1->decodeHeaders(std::move(response_headers), true);
 }
 
+TEST_F(RouterTest, RequiresClusterRefreshDisablesHedgeHeaderAndPerTryTimeoutRefreshesCluster) {
+  // requiresClusterRefreshOnRetry() implies cluster refresh and disables header-driven
+  // hedge_on_per_try_timeout before finalTimeout() runs.
+  callbacks_.route_->route_entry_.retry_policy_->requires_cluster_refresh_on_retry_ = true;
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder1 = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder1 = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder1, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
+                        std::optional<uint64_t>(std::nullopt)))
+      .Times(2);
+  expectPerTryTimerCreate();
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{{"x-envoy-upstream-rq-timeout-ms", "15000"},
+                                         {"x-envoy-upstream-rq-per-try-timeout-ms", "5"},
+                                         {"x-envoy-hedge-on-per-try-timeout", "true"}};
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  EXPECT_EQ(nullptr, headers.EnvoyHedgeOnPerTryTimeout());
+  // Because hedging was disabled before finalTimeout(), expected-rq-timeout reflects the per-try
+  // timeout rather than the global timeout.
+  EXPECT_EQ("5", headers.get_("x-envoy-expected-rq-timeout-ms"));
+
+  // Per-try timeout must take the hard reset/retry path (not soft hedge), then call both
+  // onRetryAttempt() and refreshRouteCluster().
+  EXPECT_CALL(encoder1.stream_, resetStream(Http::StreamResetReason::LocalReset));
+  EXPECT_CALL(*router_->retry_state_, shouldHedgeRetryPerTryTimeout(_)).Times(0);
+  router_->retry_state_->expectResetRetry();
+  EXPECT_CALL(
+      cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+      putResult(Upstream::Outlier::Result::LocalOriginTimeout, std::optional<uint64_t>(504)));
+  per_try_timeout_->invokeCallback();
+
+  {
+    testing::InSequence s;
+    EXPECT_CALL(*router_->retry_state_, onRetryAttempt(_, Ref(callbacks_.stream_info_)));
+    EXPECT_CALL(callbacks_.downstream_callbacks_, refreshRouteCluster());
+  }
+
+  NiceMock<Http::MockRequestEncoder> encoder2;
+  Http::ResponseDecoder* response_decoder2 = nullptr;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions&)
+                    -> Http::ConnectionPool::Cancellable* {
+        response_decoder2 = &decoder;
+        EXPECT_CALL(*router_->retry_state_, onHostAttempted(_));
+        callbacks.onPoolReady(encoder2, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  expectPerTryTimerCreate();
+  router_->retry_state_->callback_();
+  ASSERT(response_decoder2);
+
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "200"}});
+  EXPECT_CALL(*router_->retry_state_, shouldRetryHeaders(_, _, _))
+      .WillOnce(Return(RetryStatus::No));
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(200)));
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, true));
+  response_decoder2->decodeHeaders(std::move(response_headers), true);
+}
+
+TEST_F(RouterTest, RequiresClusterRefreshDisablesRetriesWhenDownstreamCallbacksAbsent) {
+  callbacks_.route_->route_entry_.retry_policy_->requires_cluster_refresh_on_retry_ = true;
+  ON_CALL(callbacks_, downstreamCallbacks())
+      .WillByDefault(Return(OptRef<Http::DownstreamStreamFilterCallbacks>{}));
+
+  NiceMock<Http::MockRequestEncoder> encoder1;
+  Http::ResponseDecoder* response_decoder1 = nullptr;
+  bool early_data_allowed = true;
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce([&](Http::ResponseDecoder& decoder, Http::ConnectionPool::Callbacks& callbacks,
+                    const Http::ConnectionPool::Instance::StreamOptions& options)
+                    -> Http::ConnectionPool::Cancellable* {
+        early_data_allowed = options.can_send_early_data_;
+        response_decoder1 = &decoder;
+        callbacks.onPoolReady(encoder1, cm_.thread_local_cluster_.conn_pool_.host_,
+                              upstream_stream_info_, Http::Protocol::Http10);
+        return nullptr;
+      });
+  EXPECT_CALL(encoder1, encodeHeaders(_, true))
+      .WillOnce([](const Http::RequestHeaderMap& upstream_headers, bool) -> Http::Status {
+        EXPECT_EQ(nullptr, upstream_headers.EnvoyRetryOn());
+        EXPECT_EQ(nullptr, upstream_headers.EnvoyRetryGrpcOn());
+        EXPECT_EQ(nullptr, upstream_headers.EnvoyMaxRetries());
+        EXPECT_EQ(nullptr, upstream_headers.EnvoyRetriableHeaderNames());
+        EXPECT_EQ(nullptr, upstream_headers.EnvoyRetriableStatusCodes());
+        return Http::okStatus();
+      });
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(Upstream::Outlier::Result::LocalOriginConnectSuccess,
+                        std::optional<uint64_t>(std::nullopt)));
+  expectResponseTimerCreate();
+
+  Http::TestRequestHeaderMapImpl headers{
+      {"x-envoy-retry-on", "5xx"},
+      {"x-envoy-retry-grpc-on", "unavailable"},
+      {"x-envoy-max-retries", "3"},
+      {"x-envoy-retriable-header-names", "x-retry"},
+      {"x-envoy-retriable-status-codes", "503"},
+  };
+  HttpTestUtility::addDefaultHeaders(headers);
+  router_->decodeHeaders(headers, true);
+  EXPECT_EQ(nullptr, router_->retry_state_);
+  EXPECT_FALSE(early_data_allowed);
+
+  Http::ResponseHeaderMapPtr response_headers(
+      new Http::TestResponseHeaderMapImpl{{":status", "503"}});
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_.host_->outlier_detector_,
+              putResult(_, std::optional<uint64_t>(503)));
+  EXPECT_CALL(callbacks_, encodeHeaders_(_, true));
+  ASSERT(response_decoder1);
+  response_decoder1->decodeHeaders(std::move(response_headers), true);
+}
+
 // Three requests sent: 1) 5xx error, 2) per try timeout, 3) gets good response
 // headers.
 TEST_F(RouterTest, HedgedPerTryTimeoutThirdRequestSucceeds) {

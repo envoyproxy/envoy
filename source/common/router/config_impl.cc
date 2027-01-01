@@ -696,6 +696,14 @@ RouteEntryImplBase::RouteEntryImplBase(const CommonVirtualHostSharedPtr& vhost,
   SET_AND_RETURN_IF_NOT_OK(policy_or_error.status(), creation_status);
   retry_policy_ = policy_or_error.value() != nullptr ? std::move(policy_or_error.value())
                                                      : RetryPolicyImpl::DefaultRetryPolicy;
+  if (route.has_route() && retry_policy_->requiresClusterRefreshOnRetry() &&
+      hedgePolicy().hedgeOnPerTryTimeout()) {
+    creation_status = absl::InvalidArgumentError(
+        fmt::format("Cannot enable hedge_on_per_try_timeout when retry policy requires cluster "
+                    "refresh on retry (virtual_host='{}', route='{}').",
+                    vhost->name(), route.name()));
+    return;
+  }
 
   if (route.has_direct_response() && route.direct_response().has_body()) {
     auto provider_or_error = Envoy::Config::DataSource::DataSourceProvider<std::string>::create(

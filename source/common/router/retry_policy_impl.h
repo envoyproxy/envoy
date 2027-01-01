@@ -62,6 +62,7 @@ public:
   }
   std::chrono::milliseconds resetMaxInterval() const override { return reset_max_interval_; }
   bool refreshClusterOnRetry() const override { return refresh_cluster_on_retry_; }
+  bool requiresClusterRefreshOnRetry() const override { return false; }
   RetryStatePtr createRetryState(Http::RequestHeaderMap& request_headers,
                                  const Upstream::ClusterInfo& cluster,
                                  Server::Configuration::CommonFactoryContext& context,
