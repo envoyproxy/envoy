@@ -99,6 +99,12 @@ public:
   void setCurrentState(ProtocolState state) { state_ = state; }
 
 private:
+  // Match the default recursion limit in Apache Thrift. Counts open structs, lists, maps, and
+  // sets, including the message's root struct.
+  static constexpr uint32_t MaxNestingDepth = 64;
+
+  void checkNestingDepth(FieldType type) const;
+
   /**
    * Frame encodes information about the return state for nested elements, container element types,
    * and the number of remaining container elements.
@@ -183,6 +189,7 @@ private:
   DecoderCallbacks& callbacks_;
   ProtocolState state_{ProtocolState::MessageBegin};
   std::vector<Frame> stack_;
+  uint32_t nesting_depth_{};
   uint32_t body_start_{};
   uint32_t body_bytes_{};
 };

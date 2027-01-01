@@ -219,6 +219,10 @@ bool CompactProtocolImpl::readFieldEnd(Buffer::Instance& buffer) {
 
 bool CompactProtocolImpl::readMapBegin(Buffer::Instance& buffer, FieldType& key_type,
                                        FieldType& value_type, uint32_t& size) {
+  if (buffer.length() == 0) {
+    return false;
+  }
+
   int s_size;
   int32_t s = BufferHelper::peekVarIntI32(buffer, 0, s_size);
   if (s_size < 0) {
@@ -276,6 +280,10 @@ bool CompactProtocolImpl::readListBegin(Buffer::Instance& buffer, FieldType& ele
     sz = static_cast<uint32_t>(size_and_type >> 4);
   } else {
     // Long form list header: type byte followed by var int size.
+    if (buffer.length() < 2) {
+      return false;
+    }
+
     int32_t s = BufferHelper::peekVarIntI32(buffer, 1, s_size);
     if (s_size < 0) {
       return false;

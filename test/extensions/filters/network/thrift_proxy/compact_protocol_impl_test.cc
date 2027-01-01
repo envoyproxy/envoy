@@ -448,6 +448,66 @@ TEST_F(CompactProtocolTest, ReadFieldEnd) {
   EXPECT_TRUE(proto.readFieldEnd(buffer));
 }
 
+TEST_F(CompactProtocolTest, ReadMapBeginResumesAfterEmptyInput) {
+  CompactProtocolImpl proto;
+  Buffer::OwnedImpl buffer;
+  FieldType key_type = FieldType::String;
+  FieldType value_type = FieldType::String;
+  uint32_t size = 7;
+
+  EXPECT_FALSE(proto.readMapBegin(buffer, key_type, value_type, size));
+  EXPECT_EQ(FieldType::String, key_type);
+  EXPECT_EQ(FieldType::String, value_type);
+  EXPECT_EQ(7U, size);
+  EXPECT_EQ(0U, buffer.length());
+
+  buffer.writeByte(2);
+  EXPECT_FALSE(proto.readMapBegin(buffer, key_type, value_type, size));
+  EXPECT_EQ(FieldType::String, key_type);
+  EXPECT_EQ(FieldType::String, value_type);
+  EXPECT_EQ(7U, size);
+  EXPECT_EQ(std::string("\x02", 1), buffer.toString());
+
+  buffer.writeByte(0x56); // I32 keys, I64 values.
+  EXPECT_TRUE(proto.readMapBegin(buffer, key_type, value_type, size));
+  EXPECT_EQ(FieldType::I32, key_type);
+  EXPECT_EQ(FieldType::I64, value_type);
+  EXPECT_EQ(2U, size);
+  EXPECT_EQ(0U, buffer.length());
+}
+
+TEST_F(CompactProtocolTest, ReadListAndSetBeginResumeAfterLongSizePrefix) {
+  for (const bool is_set : {false, true}) {
+    SCOPED_TRACE(is_set);
+    CompactProtocolImpl proto;
+    Buffer::OwnedImpl buffer;
+    FieldType elem_type = FieldType::String;
+    uint32_t size = 7;
+    auto read_begin = [&]() {
+      return is_set ? proto.readSetBegin(buffer, elem_type, size)
+                    : proto.readListBegin(buffer, elem_type, size);
+    };
+
+    buffer.writeByte(0xf5); // Long-form size, I32 elements.
+    EXPECT_FALSE(read_begin());
+    EXPECT_EQ(FieldType::String, elem_type);
+    EXPECT_EQ(7U, size);
+    EXPECT_EQ(std::string("\xf5", 1), buffer.toString());
+
+    buffer.writeByte(0x80); // Incomplete size varint.
+    EXPECT_FALSE(read_begin());
+    EXPECT_EQ(FieldType::String, elem_type);
+    EXPECT_EQ(7U, size);
+    EXPECT_EQ(std::string("\xf5\x80", 2), buffer.toString());
+
+    buffer.writeByte(0x01); // Size 128.
+    EXPECT_TRUE(read_begin());
+    EXPECT_EQ(FieldType::I32, elem_type);
+    EXPECT_EQ(128U, size);
+    EXPECT_EQ(0U, buffer.length());
+  }
+}
+
 TEST_F(CompactProtocolTest, ReadMapBegin) {
   CompactProtocolImpl proto;
 

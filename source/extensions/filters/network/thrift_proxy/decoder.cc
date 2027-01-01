@@ -5,6 +5,7 @@
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/assert.h"
 #include "source/common/common/macros.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/extensions/filters/network/thrift_proxy/app_exception_impl.h"
 #include "source/extensions/filters/network/thrift_proxy/thrift.h"
 
@@ -36,6 +37,7 @@ DecoderStateMachine::DecoderStatus DecoderStateMachine::messageBegin(Buffer::Ins
 
   body_start_ = total - buffer.length();
   stack_.clear();
+  nesting_depth_ = 0;
   stack_.emplace_back(Frame(ProtocolState::MessageEnd));
   // If a reply peek at the payload to see if success or error (IDL exception)
   if (metadata_->hasMessageType() && metadata_->messageType() == MessageType::Reply) {
@@ -76,13 +78,24 @@ DecoderStateMachine::DecoderStatus DecoderStateMachine::replyPayload(Buffer::Ins
   return handleMessageBegin();
 }
 
+void DecoderStateMachine::checkNestingDepth(FieldType type) const {
+  if (nesting_depth_ >= MaxNestingDepth &&
+      (type == FieldType::Struct || type == FieldType::List || type == FieldType::Map ||
+       type == FieldType::Set) &&
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.thrift_decoder_nesting_limit")) {
+    throw EnvoyException(fmt::format("thrift nesting depth exceeds limit {}", MaxNestingDepth));
+  }
+}
+
 // StructBegin -> FieldBegin
 DecoderStateMachine::DecoderStatus DecoderStateMachine::structBegin(Buffer::Instance& buffer) {
   std::string name;
+  checkNestingDepth(FieldType::Struct);
   if (!proto_.readStructBegin(buffer, name)) {
     return {ProtocolState::WaitForData};
   }
 
+  ++nesting_depth_;
   return {ProtocolState::FieldBegin, handler_.structBegin(absl::string_view(name))};
 }
 
@@ -92,6 +105,8 @@ DecoderStateMachine::DecoderStatus DecoderStateMachine::structEnd(Buffer::Instan
     return {ProtocolState::WaitForData};
   }
 
+  ASSERT(nesting_depth_ != 0);
+  --nesting_depth_;
   ProtocolState next_state = popReturnState();
   return {next_state, handler_.structEnd()};
 }
@@ -110,6 +125,8 @@ DecoderStateMachine::DecoderStatus DecoderStateMachine::fieldBegin(Buffer::Insta
     return {ProtocolState::StructEnd, FilterStatus::Continue};
   }
 
+  // Check before fieldBegin, which may create a recursively nested object in the handler.
+  checkNestingDepth(field_type);
   stack_.emplace_back(Frame(ProtocolState::FieldEnd, field_type));
 
   return {ProtocolState::FieldValue,
@@ -139,10 +156,12 @@ DecoderStateMachine::DecoderStatus DecoderStateMachine::fieldEnd(Buffer::Instanc
 DecoderStateMachine::DecoderStatus DecoderStateMachine::listBegin(Buffer::Instance& buffer) {
   FieldType elem_type;
   uint32_t size;
+  checkNestingDepth(FieldType::List);
   if (!proto_.readListBegin(buffer, elem_type, size)) {
     return {ProtocolState::WaitForData};
   }
 
+  ++nesting_depth_;
   stack_.emplace_back(Frame(ProtocolState::ListEnd, elem_type, size));
 
   return {ProtocolState::ListValue, handler_.listBegin(elem_type, size)};
@@ -170,6 +189,8 @@ DecoderStateMachine::DecoderStatus DecoderStateMachine::listEnd(Buffer::Instance
     return {ProtocolState::WaitForData};
   }
 
+  ASSERT(nesting_depth_ != 0);
+  --nesting_depth_;
   ProtocolState next_state = popReturnState();
   return {next_state, handler_.listEnd()};
 }
@@ -178,10 +199,12 @@ DecoderStateMachine::DecoderStatus DecoderStateMachine::listEnd(Buffer::Instance
 DecoderStateMachine::DecoderStatus DecoderStateMachine::mapBegin(Buffer::Instance& buffer) {
   FieldType key_type, value_type;
   uint32_t size;
+  checkNestingDepth(FieldType::Map);
   if (!proto_.readMapBegin(buffer, key_type, value_type, size)) {
     return {ProtocolState::WaitForData};
   }
 
+  ++nesting_depth_;
   stack_.emplace_back(Frame(ProtocolState::MapEnd, key_type, value_type, size));
 
   return {ProtocolState::MapKey, handler_.mapBegin(key_type, value_type, size)};
@@ -219,6 +242,8 @@ DecoderStateMachine::DecoderStatus DecoderStateMachine::mapEnd(Buffer::Instance&
     return {ProtocolState::WaitForData};
   }
 
+  ASSERT(nesting_depth_ != 0);
+  --nesting_depth_;
   ProtocolState next_state = popReturnState();
   return {next_state, handler_.mapEnd()};
 }
@@ -227,10 +252,12 @@ DecoderStateMachine::DecoderStatus DecoderStateMachine::mapEnd(Buffer::Instance&
 DecoderStateMachine::DecoderStatus DecoderStateMachine::setBegin(Buffer::Instance& buffer) {
   FieldType elem_type;
   uint32_t size;
+  checkNestingDepth(FieldType::Set);
   if (!proto_.readSetBegin(buffer, elem_type, size)) {
     return {ProtocolState::WaitForData};
   }
 
+  ++nesting_depth_;
   stack_.emplace_back(Frame(ProtocolState::SetEnd, elem_type, size));
 
   return {ProtocolState::SetValue, handler_.setBegin(elem_type, size)};
@@ -258,6 +285,8 @@ DecoderStateMachine::DecoderStatus DecoderStateMachine::setEnd(Buffer::Instance&
     return {ProtocolState::WaitForData};
   }
 
+  ASSERT(nesting_depth_ != 0);
+  --nesting_depth_;
   ProtocolState next_state = popReturnState();
   return {next_state, handler_.setEnd()};
 }
@@ -416,6 +445,7 @@ void DecoderStateMachine::runPassthroughData(Buffer::Instance& buffer) {
   handler_.messageBegin(metadata_);
   setCurrentState(ProtocolState::StructBegin);
   stack_.clear();
+  nesting_depth_ = 0;
   stack_.emplace_back(Frame(ProtocolState::MessageEnd));
   ProtocolState done = run(buffer);
   ASSERT(done == ProtocolState::Done);
