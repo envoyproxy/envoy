@@ -84,6 +84,8 @@ Envoy offers additional functionality over the Proxy-Wasm ABI via `proxy_call_fo
 * ``expr_create`` compiles a CEL expression for evaluation.
 * ``expr_evalute`` evaluates a compiled CEL expression.
 * ``expr_delete`` deletes a compiled CEL expression.
+* ``get_generic_secret`` reads a generic secret declared in the plugin's :ref:`generic_secrets
+  <envoy_v3_api_field_extensions.wasm.v3.PluginConfig.generic_secrets>`.
 
 Wasm runtime
 ------------
