@@ -21,6 +21,7 @@ envoy_cc_library(
         "//envoy/compression/compressor:compressor_factory_interface",
         "//envoy/registry",
         "//envoy/stats:stats_macros",
+        "//envoy/stream_info:filter_state_interface",
         "//source/common/config:utility_lib",
         "//source/common/runtime:runtime_features_lib",
         "//source/common/runtime:runtime_lib",

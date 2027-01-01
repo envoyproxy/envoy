@@ -129,6 +129,7 @@ public:
     const ResponseCompressorStats& responseStats() const { return response_stats_; }
     bool disableOnEtagHeader() const { return disable_on_etag_header_; }
     bool weakenEtagOnCompress() const { return weaken_etag_on_compress_; }
+    bool disableOnLocalReply() const { return disable_on_local_reply_; }
     bool removeAcceptEncodingHeader() const { return remove_accept_encoding_header_; }
     bool statusHeaderEnabled() const { return status_header_enabled_; }
     bool areAllResponseCodesCompressible() const;
@@ -147,6 +148,7 @@ public:
 
     const bool disable_on_etag_header_;
     const bool weaken_etag_on_compress_;
+    const bool disable_on_local_reply_;
     const bool remove_accept_encoding_header_;
     const bool status_header_enabled_;
     const absl::flat_hash_set<uint32_t> uncompressible_response_codes_;
@@ -211,6 +213,9 @@ class CompressorFilter : public Http::PassThroughFilter,
                          public Logger::Loggable<Logger::Id::filter> {
 public:
   explicit CompressorFilter(const CompressorFilterConfigSharedPtr config);
+
+  // Http::StreamFilterBase
+  Http::LocalErrorStatus onLocalReply(const LocalReplyData&) override;
 
   // Http::StreamDecoderFilter
   Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap& headers,
@@ -293,6 +298,9 @@ private:
   // Returns the request stream info (downstream or upstream depending on the filter type).
   StreamInfo::StreamInfo& streamInfo() const;
 
+  // Returns true if this stream is serving a local reply.
+  bool isLocalReply() const;
+
   Envoy::Compression::Compressor::CompressorPtr response_compressor_;
   Envoy::Compression::Compressor::CompressorPtr request_compressor_;
   // Hold headers without a content length until body data arrives or the stream ends.
@@ -302,6 +310,7 @@ private:
   std::optional<std::string> accept_encoding_;
   // Cached per-route configuration pointer, initialized once per stream.
   const CompressorPerRouteFilterConfig* per_route_config_{};
+  bool is_local_reply_{false};
 };
 
 } // namespace Compressor
