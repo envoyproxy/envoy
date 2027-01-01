@@ -319,9 +319,7 @@ TEST_P(HboneIntegrationTest, InnerHboneEmptyPeerMetadataIsRemovedBeforeHttpRespo
 }
 
 TEST_P(HboneIntegrationTest, ConnectRejectionIsConnectionFailureWithoutPayload) {
-  // Expose transport diagnostics in this test; the default local reply hides them.
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.hide_transport_failure_reason_in_response_body", "false");
+  useAccessLog("%UPSTREAM_TRANSPORT_FAILURE_REASON%");
   initialize();
   codec_client_ = makeHttpConnection(lookupPort("http"));
   auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
@@ -329,7 +327,7 @@ TEST_P(HboneIntegrationTest, ConnectRejectionIsConnectionFailureWithoutPayload) 
   upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "503"}}, true);
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_EQ("503", response->headers().getStatusValue());
-  EXPECT_THAT(response->body(), HasSubstr("tunnel_response:503"));
+  EXPECT_THAT(waitForAccessLog(access_log_name_), HasSubstr("tunnel_response:503"));
   EXPECT_EQ(0, upstream_request_->bodyLength());
   test_server_->waitForCounter("cluster.service.upstream_cx_connect_fail", Eq(1));
 }

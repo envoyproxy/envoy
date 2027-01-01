@@ -545,48 +545,6 @@ mappers:
                               "reason: connection termination");
 }
 
-// When the runtime guard is disabled, transport failure reason should appear in the response body.
-TEST_P(LocalReplyIntegrationTest, TransportFailureReasonInBodyWhenRuntimeGuardDisabled) {
-  config_helper_.addRuntimeOverride(
-      "envoy.reloadable_features.hide_transport_failure_reason_in_response_body", "false");
-  initialize();
-
-  codec_client_ = makeHttpConnection(lookupPort("http"));
-
-  auto encoder_decoder =
-      codec_client_->startRequest(Http::TestRequestHeaderMapImpl{{":method", "POST"},
-                                                                 {":path", "/test/long/url"},
-                                                                 {":scheme", "http"},
-                                                                 {":authority", "sni.lyft.com"}});
-  auto response = std::move(encoder_decoder.second);
-
-  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
-
-  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
-  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
-  ASSERT_TRUE(fake_upstream_connection_->close());
-  ASSERT_TRUE(fake_upstream_connection_->waitForDisconnect());
-  ASSERT_TRUE(response->waitForEndStream());
-
-  if (downstream_protocol_ == Http::CodecType::HTTP1) {
-    ASSERT_TRUE(codec_client_->waitForDisconnect());
-  } else {
-    codec_client_->close();
-  }
-
-  EXPECT_TRUE(response->complete());
-  EXPECT_EQ("503", response->headers().Status()->value().getStringView());
-
-  if (GetParam().upstream_protocol == Http::CodecType::HTTP3) {
-    EXPECT_EQ(response->body(), "upstream connect error or disconnect/reset before headers. reset "
-                                "reason: connection termination, transport failure reason: "
-                                "QUIC_NO_ERROR|FROM_PEER|Closed by application");
-  } else {
-    EXPECT_EQ(response->body(), "upstream connect error or disconnect/reset before headers. reset "
-                                "reason: connection termination");
-  }
-}
-
 // Should return formatted text/plain response.
 TEST_P(LocalReplyIntegrationTest, ShouldFormatResponseToCustomString) {
   const std::string yaml = R"EOF(
