@@ -456,16 +456,24 @@ TEST_F(AdminStreamingTest, TerminateWaitsForInFlightRequestDestruction) {
   main_synced.WaitForNotification();
   ASSERT_EQ(1, response.use_count());
 
+  AdminResponse::SharedPtrSet ptr_set = response->sharedResponseSetForTest();
+  ptr_set->sync().enable();
+  ptr_set->sync().waitOn(AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync);
+
   pause_after_run_ = true;
   std::thread destroy_thread([&response]() { response.reset(); });
   destroying_request.WaitForNotification();
 
   adminRequest("/quitquitquit", "POST");
+  ptr_set->sync().barrierOn(AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync);
+  EXPECT_GT(ptr_set->activeRequestDestructionsForTest(), 0U);
+  ptr_set->sync().signal(AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync);
   EXPECT_FALSE(pause_point_.WaitForNotificationWithTimeout(absl::Milliseconds(200)));
 
   allow_finish_destroy.Notify();
   destroy_thread.join();
   pause_point_.WaitForNotification();
+  EXPECT_EQ(0U, ptr_set->activeRequestDestructionsForTest());
   resume_.Notify();
   EXPECT_TRUE(waitForEnvoyToExit());
 }
@@ -480,6 +488,10 @@ TEST_F(AdminStreamingTest, TerminateWaitsWhenPausedBeforeMovingRequest) {
   main_synced.WaitForNotification();
   ASSERT_EQ(1, response.use_count());
 
+  AdminResponse::SharedPtrSet ptr_set = response->sharedResponseSetForTest();
+  ptr_set->sync().enable();
+  ptr_set->sync().waitOn(AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync);
+
   AdminResponse* response_ptr = response.get();
   response_ptr->sync().enable();
   response_ptr->sync().waitOn(AdminResponse::BeforeMoveRequestSync);
@@ -489,13 +501,46 @@ TEST_F(AdminStreamingTest, TerminateWaitsWhenPausedBeforeMovingRequest) {
   response_ptr->sync().barrierOn(AdminResponse::BeforeMoveRequestSync);
 
   adminRequest("/quitquitquit", "POST");
+  ptr_set->sync().barrierOn(AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync);
+  EXPECT_GT(ptr_set->activeRequestDestructionsForTest(), 0U);
+  ptr_set->sync().signal(AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync);
   EXPECT_FALSE(pause_point_.WaitForNotificationWithTimeout(absl::Milliseconds(200)));
 
   response_ptr->sync().signal(AdminResponse::BeforeMoveRequestSync);
   destroy_thread.join();
   pause_point_.WaitForNotification();
+  EXPECT_EQ(0U, ptr_set->activeRequestDestructionsForTest());
   resume_.Notify();
   EXPECT_TRUE(waitForEnvoyToExit());
+}
+
+// An already-detached request destructor may wait for cleanup of another active request collected
+// during terminateAdminRequests(). Collected requests must be destroyed before waiting for
+// in-flight destruction, or shutdown deadlocks.
+TEST_F(AdminStreamingTest, TerminateDestroysCollectedRequestsBeforeWaiting) {
+  absl::Notification secondary_destroyed;
+  destroy_hook_ = [&secondary_destroyed]() { secondary_destroyed.Notify(); };
+  AdminResponseSharedPtr secondary = streamingResponse();
+  waitForHeaders(secondary);
+
+  absl::Notification primary_destroying;
+  destroy_hook_ = [&primary_destroying, &secondary_destroyed]() {
+    primary_destroying.Notify();
+    secondary_destroyed.WaitForNotification();
+  };
+  AdminResponseSharedPtr primary = streamingResponse();
+  waitForHeaders(primary);
+  absl::Notification main_synced;
+  main_common_->dispatcherForTest().post([&main_synced]() { main_synced.Notify(); });
+  main_synced.WaitForNotification();
+  ASSERT_EQ(1, primary.use_count());
+
+  std::thread destroy_thread([&primary]() { primary.reset(); });
+  primary_destroying.WaitForNotification();
+
+  EXPECT_TRUE(quitAndWait());
+  destroy_thread.join();
+  EXPECT_TRUE(secondary_destroyed.HasBeenNotified());
 }
 
 } // namespace Envoy

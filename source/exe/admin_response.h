@@ -82,14 +82,24 @@ public:
      */
     void terminateAdminRequests();
 
+    static const char BeforeWaitForRequestDestructionSync[];
+
     bool noActiveRequestDestructions() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
       return active_request_destructions_ == 0;
     }
+
+    uint64_t activeRequestDestructionsForTest() const {
+      absl::MutexLock lock(mutex_);
+      return active_request_destructions_;
+    }
+
+    Thread::ThreadSynchronizer& sync() { return sync_; }
 
     mutable absl::Mutex mutex_;
     absl::flat_hash_set<AdminResponse*> response_set_ ABSL_GUARDED_BY(mutex_);
     uint64_t active_request_destructions_ ABSL_GUARDED_BY(mutex_) = 0;
     bool accepting_admin_requests_ ABSL_GUARDED_BY(mutex_) = true;
+    mutable Thread::ThreadSynchronizer sync_;
   };
   using SharedPtrSet = std::shared_ptr<PtrSet>;
 
@@ -155,6 +165,11 @@ public:
    * @return a thread synchronizer for forcing interleavings in tests.
    */
   Thread::ThreadSynchronizer& sync() { return sync_; }
+
+  /**
+   * @return the shared response set, for synchronizing termination waits in tests.
+   */
+  SharedPtrSet sharedResponseSetForTest() const { return shared_response_set_; }
 
 private:
   /**

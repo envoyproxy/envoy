@@ -10,6 +10,8 @@
 namespace Envoy {
 
 const char AdminResponse::BeforeMoveRequestSync[] = "before-move-request";
+const char AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync[] =
+    "before-wait-for-request-destruction";
 
 AdminResponse::AdminResponse(Server::Instance& server, absl::string_view path,
                              absl::string_view method, SharedPtrSet response_set)
@@ -182,8 +184,9 @@ void AdminResponse::PtrSet::terminateAdminRequests() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
 
   // Destroy terminated requests after releasing mutex_, since a request destructor may drop the
-  // last reference to another AdminResponse and reenter detachResponse(). Wait for any already
-  // detached request destruction to finish so stats_store_ outlives it.
+  // last reference to another AdminResponse and reenter detachResponse(). Destroy them before
+  // waiting for already-detached request destruction, in case a detached destructor waits for
+  // cleanup of one of the collected requests.
   std::vector<Server::Admin::RequestPtr> requests_to_destroy;
   {
     absl::MutexLock lock(mutex_);
@@ -199,8 +202,12 @@ void AdminResponse::PtrSet::terminateAdminRequests() {
       }
     }
     response_set_.clear();
-    mutex_.Await(absl::Condition(this, &PtrSet::noActiveRequestDestructions));
   }
+  requests_to_destroy.clear();
+
+  sync_.syncPoint(BeforeWaitForRequestDestructionSync);
+  absl::MutexLock lock(mutex_);
+  mutex_.Await(absl::Condition(this, &PtrSet::noActiveRequestDestructions));
 }
 
 void AdminResponse::PtrSet::attachResponse(AdminResponse* response) {
