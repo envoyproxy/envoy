@@ -73,8 +73,8 @@ public:
 
   /**
    * Parses an SSE event and extracts fields.
-   * Currently extracts only the 'data' field. Per SSE spec, multiple data fields are joined with
-   * newlines.
+   * Extracts the 'data', 'id', 'event' and 'retry' fields. Per SSE spec, multiple data fields are
+   * joined with newlines.
    *
    * @param event the complete SSE event string (from blank line to blank line).
    * @return parsed event with available fields populated.
