@@ -242,6 +242,7 @@ DelayFaultRequest::create(SplitCallbacks& callbacks, CommandStats& command_stats
 }
 
 void DelayFaultRequest::onResponse(Common::Redis::RespValuePtr&& response) {
+  wrapped_request_complete_ = true;
   response_ = std::move(response);
   delay_timer_->enableTimer(delay_);
 }
@@ -252,7 +253,14 @@ void DelayFaultRequest::onDelayResponse() {
   callbacks_.onResponse(std::move(response_));
 }
 
-void DelayFaultRequest::cancel() { delay_timer_->disableTimer(); }
+void DelayFaultRequest::cancel() {
+  delay_timer_->disableTimer();
+  // Until it has completed, the wrapped request may still be waiting for upstream responses, and
+  // the connection pool would call it after it is destroyed with this request.
+  if (!wrapped_request_complete_ && wrapped_request_ptr_ != nullptr) {
+    wrapped_request_ptr_->cancel();
+  }
+}
 
 SplitRequestPtr SimpleRequest::create(Router& router,
                                       Common::Redis::RespValuePtr&& incoming_request,
@@ -679,6 +687,7 @@ void ShardInfoRequest::onChildResponse(Common::Redis::RespValuePtr&& value, uint
 
   // For shard info request, we simply forward the response directly from the single shard
   ASSERT(num_pending_responses_ > 0);
+  --num_pending_responses_;
   ENVOY_LOG(debug, "shard info response from shard {}: '{}'", index, value->toString());
 
   updateStats(!value->isError());
@@ -759,6 +768,7 @@ void RandomShardRequest::onChildResponse(Common::Redis::RespValuePtr&& value, ui
   // For random shard requests, we simply forward the response directly
   // No aggregation or special processing needed
   ASSERT(num_pending_responses_ > 0);
+  --num_pending_responses_;
   // index is the shard_index that responded (can be any value 0 to shard_size-1)
   ENVOY_LOG(debug, "random shard response from shard {}: '{}'", index, value->toString());
 
@@ -827,6 +837,11 @@ SplitRequestPtr ClusterScopeCmdRequest::create(Router& router,
                 shard_index, base_request->toString());
       pending_request.onResponse(Common::Redis::Utility::makeError(Response::get().NoUpstreamHost));
     }
+  }
+
+  // If no shard request could be made, the response has already been sent.
+  if (request_ptr->response_sent_) {
+    return nullptr;
   }
 
   return request_ptr;
