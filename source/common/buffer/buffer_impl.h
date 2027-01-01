@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -428,26 +429,17 @@ private:
  */
 class SliceDeque {
 public:
-  SliceDeque() : ring_(inline_ring_), capacity_(InlineRingCapacity) {}
+  SliceDeque() = default;
 
-  SliceDeque(SliceDeque&& rhs) noexcept {
-    // This custom move constructor is needed so that ring_ will be updated properly.
-    std::move(rhs.inline_ring_, rhs.inline_ring_ + InlineRingCapacity, inline_ring_);
-    external_ring_ = std::move(rhs.external_ring_);
-    ring_ = (external_ring_ != nullptr) ? external_ring_.get() : inline_ring_;
-    start_ = rhs.start_;
-    size_ = rhs.size_;
-    capacity_ = rhs.capacity_;
-  }
+  SliceDeque(SliceDeque&& rhs) noexcept { *this = std::move(rhs); }
 
   SliceDeque& operator=(SliceDeque&& rhs) noexcept {
-    // This custom assignment move operator is needed so that ring_ will be updated properly.
-    std::move(rhs.inline_ring_, rhs.inline_ring_ + InlineRingCapacity, inline_ring_);
+    inline_ring_ = std::move(rhs.inline_ring_);
     external_ring_ = std::move(rhs.external_ring_);
-    ring_ = (external_ring_ != nullptr) ? external_ring_.get() : inline_ring_;
+    ring_ = external_ring_ ? absl::MakeSpan(external_ring_.get(), rhs.ring_.size())
+                           : absl::MakeSpan(inline_ring_);
     start_ = rhs.start_;
     size_ = rhs.size_;
-    capacity_ = rhs.capacity_;
     return *this;
   }
 
@@ -460,7 +452,7 @@ public:
 
   void emplace_front(Slice&& slice) { // NOLINT(readability-identifier-naming)
     growRing();
-    start_ = (start_ == 0) ? capacity_ - 1 : start_ - 1;
+    start_ = (start_ == 0) ? ring_.size() - 1 : start_ - 1;
     ring_[start_] = std::move(slice);
     size_++;
   }
@@ -489,7 +481,7 @@ public:
     front() = Slice();
     size_--;
     start_++;
-    if (start_ == capacity_) {
+    if (start_ == ring_.size()) {
       start_ = 0;
     }
   }
@@ -537,39 +529,34 @@ private:
 
   size_t internalIndex(size_t index) const {
     size_t internal_index = start_ + index;
-    if (internal_index >= capacity_) {
-      internal_index -= capacity_;
-      ASSERT(internal_index < capacity_);
+    if (internal_index >= ring_.size()) {
+      internal_index -= ring_.size();
+      ASSERT(internal_index < ring_.size());
     }
     return internal_index;
   }
 
   void growRing() {
-    if (size_ < capacity_) {
+    if (size_ < ring_.size()) {
       return;
     }
-    const size_t new_capacity = capacity_ * 2;
+    const size_t new_capacity = ring_.size() * 2;
     auto new_ring = std::make_unique<Slice[]>(new_capacity);
-    size_t src = start_;
-    size_t dst = 0;
-    for (size_t i = 0; i < size_; i++) {
-      new_ring[dst++] = std::move(ring_[src++]);
-      if (src == capacity_) {
-        src = 0;
-      }
-    }
+    auto storage = absl::MakeSpan(new_ring.get(), new_capacity);
+    auto tail = ring_.subspan(start_);
+    auto head = ring_.first(start_);
+    auto next = std::move(tail.begin(), tail.end(), storage.begin());
+    std::move(head.begin(), head.end(), next);
     external_ring_.swap(new_ring);
-    ring_ = external_ring_.get();
+    ring_ = storage;
     start_ = 0;
-    capacity_ = new_capacity;
   }
 
-  Slice inline_ring_[InlineRingCapacity];
+  std::array<Slice, InlineRingCapacity> inline_ring_;
   std::unique_ptr<Slice[]> external_ring_;
-  Slice* ring_; // points to start of either inline or external ring.
+  absl::Span<Slice> ring_ = absl::MakeSpan(inline_ring_);
   size_t start_{0};
   size_t size_{0};
-  size_t capacity_;
 };
 
 /**
