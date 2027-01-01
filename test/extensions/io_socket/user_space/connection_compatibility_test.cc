@@ -95,6 +95,46 @@ TEST_F(InternalClientConnectionImplTest, ConnectFailed) {
   client_->close(Network::ConnectionCloseType::NoFlush);
 }
 
+TEST_F(InternalClientConnectionImplTest, BufferedReadSurvivesPeerCloseWithPendingWrite) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.enable_send_rst_on_user_space_socket", "true"}});
+
+  client_ = std::make_unique<Network::ClientConnectionImpl>(
+      *dispatcher_,
+      std::make_unique<Network::ConnectionSocketImpl>(std::move(io_handle_), local_addr_,
+                                                      remote_addr_),
+      nullptr, std::make_unique<Network::RawBufferSocket>(), nullptr, nullptr);
+  auto read_filter = std::make_shared<NiceMock<Network::MockReadFilter>>();
+  client_->addReadFilter(read_filter);
+  client_->addConnectionCallbacks(connection_callbacks);
+  EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::Connected));
+  client_->connect();
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+  ASSERT_EQ(Network::Connection::State::Open, client_->state());
+
+  std::string received;
+  EXPECT_CALL(*read_filter, onData(_, _))
+      .WillRepeatedly([&](Buffer::Instance& data, bool) -> Network::FilterStatus {
+        received += data.toString();
+        data.drain(data.length());
+        return Network::FilterStatus::Continue;
+      });
+  EXPECT_CALL(connection_callbacks, onEvent(Network::ConnectionEvent::RemoteClose));
+
+  // Queue both readiness events before dispatching: the peer's bytes are already accepted, while
+  // the survivor still has an outbound write that cannot succeed after the peer closes.
+  Buffer::OwnedImpl incoming("received before close");
+  ASSERT_TRUE(io_handle_peer_->write(incoming).ok());
+  Buffer::OwnedImpl outgoing("pending outbound data");
+  client_->write(outgoing, false);
+  ASSERT_TRUE(io_handle_peer_->close().ok());
+  dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+
+  EXPECT_EQ("received before close", received);
+  EXPECT_EQ(Network::Connection::State::Closed, client_->state());
+}
+
 class InternalFlushWriteConnectionImplTest : public InternalClientConnectionImplTest,
                                              public testing::WithParamInterface<bool> {
 public:
