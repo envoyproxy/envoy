@@ -9022,6 +9022,9 @@ fn test_catch_unwind_network_hook_fails_closed_when_a_nested_hook_panics() {
     fn on_write_buffer_drained(&self, envoy_filter: &mut MockEnvoyNetworkFilter) {
       self.run(envoy_filter);
     }
+    fn on_drain_started(&self, envoy_filter: &mut MockEnvoyNetworkFilter) {
+      self.run(envoy_filter);
+    }
     fn on_above_write_buffer_high_watermark(&self, _envoy_filter: &mut MockEnvoyNetworkFilter) {
       assert!(!self.panic, "intentional panic in high watermark hook");
     }
@@ -9034,7 +9037,7 @@ fn test_catch_unwind_network_hook_fails_closed_when_a_nested_hook_panics() {
     &CatchUnwind<NestedPanicFilter>,
     &mut MockEnvoyNetworkFilter,
   ) -> Option<abi::envoy_dynamic_module_type_on_network_filter_data_status>;
-  let hooks: [(Hook, bool); 7] = [
+  let hooks: [(Hook, bool); 8] = [
     (|w, e| Some(NetworkFilter::on_new_connection(w, e)), true),
     (|w, e| Some(NetworkFilter::on_read(w, e, 0, false)), true),
     (|w, e| Some(NetworkFilter::on_write(w, e, 0, false)), true),
@@ -9069,6 +9072,13 @@ fn test_catch_unwind_network_hook_fails_closed_when_a_nested_hook_panics() {
     (
       |w, e| {
         NetworkFilter::on_write_buffer_drained(w, e);
+        None
+      },
+      false,
+    ),
+    (
+      |w, e| {
+        NetworkFilter::on_drain_started(w, e);
         None
       },
       false,
