@@ -21,7 +21,7 @@ AdminResponse::AdminResponse(Server::Instance& server, absl::string_view path,
 AdminResponse::~AdminResponse() {
   cancel();
   // Register destruction while detaching before moving request_, so terminateAdminRequests() cannot
-  // observe both a null request_ and zero active destructions while this destructor releases stats.
+  // observe both a null request_ and no active request destruction while stats are released.
   shared_response_set_->detachResponse(this, /*destroying_request=*/true);
   sync_.syncPoint(BeforeMoveRequestSync);
   Server::Admin::RequestPtr request;
