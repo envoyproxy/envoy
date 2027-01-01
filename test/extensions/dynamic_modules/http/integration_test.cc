@@ -1481,6 +1481,60 @@ TEST_P(DynamicModulesIntegrationTest, ContinueAfterAReplayedBodyStopsAgain) {
   EXPECT_EQ("200", response->headers().Status()->value().getStringView());
 }
 
+// A module gives a header-only request and a header-only response a body. Each headers hook returns
+// `ContinueAndDontEndStream`, and a scheduled event injects the body with the end of the stream, so
+// the upstream and the client see the headers without the end of the stream and then the body.
+// Without the injection the upstream never sees the end of the request, and the wait for it fails.
+// Every SDK's test module carries the filter, so this covers each SDK's `ContinueAndDontEndStream`
+// status and its request and response inject calls.
+TEST_P(DynamicModulesIntegrationTest, InjectBodyAfterContinueAndDontEndStream) {
+  initializeFilter("inject_body_after_headers");
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_, true);
+  auto response = std::move(encoder_decoder.second);
+  // Keep the decoder alive while closing a stalled stream after an assertion failure.
+  Cleanup cleanup([this]() { cleanupUpstreamAndDownstream(); });
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ("injected request body", upstream_request_->body().toString());
+
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("injected response body", response->body());
+}
+
+// A module holds the request body with `StopIterationNoBuffer` and injects it upper-cased from a
+// scheduled event once the body ends, as a filter that transforms a body off its hooks does. Every
+// SDK's test module carries the filter, so this covers each SDK's inject call.
+TEST_P(DynamicModulesIntegrationTest, InjectHeldRequestBody) {
+  initializeFilter("inject_held_body");
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_);
+  auto response = std::move(encoder_decoder.second);
+  // Keep the decoder alive while closing a stalled stream after an assertion failure.
+  Cleanup cleanup([this]() { cleanupUpstreamAndDownstream(); });
+  Buffer::OwnedImpl first_chunk("held ");
+  codec_client_->sendData(encoder_decoder.first, first_chunk, false);
+  Buffer::OwnedImpl last_chunk("body");
+  codec_client_->sendData(encoder_decoder.first, last_chunk, true);
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ("HELD BODY", upstream_request_->body().toString());
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
 // A module spawns a child span in on_request_headers, does off-thread work, and finishes the span
 // from the scheduled event hook. The request completes and the tracer confirms the span was
 // finished, proving a span can outlive the event hook that created it.

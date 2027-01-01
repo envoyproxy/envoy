@@ -4,8 +4,6 @@ package shared
 type HeadersStatus int32
 
 const (
-	// '2' is preserved for ContinueAndDontEndStream and is not exposed here.
-
 	// HeadersStatusContinue indicates that the headers can continue to be processed by
 	// next plugin in the chain and nothing will be stopped.
 	HeadersStatusContinue HeadersStatus = 0
@@ -16,6 +14,13 @@ const (
 	// Of course the continueRequestStream or continueResponseStream can be called to continue
 	// the processing manually.
 	HeadersStatusStop HeadersStatus = 1
+	// HeadersStatusContinueAndDontEndStream passes headers that end the stream on to the next
+	// plugin without the end of the stream, so a plugin can give a header-only request or response
+	// a body. Return it only when endOfStream is true, since a debug build of Envoy asserts
+	// otherwise. The plugin then ends the stream itself with InjectRequestData or InjectResponseData
+	// from outside its hooks, such as from a function it schedules with GetScheduler, and the
+	// stream waits until it does or until a timeout, such as the stream idle timeout, ends it.
+	HeadersStatusContinueAndDontEndStream HeadersStatus = 2
 	// HeadersStatusStopAndBuffer indicates that the headers processing should stop at this plugin.
 	// And even if the body or trailers are received, the onRequestBody or onRequestTrailers
 	// of this plugin will NOT be called and the body will be buffered. The only way to continue

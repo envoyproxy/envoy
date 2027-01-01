@@ -789,6 +789,42 @@ public:
   virtual void continueResponse() = 0;
 
   /**
+   * Sends the data to the filters after this one as request body, without Envoy's buffering. This
+   * passes on body data the request body hook held by returning BodyStatus::StopNoBuffer, or gives
+   * a body to a header-only request whose headers hook returned
+   * `HeadersStatus::ContinueAndDontEndStream`. Trailers cannot follow injected data, so a plugin
+   * that injects the end of the request stops any body or trailers the request still carries.
+   *
+   * Call it from outside the filter chain, such as from a scheduled callback or an HTTP callout
+   * callback. Envoy drops a call from inside a request or response headers, body, trailers or
+   * watermark hook of this plugin, a call before the request headers reached this plugin, a call
+   * after the end of the request passed this plugin, a call that ends the request unless the
+   * headers hook returned `HeadersStatus::ContinueAndDontEndStream` or the body hook held its last
+   * chunk with BodyStatus::StopNoBuffer, a call after this plugin sent a local reply or its own
+   * response, and a call from the local reply hook or from or after the stream complete hook. Call
+   * it on the worker thread, such as from a function given to the scheduler. A plugin whose
+   * trailers hook held the trailers may inject data without the end ahead of them, then continue
+   * the request. Envoy does not slow injected request data down when the upstream backs up, so a
+   * plugin bounds the request data it holds and injects. While the runtime guard
+   * filter_manager_per_filter_buffer is off, a later filter that stopped the request headers and
+   * resumes first sends the request on without the data, so a plugin that injects runs after any
+   * filter that stops the request headers.
+   * @param data The body data to inject. Envoy copies it before this returns.
+   * @param end_stream Indicates if this data ends the request.
+   * @return true if Envoy passed the data on, false if it dropped the call.
+   */
+  virtual bool injectRequestData(std::string_view data, bool end_stream) = 0;
+
+  /**
+   * The same as injectRequestData(), but it sends response body data to the filters after this one.
+   * A plugin that sends its own response uses sendResponseData() instead.
+   * @param data The body data to inject. Envoy copies it before this returns.
+   * @param end_stream Indicates if this data ends the response.
+   * @return true if Envoy passed the data on, false if it dropped the call.
+   */
+  virtual bool injectResponseData(std::string_view data, bool end_stream) = 0;
+
+  /**
    * Clear route cache to force re-evaluation of route.
    */
   virtual void clearRouteCache() = 0;
@@ -1398,6 +1434,13 @@ public:
 enum class HeadersStatus : uint32_t {
   Continue = 0,
   Stop = 1,
+  // Passes headers that end the stream on without the end of the stream, so a filter can give a
+  // header-only request or response a body. Return it only when end_of_stream is true, since a
+  // debug build of Envoy asserts otherwise. The filter then ends the stream itself with
+  // injectRequestData or injectResponseData from outside its hooks, such as from a function it
+  // schedules with getScheduler, and the stream waits until it does or until a timeout, such as
+  // the stream idle timeout, ends it.
+  ContinueAndDontEndStream = 2,
   StopAllAndBuffer = 3,
   StopAllAndWatermark = 4,
 };

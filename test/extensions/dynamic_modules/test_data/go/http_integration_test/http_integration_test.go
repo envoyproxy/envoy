@@ -31,6 +31,8 @@ func init() {
 		"http_callouts":                &HttpCalloutsConfigFactory{},
 		"send_response":                &SendResponseConfigFactory{},
 		"http_filter_scheduler":        &HttpFilterSchedulerConfigFactory{},
+		"inject_held_body":             &InjectHeldBodyConfigFactory{},
+		"inject_body_after_headers":    &InjectBodyAfterHeadersConfigFactory{},
 		"span_across_callbacks":        &SpanAcrossCallbacksConfigFactory{},
 		"fake_external_cache":          &FakeExternalCacheConfigFactory{},
 		"stats_callbacks":              &StatsCallbacksConfigFactory{},
@@ -779,6 +781,121 @@ func (p *HttpCalloutsFilter) OnHttpCalloutDone(calloutID uint64, result shared.H
 
 	p.handle.SendLocalResponse(200, [][2]string{{"some_header", "some_value"}},
 		[]byte("local_response_body"), "callout_success")
+}
+
+// -----------------------------------------------------------------------------
+// InjectHeldBody
+// -----------------------------------------------------------------------------
+
+type InjectHeldBodyConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+}
+
+func (f *InjectHeldBodyConfigFactory) Create(handle shared.HttpFilterConfigHandle,
+	c []byte) (shared.HttpFilterFactory, error) {
+	return &InjectHeldBodyFilterFactory{}, nil
+}
+
+type InjectHeldBodyFilterFactory struct {
+	shared.EmptyHttpFilterFactory
+}
+
+func (f *InjectHeldBodyFilterFactory) Create(h shared.HttpFilterHandle) shared.HttpFilter {
+	return &InjectHeldBodyFilter{handle: h}
+}
+
+// InjectHeldBodyFilter holds every request body chunk with BodyStatusStopNoBuffer and, once the
+// body ends, injects it upper-cased from a scheduled function. An injection from inside the body
+// hook has to be dropped, so only then does the filter upper-case the body and inject it from the
+// function, and an allowed in-hook injection sends the body unchanged, which the test catches.
+type InjectHeldBodyFilter struct {
+	shared.EmptyHttpFilter
+	handle shared.HttpFilterHandle
+	held   []byte
+}
+
+func (p *InjectHeldBodyFilter) OnRequestBody(body shared.BodyBuffer,
+	endOfStream bool) shared.BodyStatus {
+	for _, chunk := range body.GetChunks() {
+		p.held = append(p.held, chunk.ToBytes()...)
+	}
+	if !endOfStream || p.handle.InjectRequestData(p.held, true) {
+		return shared.BodyStatusStopNoBuffer
+	}
+	held := []byte(strings.ToUpper(string(p.held)))
+	p.handle.GetScheduler().Schedule(func() {
+		p.handle.InjectRequestData(held, true)
+	})
+	return shared.BodyStatusStopNoBuffer
+}
+
+// -----------------------------------------------------------------------------
+// InjectBodyAfterHeaders
+// -----------------------------------------------------------------------------
+
+type InjectBodyAfterHeadersConfigFactory struct {
+	shared.EmptyHttpFilterConfigFactory
+}
+
+func (f *InjectBodyAfterHeadersConfigFactory) Create(handle shared.HttpFilterConfigHandle,
+	c []byte) (shared.HttpFilterFactory, error) {
+	return &InjectBodyAfterHeadersFilterFactory{}, nil
+}
+
+type InjectBodyAfterHeadersFilterFactory struct {
+	shared.EmptyHttpFilterFactory
+}
+
+func (f *InjectBodyAfterHeadersFilterFactory) Create(h shared.HttpFilterHandle) shared.HttpFilter {
+	return &InjectBodyAfterHeadersFilter{handle: h, droppedInHooks: true}
+}
+
+// The bodies the inject_body_after_headers filter gives a header-only request and response.
+var (
+	injectedRequestBody  = []byte("injected request body")
+	injectedResponseBody = []byte("injected response body")
+)
+
+// InjectBodyAfterHeadersFilter gives a header-only request and a header-only response a body.
+// Each headers hook returns HeadersStatusContinueAndDontEndStream and schedules a function, from
+// which the filter injects the body with the end of the stream. An injection from inside a headers
+// hook has to be dropped, so the filter injects from the functions only when Envoy dropped both.
+type InjectBodyAfterHeadersFilter struct {
+	shared.EmptyHttpFilter
+	handle         shared.HttpFilterHandle
+	droppedInHooks bool
+}
+
+func (p *InjectBodyAfterHeadersFilter) OnRequestHeaders(headers shared.HeaderMap,
+	endOfStream bool) shared.HeadersStatus {
+	if !endOfStream {
+		return shared.HeadersStatusContinue
+	}
+	if p.handle.InjectRequestData(injectedRequestBody, true) {
+		p.droppedInHooks = false
+	}
+	p.handle.GetScheduler().Schedule(func() {
+		if p.droppedInHooks {
+			p.handle.InjectRequestData(injectedRequestBody, true)
+		}
+	})
+	return shared.HeadersStatusContinueAndDontEndStream
+}
+
+func (p *InjectBodyAfterHeadersFilter) OnResponseHeaders(headers shared.HeaderMap,
+	endOfStream bool) shared.HeadersStatus {
+	if !endOfStream {
+		return shared.HeadersStatusContinue
+	}
+	if p.handle.InjectResponseData(injectedResponseBody, true) {
+		p.droppedInHooks = false
+	}
+	p.handle.GetScheduler().Schedule(func() {
+		if p.droppedInHooks {
+			p.handle.InjectResponseData(injectedResponseBody, true)
+		}
+	})
+	return shared.HeadersStatusContinueAndDontEndStream
 }
 
 // -----------------------------------------------------------------------------
