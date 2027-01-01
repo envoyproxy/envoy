@@ -86,9 +86,11 @@ public:
   absl::StatusOr<std::pair<ClusterSharedPtr, ThreadAwareLoadBalancerPtr>>
   clusterFromProto(const envoy::config::cluster::v3::Cluster& cluster,
                    Outlier::EventLoggerSharedPtr outlier_event_logger, bool added_via_api) override;
-  absl::StatusOr<CdsApiPtr> createCds(const envoy::config::core::v3::ConfigSource& cds_config,
-                                      const xds::core::v3::ResourceLocator* cds_resources_locator,
-                                      ClusterManager& cm, bool support_multi_ads_sources) override;
+  absl::StatusOr<CdsApiPtr>
+  createCds(const envoy::config::core::v3::ConfigSource& cds_config,
+            const xds::core::v3::ResourceLocator* cds_resources_locator,
+            const envoy::config::core::v3::ResourceCollection* cds_default_resources,
+            ClusterManager& cm, bool support_multi_ads_sources) override;
 
 protected:
   Server::Configuration::ServerFactoryContext& context_;

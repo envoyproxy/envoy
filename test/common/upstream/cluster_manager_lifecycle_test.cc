@@ -401,6 +401,109 @@ dynamic_warming_clusters:
   EXPECT_TRUE(Mock::VerifyAndClearExpectations(cluster1.get()));
 }
 
+TEST_P(ClusterManagerLifecycleTest, CdsDefaultResourcesPassedToCreateCds) {
+  const std::string json = fmt::sprintf(
+      R"EOF(
+  {
+    "dynamic_resources": {
+      "cds_config": {
+        "api_config_source": {
+          "api_type": "0",
+          "refresh_delay": "30s",
+          "cluster_names": ["cds_cluster"]
+        }
+      },
+      "cds_default_resources": {
+        "individual_resources": ["cluster_1"]
+      }
+    },
+    "static_resources": {
+      %s
+    }
+  }
+  )EOF",
+      clustersJson({defaultStaticClusterJson("cds_cluster")}));
+
+  MockCdsApi* cds = new MockCdsApi();
+  std::shared_ptr<MockClusterMockPrioritySet> cds_cluster(
+      new NiceMock<MockClusterMockPrioritySet>());
+  cds_cluster->info_->name_ = "cds_cluster";
+
+  InSequence s;
+  EXPECT_CALL(factory_, clusterFromProto_(_, _, _))
+      .WillOnce(Return(std::make_pair(cds_cluster, nullptr)));
+  ON_CALL(*cds_cluster, initializePhase()).WillByDefault(Return(Cluster::InitializePhase::Primary));
+  EXPECT_CALL(factory_, createCds_()).WillOnce(Return(cds));
+  EXPECT_CALL(*cds, setInitializedCb(_));
+  EXPECT_CALL(*cds_cluster, initialize(_));
+
+  const std::string glob = std::string("foo/") + "*";
+  auto bootstrap = parseBootstrapFromV3Json(json);
+  bootstrap.mutable_dynamic_resources()->mutable_cds_default_resources()->add_collection_resources(
+      glob);
+  create(bootstrap);
+
+  ASSERT_TRUE(factory_.last_cds_default_resources_.has_value());
+  EXPECT_THAT(factory_.last_cds_default_resources_->individual_resources(),
+              testing::ElementsAre("cluster_1"));
+  EXPECT_THAT(factory_.last_cds_default_resources_->collection_resources(),
+              testing::ElementsAre(glob));
+}
+
+TEST_P(ClusterManagerLifecycleTest, CdsWithoutDefaultResourcesPassesNull) {
+  const std::string json = fmt::sprintf(
+      R"EOF(
+  {
+    "dynamic_resources": {
+      "cds_config": {
+        "api_config_source": {
+          "api_type": "0",
+          "refresh_delay": "30s",
+          "cluster_names": ["cds_cluster"]
+        }
+      }
+    },
+    "static_resources": {
+      %s
+    }
+  }
+  )EOF",
+      clustersJson({defaultStaticClusterJson("cds_cluster")}));
+
+  MockCdsApi* cds = new MockCdsApi();
+  std::shared_ptr<MockClusterMockPrioritySet> cds_cluster(
+      new NiceMock<MockClusterMockPrioritySet>());
+  cds_cluster->info_->name_ = "cds_cluster";
+
+  InSequence s;
+  EXPECT_CALL(factory_, clusterFromProto_(_, _, _))
+      .WillOnce(Return(std::make_pair(cds_cluster, nullptr)));
+  ON_CALL(*cds_cluster, initializePhase()).WillByDefault(Return(Cluster::InitializePhase::Primary));
+  EXPECT_CALL(factory_, createCds_()).WillOnce(Return(cds));
+  EXPECT_CALL(*cds, setInitializedCb(_));
+  EXPECT_CALL(*cds_cluster, initialize(_));
+
+  create(parseBootstrapFromV3Json(json));
+
+  EXPECT_FALSE(factory_.last_cds_default_resources_.has_value());
+}
+
+TEST_P(ClusterManagerLifecycleTest, CdsDefaultResourcesRequireCdsConfig) {
+  const std::string json = R"EOF(
+  {
+    "dynamic_resources": {
+      "cds_default_resources": {
+        "individual_resources": ["cluster_1"]
+      }
+    }
+  }
+  )EOF";
+
+  EXPECT_CALL(factory_, createCds_()).Times(0);
+  EXPECT_THROW_WITH_MESSAGE(create(parseBootstrapFromV3Json(json)), EnvoyException,
+                            "cds_default_resources requires cds_config to be set.");
+}
+
 TEST_P(ClusterManagerLifecycleTest, TestModifyWarmingClusterDuringInitialization) {
   const std::string json = fmt::sprintf(
       R"EOF(

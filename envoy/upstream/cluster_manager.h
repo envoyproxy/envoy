@@ -672,11 +672,14 @@ public:
 
   /**
    * Create a CDS API provider from configuration proto.
+   * @param cds_default_resources the resources to subscribe to by default, or nullptr to subscribe
+   *        to all clusters.
    */
   virtual absl::StatusOr<CdsApiPtr>
   createCds(const envoy::config::core::v3::ConfigSource& cds_config,
-            const xds::core::v3::ResourceLocator* cds_resources_locator, ClusterManager& cm,
-            bool support_multi_ads_sources) PURE;
+            const xds::core::v3::ResourceLocator* cds_resources_locator,
+            const envoy::config::core::v3::ResourceCollection* cds_default_resources,
+            ClusterManager& cm, bool support_multi_ads_sources) PURE;
 };
 
 /**

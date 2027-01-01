@@ -23,6 +23,8 @@ import "google/protobuf/duration.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/wrappers.proto";
 
+import "xds/annotations/v3/status.proto";
+
 import "envoy/annotations/deprecation.proto";
 import "udpa/annotations/migrate.proto";
 import "udpa/annotations/security.proto";
@@ -66,7 +68,7 @@ message Bootstrap {
     repeated envoy.extensions.transport_sockets.tls.v3.Secret secrets = 3;
   }
 
-  // [#next-free-field: 7]
+  // [#next-free-field: 8]
   message DynamicResources {
     option (udpa.annotations.versioning).previous_message_type =
         "envoy.config.bootstrap.v2.Bootstrap.DynamicResources";
@@ -89,6 +91,24 @@ message Bootstrap {
     // ``xdstp://`` resource locator for cluster collection.
     // [#not-implemented-hide:]
     string cds_resources_locator = 6;
+
+    // Optional collection of cluster resources for the
+    // :ref:`CDS <arch_overview_dynamic_config_cds>` subscription to subscribe to by default.
+    // Entries in :ref:`individual_resources
+    // <envoy_v3_api_field_config.core.v3.ResourceCollection.individual_resources>` and
+    // :ref:`collection_resources
+    // <envoy_v3_api_field_config.core.v3.ResourceCollection.collection_resources>` are cluster
+    // names and are sent verbatim in ``DeltaDiscoveryRequest.resource_names_subscribe``. A lone
+    // ``*`` subscribes to all clusters; when it is the only resource of the type, the xDS client
+    // may send it in the equivalent legacy form with no resource names. When unset, CDS keeps
+    // subscribing to all clusters with an empty resource list.
+    //
+    // If set, :ref:`cds_config
+    // <envoy_v3_api_field_config.bootstrap.v3.Bootstrap.DynamicResources.cds_config>` must be set
+    // to a Delta xDS source (``DELTA_GRPC``, or ``ADS`` whose ``ads_config`` uses ``DELTA_GRPC``),
+    // ``cds_resources_locator`` must not be set, and ``xdstp://`` names are not supported yet.
+    core.v3.ResourceCollection cds_default_resources = 7
+        [(xds.annotations.v3.field_status).work_in_progress = true];
 
     // A single :ref:`ADS <config_overview_ads>` source may be optionally
     // specified. This must have :ref:`api_type

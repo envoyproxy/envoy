@@ -103,7 +103,9 @@ public:
     acceptXdsConnection();
 
     // Do the initial compareDiscoveryRequest / sendDiscoveryResponse for cluster_1.
-    EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "", {}, {}, {}, true));
+    EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "",
+                                        expected_initial_cds_resources_,
+                                        expected_initial_cds_resources_, {}, true));
     sendClusterDiscoveryResponse({cluster1_}, {cluster1_}, {}, "55");
 
     // We can continue the test once we're sure that Envoy's ClusterManager has made use of
@@ -149,6 +151,8 @@ public:
 
   envoy::config::cluster::v3::Cluster cluster1_;
   envoy::config::cluster::v3::Cluster cluster2_;
+  // Resource names expected in the initial CDS request.
+  std::vector<std::string> expected_initial_cds_resources_;
   // True if we decided not to run the test after all.
   bool test_skipped_{true};
   Http::CodecType upstream_codec_type_{Http::CodecType::HTTP2};
@@ -235,6 +239,96 @@ TEST_P(CdsIntegrationTest, CdsClusterUpDownUp) {
     test_server_->waitForGauge("thread_local_cluster_manager.worker_0.clusters_inflated", Eq(1));
   }
 
+  cleanupUpstreamAndDownstream();
+}
+
+class CdsDefaultResourcesIntegrationTest : public CdsIntegrationTest {
+public:
+  void setDefaultResources(const std::vector<std::string>& individual_resources,
+                           const std::vector<std::string>& collection_resources) {
+    config_helper_.addConfigModifier([individual_resources, collection_resources](
+                                         envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+      auto* default_resources =
+          bootstrap.mutable_dynamic_resources()->mutable_cds_default_resources();
+      for (const auto& name : individual_resources) {
+        default_resources->add_individual_resources(name);
+      }
+      for (const auto& name : collection_resources) {
+        default_resources->add_collection_resources(name);
+      }
+    });
+  }
+};
+
+INSTANTIATE_TEST_SUITE_P(
+    IpVersionsClientTypeDeltaDeferredCluster, CdsDefaultResourcesIntegrationTest,
+    testing::Combine(testing::ValuesIn(TestEnvironment::getIpVersionsForTest()),
+                     testing::ValuesIn(TestEnvironment::getsGrpcVersionsForTest()),
+                     testing::Values(Grpc::SotwOrDelta::Delta, Grpc::SotwOrDelta::UnifiedDelta),
+                     testing::Values(true, false)),
+    Grpc::DeltaSotwDeferredClustersIntegrationParamTest::protocolTestParamsToString);
+
+TEST_P(CdsDefaultResourcesIntegrationTest, NamedClustersSubscribedAndRoutable) {
+  setDefaultResources({ClusterName1}, {});
+  expected_initial_cds_resources_ = {ClusterName1};
+  initialize();
+
+  testRouterHeaderOnlyRequestAndResponse(nullptr, UpstreamIndex1, "/cluster1");
+  cleanupUpstreamAndDownstream();
+
+  // A cluster that was not requested is not added.
+  EXPECT_TRUE(
+      compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "55", {ClusterName1}, {}, {}));
+  sendClusterDiscoveryResponse({cluster1_, cluster2_}, {cluster1_, cluster2_}, {}, "56");
+  EXPECT_TRUE(
+      compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "56", {ClusterName1}, {}, {}));
+  EXPECT_EQ(2, test_server_->gauge("cluster_manager.active_clusters")->value());
+  EXPECT_EQ(0, test_server_->gauge("cluster_manager.warming_clusters")->value());
+
+  sendClusterDiscoveryResponse({}, {}, {ClusterName1}, "57");
+  test_server_->waitForCounter("cluster_manager.cluster_removed", Ge(1));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Eq(1));
+}
+
+TEST_P(CdsDefaultResourcesIntegrationTest, GlobCollectionDeliversClustersUnderPrefix) {
+  setDefaultResources({ClusterName1}, {"foo/*"});
+  expected_initial_cds_resources_ = {ClusterName1, "foo/*"};
+  initialize();
+
+  envoy::config::cluster::v3::Cluster foo_cluster = cluster2_;
+  foo_cluster.set_name("foo/cluster_2");
+  envoy::config::cluster::v3::Cluster bar_cluster = cluster2_;
+  bar_cluster.set_name("bar/cluster_2");
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "55",
+                                      {ClusterName1, "foo/*"}, {}, {}));
+  sendClusterDiscoveryResponse({cluster1_, foo_cluster, bar_cluster}, {foo_cluster, bar_cluster},
+                               {}, "56");
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "56",
+                                      {ClusterName1, "foo/*"}, {}, {}));
+  // The CDS server cluster, cluster_1 and foo/cluster_2, but not bar/cluster_2.
+  test_server_->waitForGauge("cluster_manager.active_clusters", Eq(3));
+  EXPECT_EQ(0, test_server_->gauge("cluster_manager.warming_clusters")->value());
+  EXPECT_EQ(3, test_server_->gauge("cluster_manager.active_clusters")->value());
+
+  sendClusterDiscoveryResponse({}, {}, {"foo/cluster_2"}, "57");
+  test_server_->waitForCounter("cluster_manager.cluster_removed", Ge(1));
+  test_server_->waitForGauge("cluster_manager.active_clusters", Eq(2));
+}
+
+TEST_P(CdsDefaultResourcesIntegrationTest, WildcardSubscribesToAllClusters) {
+  setDefaultResources({}, {"*"});
+  // A lone "*" goes out in the equivalent legacy form with no names.
+  expected_initial_cds_resources_ = {};
+  initialize();
+
+  testRouterHeaderOnlyRequestAndResponse(nullptr, UpstreamIndex1, "/cluster1");
+  cleanupUpstreamAndDownstream();
+
+  EXPECT_TRUE(compareDiscoveryRequest(Config::TestTypeUrl::get().Cluster, "55", {}, {}, {}));
+  sendClusterDiscoveryResponse({cluster1_, cluster2_}, {cluster2_}, {}, "56");
+  // 3 because the CDS server cluster counts too.
+  test_server_->waitForGauge("cluster_manager.active_clusters", Ge(3));
+  testRouterHeaderOnlyRequestAndResponse(nullptr, UpstreamIndex2, "/cluster2");
   cleanupUpstreamAndDownstream();
 }
 

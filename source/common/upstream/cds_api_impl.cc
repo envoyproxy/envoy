@@ -1,30 +1,83 @@
 #include "source/common/upstream/cds_api_impl.h"
 
 #include "source/common/common/assert.h"
+#include "source/common/config/utility.h"
+#include "source/common/config/xds_resource.h"
 #include "source/common/grpc/common.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 
 namespace Envoy {
 namespace Upstream {
 
-absl::StatusOr<CdsApiPtr>
-CdsApiImpl::create(const envoy::config::core::v3::ConfigSource& cds_config,
-                   const xds::core::v3::ResourceLocator* cds_resources_locator, ClusterManager& cm,
-                   Stats::Scope& scope, ProtobufMessage::ValidationVisitor& validation_visitor,
-                   Server::Configuration::ServerFactoryContext& factory_context,
-                   bool support_multi_ads_sources) {
+absl::StatusOr<CdsApiPtr> CdsApiImpl::create(
+    const envoy::config::core::v3::ConfigSource& cds_config,
+    const xds::core::v3::ResourceLocator* cds_resources_locator,
+    const envoy::config::core::v3::ResourceCollection* cds_default_resources, ClusterManager& cm,
+    Stats::Scope& scope, ProtobufMessage::ValidationVisitor& validation_visitor,
+    Server::Configuration::ServerFactoryContext& factory_context, bool support_multi_ads_sources) {
+  if (cds_default_resources != nullptr) {
+    const absl::Status validation_status = validateDefaultResources(
+        cds_config, cds_resources_locator, *cds_default_resources, factory_context);
+    if (!validation_status.ok()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("cds: invalid cds_default_resources: ", validation_status.message()));
+    }
+  }
   absl::Status creation_status = absl::OkStatus();
-  auto ret =
-      CdsApiPtr{new CdsApiImpl(cds_config, cds_resources_locator, cm, scope, validation_visitor,
-                               factory_context, support_multi_ads_sources, creation_status)};
+  auto ret = CdsApiPtr{new CdsApiImpl(cds_config, cds_resources_locator, cds_default_resources, cm,
+                                      scope, validation_visitor, factory_context,
+                                      support_multi_ads_sources, creation_status)};
   RETURN_IF_NOT_OK(creation_status);
   return ret;
 }
 
+absl::Status CdsApiImpl::validateDefaultResources(
+    const envoy::config::core::v3::ConfigSource& cds_config,
+    const xds::core::v3::ResourceLocator* cds_resources_locator,
+    const envoy::config::core::v3::ResourceCollection& cds_default_resources,
+    Server::Configuration::ServerFactoryContext& factory_context) {
+  if (cds_resources_locator != nullptr) {
+    return absl::InvalidArgumentError("cds_resources_locator must not be set.");
+  }
+  // Currently cds_default_resources only supports Delta xDS (either DELTA_GRPC directly or ADS
+  // backed by DELTA_GRPC), matching VHDS.
+  const bool is_ads = cds_config.config_source_specifier_case() ==
+                      envoy::config::core::v3::ConfigSource::ConfigSourceSpecifierCase::kAds;
+  const bool is_delta_grpc = cds_config.has_api_config_source() &&
+                             cds_config.api_config_source().api_type() ==
+                                 envoy::config::core::v3::ApiConfigSource::DELTA_GRPC;
+  if (!is_ads && !is_delta_grpc) {
+    return absl::InvalidArgumentError(
+        "only 'DELTA_GRPC' or 'ADS' (using Delta xDS) is supported as cds_config.");
+  }
+  if (is_ads) {
+    const auto& bootstrap = factory_context.bootstrap();
+    if (!bootstrap.has_dynamic_resources() || !bootstrap.dynamic_resources().has_ads_config()) {
+      return absl::InvalidArgumentError(
+          "ADS cds_config specified but no ads_config is configured in bootstrap.");
+    }
+    if (bootstrap.dynamic_resources().ads_config().api_type() !=
+        envoy::config::core::v3::ApiConfigSource::DELTA_GRPC) {
+      return absl::InvalidArgumentError(
+          "ADS must use DELTA_GRPC api_type when cds_default_resources is set.");
+    }
+  }
+  RETURN_IF_NOT_OK(Config::Utility::validateResourceCollection(cds_default_resources));
+  for (const std::string& name : Config::Utility::resourceCollectionNames(cds_default_resources)) {
+    if (Config::XdsResourceIdentifier::hasXdsTpScheme(name)) {
+      return absl::InvalidArgumentError(
+          fmt::format("xdstp:// resource name '{}' is not supported yet.", name));
+    }
+  }
+  return absl::OkStatus();
+}
+
 CdsApiImpl::CdsApiImpl(const envoy::config::core::v3::ConfigSource& cds_config,
                        const xds::core::v3::ResourceLocator* cds_resources_locator,
+                       const envoy::config::core::v3::ResourceCollection* cds_default_resources,
                        ClusterManager& cm, Stats::Scope& scope,
                        ProtobufMessage::ValidationVisitor& validation_visitor,
                        Server::Configuration::ServerFactoryContext& factory_context,
@@ -32,7 +85,10 @@ CdsApiImpl::CdsApiImpl(const envoy::config::core::v3::ConfigSource& cds_config,
     : helper_(cm, "cds"), resource_type_helper_(validation_visitor, "name"), cm_(cm),
       scope_(scope.createScope("cluster_manager.cds.")), factory_context_(factory_context),
       stats_({ALL_CDS_STATS(POOL_COUNTER(*scope_), POOL_GAUGE(*scope_))}),
-      support_multi_ads_sources_(support_multi_ads_sources) {
+      support_multi_ads_sources_(support_multi_ads_sources),
+      default_resources_(cds_default_resources != nullptr
+                             ? Config::Utility::resourceCollectionNames(*cds_default_resources)
+                             : absl::flat_hash_set<std::string>{}) {
   const auto resource_name = resource_type_helper_.getResourceName();
   absl::StatusOr<Config::SubscriptionPtr> subscription_or_error;
   if (cds_resources_locator == nullptr) {
