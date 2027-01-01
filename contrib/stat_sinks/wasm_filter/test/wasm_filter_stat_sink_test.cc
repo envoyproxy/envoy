@@ -90,6 +90,14 @@ protected:
     ON_CALL(snapshot_, textReadouts()).WillByDefault(testing::ReturnRef(snapshot_.text_readouts_));
     ON_CALL(snapshot_, hostCounters()).WillByDefault(testing::ReturnRef(snapshot_.host_counters_));
     ON_CALL(snapshot_, hostGauges()).WillByDefault(testing::ReturnRef(snapshot_.host_gauges_));
+
+    // A store's scope holds a reference to each of its stats. Hold one on each mock, so that the
+    // references the enriched metrics take never free them.
+    for (Stats::RefcountInterface* stat :
+         std::vector<Stats::RefcountInterface*>{&counter_a_, &counter_b_, &counter_c_, &gauge_a_,
+                                                &gauge_b_, &histogram_a_, &histogram_b_}) {
+      stat->incRefCount();
+    }
   }
 
   StatsFilterContext makeCtxKeepAll() {
@@ -486,6 +494,78 @@ TEST_F(EnrichedMetricSnapshotTest, SyntheticGaugeMethods) {
   EXPECT_FALSE(mut_sg.decRefCount());
   mut_sg.markUnused();
   mut_sg.iterateTagStatNames([](Stats::StatName, Stats::StatName) { return true; });
+}
+
+// ====================================================================
+// Reference counting tests
+// ====================================================================
+
+// A sink may keep references to the snapshot's metrics after flush() returns, as the dynamic
+// modules stats sink does when a module retains a snapshot. The references must keep the enriched
+// and synthetic metrics, their names and tags, and the stats they wrap alive.
+TEST_F(EnrichedMetricSnapshotTest, ReferencesOutliveSnapshot) {
+  Stats::TagVector global_tags = {{"env", "prod"}};
+  auto ctx = makeCtxKeepAll();
+  ctx.name_overrides.push_back({1, 0, "envoy.upstream_rq_2xx"});
+  ctx.name_overrides.push_back({2, 0, "envoy.membership_total"});
+  ctx.name_overrides.push_back({3, 0, "envoy.upstream_rq_time"});
+  ctx.synthetic_counters.push_back({"syn.count", 77, {}});
+  ctx.synthetic_gauges.push_back({"syn.gauge", 33, {}});
+  std::vector<Stats::CounterSharedPtr> counters;
+  std::vector<Stats::GaugeSharedPtr> gauges;
+  std::vector<Stats::ParentHistogramSharedPtr> histograms;
+  {
+    EnrichedMetricSnapshot enriched(snapshot_, ctx, global_tags, symbol_table_);
+    for (const auto& counter : enriched.counters()) {
+      counters.emplace_back(const_cast<Stats::Counter*>(&counter.counter_.get()));
+    }
+    for (const auto& gauge : enriched.gauges()) {
+      gauges.emplace_back(const_cast<Stats::Gauge*>(&gauge.get()));
+    }
+    for (const auto& histogram : enriched.histograms()) {
+      histograms.emplace_back(const_cast<Stats::ParentHistogram*>(&histogram.get()));
+    }
+  }
+  // The plugin may change the global tags after the flush.
+  global_tags = {{"env", "staging"}};
+
+  ASSERT_EQ(counters.size(), 4);
+  EXPECT_EQ(counters[0]->name(), "envoy.upstream_rq_2xx");
+  EXPECT_EQ(symbol_table_.toString(counters[0]->statName()), "envoy.upstream_rq_2xx");
+  EXPECT_EQ(symbol_table_.toString(counters[0]->tagExtractedStatName()), "envoy.upstream_rq_2xx");
+  EXPECT_EQ(counters[0]->tags().back().value_, "prod");
+  EXPECT_EQ(counters[1]->name(), "upstream_rq_5xx");
+  EXPECT_EQ(counters[3]->name(), "syn.count");
+  EXPECT_EQ(symbol_table_.toString(counters[3]->statName()), "syn.count");
+  EXPECT_EQ(symbol_table_.toString(counters[3]->tagExtractedStatName()), "syn.count");
+  ASSERT_EQ(gauges.size(), 3);
+  EXPECT_EQ(gauges[0]->name(), "envoy.membership_total");
+  EXPECT_EQ(symbol_table_.toString(gauges[0]->statName()), "envoy.membership_total");
+  EXPECT_EQ(symbol_table_.toString(gauges[0]->tagExtractedStatName()), "envoy.membership_total");
+  EXPECT_EQ(gauges[0]->tags().back().value_, "prod");
+  EXPECT_EQ(gauges[1]->name(), "connections_active");
+  EXPECT_EQ(gauges[2]->name(), "syn.gauge");
+  EXPECT_EQ(symbol_table_.toString(gauges[2]->statName()), "syn.gauge");
+  EXPECT_EQ(symbol_table_.toString(gauges[2]->tagExtractedStatName()), "syn.gauge");
+  EXPECT_EQ(gauges[2]->tags().back().value_, "prod");
+  ASSERT_EQ(histograms.size(), 2);
+  EXPECT_EQ(histograms[0]->name(), "envoy.upstream_rq_time");
+  EXPECT_EQ(symbol_table_.toString(histograms[0]->statName()), "envoy.upstream_rq_time");
+  EXPECT_EQ(symbol_table_.toString(histograms[0]->tagExtractedStatName()),
+            "envoy.upstream_rq_time");
+  EXPECT_EQ(histograms[0]->tags().back().value_, "prod");
+  EXPECT_EQ(histograms[1]->name(), "downstream_rq_time");
+
+  // Each enriched metric holds a reference to the stat it wraps, alongside the fixture's.
+  EXPECT_EQ(counter_a_.use_count(), 2);
+  EXPECT_EQ(gauge_a_.use_count(), 2);
+  EXPECT_EQ(histogram_a_.use_count(), 2);
+  counters.clear();
+  gauges.clear();
+  histograms.clear();
+  EXPECT_EQ(counter_a_.use_count(), 1);
+  EXPECT_EQ(gauge_a_.use_count(), 1);
+  EXPECT_EQ(histogram_a_.use_count(), 1);
 }
 
 // ====================================================================

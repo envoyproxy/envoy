@@ -88,8 +88,9 @@ StatsFilterContext* getActiveContext();
 void setActiveContext(StatsFilterContext* ctx);
 
 // Global tags set once by the WASM plugin at startup via
-// stats_filter_set_global_tags. Stored in the sink and shared by reference
-// with all enriched metric wrappers.
+// stats_filter_set_global_tags. Stored in the sink and shared by reference with
+// all enriched metric wrappers, which store an immutable per-flush copy.
+//
 // Thread-local accessor for the global tags (set by stats_filter_set_global_tags).
 Stats::TagVector* getGlobalTags();
 void setGlobalTags(Stats::TagVector* tags);
@@ -137,17 +138,11 @@ private:
   Stats::MetricSnapshot& original_;
   Stats::SymbolTable& symbol_table_;
 
-  // Wrapper objects must outlive the snapshot. Stored here.
-  std::vector<EnrichedCounter> counter_wrappers_;
-  std::vector<EnrichedGauge> gauge_wrappers_;
-  std::vector<EnrichedHistogram> histogram_wrappers_;
-  std::vector<SyntheticCounter> synthetic_counter_objs_;
-  std::vector<SyntheticGauge> synthetic_gauge_objs_;
-
-  // Per-metric name overrides indexed by (type, original_index).
-  std::vector<std::string> counter_name_overrides_;
-  std::vector<std::string> gauge_name_overrides_;
-  std::vector<std::string> histogram_name_overrides_;
+  // The enriched and synthetic metrics. They are reference counted, so an inner sink can keep
+  // references to them after its flush returns.
+  std::vector<Stats::CounterSharedPtr> counter_wrappers_;
+  std::vector<Stats::GaugeSharedPtr> gauge_wrappers_;
+  std::vector<Stats::ParentHistogramSharedPtr> histogram_wrappers_;
 
   // Output vectors returned by accessors.
   std::vector<CounterSnapshot> enriched_counters_;

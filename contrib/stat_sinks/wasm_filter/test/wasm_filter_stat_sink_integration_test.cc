@@ -69,6 +69,12 @@ public:
     ON_CALL(snapshot_, textReadouts()).WillByDefault(testing::ReturnRef(snapshot_.text_readouts_));
     ON_CALL(snapshot_, hostCounters()).WillByDefault(testing::ReturnRef(snapshot_.host_counters_));
     ON_CALL(snapshot_, hostGauges()).WillByDefault(testing::ReturnRef(snapshot_.host_gauges_));
+
+    // A store's scope holds a reference to each of its stats. Hold one on each mock, so that the
+    // references the enriched metrics take never free them.
+    kept_counter_.incRefCount();
+    excluded_counter_.incRefCount();
+    gauge_.incRefCount();
   }
 
   NiceMock<Stats::MockCounter> kept_counter_;
