@@ -279,6 +279,14 @@ public:
   virtual OptRef<const Http11ProxyInfo> http11ProxyInfo() const PURE;
 
   /**
+   * @return the address of the upstream peer when it is not the host's address, for example a
+   *         health check address or the address of one Happy Eyeballs attempt. Transport sockets
+   *         that keep per-peer state, such as a TLS session cache, use it in place of the host's
+   *         address. nullptr means that the peer is the host's address.
+   */
+  virtual Network::Address::InstanceConstSharedPtr peerAddressOverride() const { return nullptr; }
+
+  /**
    * @return filter state objects from the downstream request or connection
    * that are marked as shared with the upstream connection.
    */

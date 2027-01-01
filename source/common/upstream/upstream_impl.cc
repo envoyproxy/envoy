@@ -893,6 +893,8 @@ Host::CreateConnectionData HostImplBase::createConnection(
         address, options, makeOptRefFromPtr(transport_socket_options.get()));
     ENVOY_LOG(debug, "Connecting to configured HTTP/1.1 proxy at {}",
               proxy_address.value()->asString());
+    // The proxy tunnels to a target built from the host or the request, never to `address`, so
+    // the transport socket's peer stays the host's address rather than `address` or the proxy.
     connection = dispatcher.createClientConnection(
         proxy_address.value(), upstream_local_address.address_,
         socket_factory.createTransportSocket(connection_transport_socket_options, host),
@@ -905,9 +907,14 @@ Host::CreateConnectionData HostImplBase::createConnection(
   } else {
     auto upstream_local_address = source_address_selector->getUpstreamLocalAddress(
         address, options, makeOptRefFromPtr(transport_socket_options.get()));
+    // Health check and ORCA connections can dial an address other than the host's, and per-peer
+    // transport socket state must be kept for the address that is dialed.
     connection = dispatcher.createClientConnection(
         address, upstream_local_address.address_,
-        socket_factory.createTransportSocket(transport_socket_options, host),
+        socket_factory.createTransportSocket(
+            Network::TransportSocketOptionsUtility::withPeerAddress(
+                transport_socket_options, address, host != nullptr ? host->address() : nullptr),
+            host),
         upstream_local_address.socket_options_, transport_socket_options);
   }
 
