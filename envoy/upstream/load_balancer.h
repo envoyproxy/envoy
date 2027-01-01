@@ -261,6 +261,9 @@ public:
   virtual std::optional<SelectedPoolAndConnection>
   selectExistingConnection(LoadBalancerContext* context, const Host& host,
                            std::vector<uint8_t>& hash_key) PURE;
+
+  // Snapshot of extra hosts to drain. Drain callbacks may modify worker-local state.
+  virtual HostVector hostsOutsidePrioritySetForDrain() const { return {}; }
 };
 
 using LoadBalancerPtr = std::unique_ptr<LoadBalancer>;

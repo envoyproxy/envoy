@@ -74,7 +74,10 @@ public:
       cleanup_timer_ = new Event::MockTimer(&server_context_.dispatcher_);
       EXPECT_CALL(*cleanup_timer_, enableTimer(_, _));
     }
-    setup(parseClusterFromV3Yaml(yaml));
+    auto config = parseClusterFromV3Yaml(yaml);
+    // Exercise central host tracking, which is required for per-endpoint stats.
+    config.mutable_track_cluster_stats()->set_per_endpoint_stats(true);
+    setup(config);
   }
 
   void setup(const envoy::config::cluster::v3::Cluster& cluster_config) {
@@ -102,7 +105,9 @@ public:
   void TearDown() override {
     if (init_complete_) {
       EXPECT_CALL(server_context_.dispatcher_, post(_));
-      EXPECT_CALL(*cleanup_timer_, disableTimer());
+      if (cleanup_timer_ != nullptr) {
+        EXPECT_CALL(*cleanup_timer_, disableTimer());
+      }
     }
   }
 
@@ -113,7 +118,7 @@ public:
   OriginalDstClusterHandleSharedPtr handle_;
   ReadyWatcher membership_updated_;
   ReadyWatcher initialized_;
-  Event::MockTimer* cleanup_timer_;
+  Event::MockTimer* cleanup_timer_{nullptr};
   Common::CallbackHandlePtr priority_update_cb_;
   bool init_complete_{false};
 };
@@ -230,6 +235,61 @@ TEST_F(OriginalDstClusterTest, NoContext) {
     HostConstSharedPtr host = lb.chooseHost(&lb_context).host;
     EXPECT_EQ(host, nullptr);
   }
+}
+
+TEST_F(OriginalDstClusterTest, WorkerHostsReuseAndExpireLocally) {
+  EXPECT_CALL(initialized_, ready());
+  setup(parseClusterFromV3Yaml(R"EOF(
+    name: name
+    connect_timeout: 1s
+    type: ORIGINAL_DST
+    lb_policy: CLUSTER_PROVIDED
+    original_dst_lb_config:
+      metadata_key:
+        key: envoy.filters.http.ext_authz
+        path:
+        - key: routing
+        - key: destination
+  )EOF"));
+
+  auto* timer = new NiceMock<Event::MockTimer>(&server_context_.thread_local_.dispatcher_);
+  OriginalDstCluster::LoadBalancer lb(handle_, cluster_->prioritySet());
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  TestLoadBalancerContext context(nullptr, &stream_info);
+  const auto choose = [&](const std::string& address) {
+    auto& authz =
+        (*stream_info.dynamicMetadata().mutable_filter_metadata())["envoy.filters.http.ext_authz"];
+    TestUtility::loadFromYaml("routing: {destination: " + address + "}", authz);
+    return lb.chooseHost(&context).host;
+  };
+
+  EXPECT_CALL(server_context_.dispatcher_, post(_)).Times(0);
+  EXPECT_CALL(membership_updated_, ready()).Times(0);
+  const auto host = choose("192.0.2.1:8080");
+  const auto other_port = choose("192.0.2.1:8081");
+  ASSERT_NE(host, nullptr);
+  ASSERT_NE(other_port, nullptr);
+  EXPECT_EQ(host->address()->asString(), "192.0.2.1:8080");
+  EXPECT_EQ(other_port->address()->asString(), "192.0.2.1:8081");
+  EXPECT_THAT(lb.hostsOutsidePrioritySetForDrain(),
+              testing::UnorderedElementsAre(host, other_port));
+
+  // Only the destination selected again survives the next idle sweep.
+  timer->invokeCallback();
+  EXPECT_EQ(choose("192.0.2.1:8080"), host);
+  timer->invokeCallback();
+  EXPECT_THAT(lb.hostsOutsidePrioritySetForDrain(), testing::ElementsAre(host));
+
+  auto pool_handle = host->acquireHandle();
+  timer->invokeCallback();
+  EXPECT_THAT(lb.hostsOutsidePrioritySetForDrain(), testing::ElementsAre(host));
+  pool_handle.reset();
+  timer->invokeCallback();
+  EXPECT_TRUE(lb.hostsOutsidePrioritySetForDrain().empty());
+  EXPECT_FALSE(timer->enabled());
+
+  EXPECT_NE(choose("192.0.2.1:8080"), host);
+  EXPECT_TRUE(timer->enabled());
 }
 
 TEST_F(OriginalDstClusterTest, AddressCollision) {

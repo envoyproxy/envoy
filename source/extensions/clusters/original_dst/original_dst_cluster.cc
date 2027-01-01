@@ -3,8 +3,10 @@
 #include <chrono>
 #include <list>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/cluster/v3/cluster.pb.h"
 #include "envoy/config/core/v3/base.pb.h"
 #include "envoy/config/core/v3/health_check.pb.h"
@@ -22,11 +24,44 @@
 namespace Envoy {
 namespace Upstream {
 
+namespace {
+
+// Worker-local hosts are invisible to consumers of the cluster's priority set.
+bool requiresHostPublication(const envoy::config::cluster::v3::Cluster& config,
+                             const envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+  const bool monitors_hosts = !config.health_checks().empty() || config.has_outlier_detection();
+  const bool reports_host_stats = config.track_cluster_stats().per_endpoint_stats() ||
+                                  bootstrap.cluster_manager().has_load_stats_config();
+  return monitors_hosts || reports_host_stats ||
+         config.common_lb_config().close_connections_on_host_set_change();
+}
+
+} // namespace
+
 OriginalDstClusterHandle::~OriginalDstClusterHandle() {
   std::shared_ptr<OriginalDstCluster> cluster = std::move(cluster_);
   cluster_.reset();
   Event::Dispatcher& dispatcher = cluster->dispatcher_;
   dispatcher.post([cluster = std::move(cluster)]() mutable { cluster.reset(); });
+}
+
+void OriginalDstCluster::LoadBalancer::sweepWorkerHosts() {
+  absl::erase_if(worker_hosts_, [](auto& entry) {
+    auto& [host, touched] = entry.second;
+    return !std::exchange(touched, false) && !host->used();
+  });
+  if (!worker_hosts_.empty()) {
+    worker_cleanup_timer_->enableTimer(parent_->cluster_->cleanup_interval_ms_);
+  }
+}
+
+HostVector OriginalDstCluster::LoadBalancer::hostsOutsidePrioritySetForDrain() const {
+  HostVector hosts;
+  hosts.reserve(worker_hosts_.size());
+  for (const auto& entry : worker_hosts_) {
+    hosts.push_back(entry.second.host);
+  }
+  return hosts;
 }
 
 HostSelectionResponse OriginalDstCluster::LoadBalancer::chooseHost(LoadBalancerContext* context) {
@@ -59,8 +94,13 @@ HostSelectionResponse OriginalDstCluster::LoadBalancer::chooseHost(LoadBalancerC
     if (dst_host) {
       const Network::Address::Instance& dst_addr = *dst_host.get();
       // Check if a host with the destination address is already in the host set.
-      auto it = host_map_->find(dst_addr.asString());
-      if (it != host_map_->end()) {
+      const auto& key = dst_addr.asString();
+      if (!host_map_) {
+        if (auto it = worker_hosts_.find(key); it != worker_hosts_.end()) {
+          it->second.touched = true;
+          return {it->second.host};
+        }
+      } else if (auto it = host_map_->find(key); it != host_map_->end()) {
         HostConstSharedPtr host = it->second->host_;
         ENVOY_LOG(trace, "Using existing host {} {}.", *host, host->address()->asString());
         it->second->used_ = true;
@@ -75,12 +115,20 @@ HostSelectionResponse OriginalDstCluster::LoadBalancer::chooseHost(LoadBalancerC
         auto info = parent_->cluster_->info();
         HostSharedPtr host(std::shared_ptr<HostImpl>(THROW_OR_RETURN_VALUE(
             HostImpl::create(
-                info, info->name() + dst_addr.asString(), std::move(host_ip_port), nullptr, nullptr,
-                1, std::make_shared<envoy::config::core::v3::Locality>(),
+                info, info->name() + key, std::move(host_ip_port), nullptr, nullptr, 1,
+                std::make_shared<envoy::config::core::v3::Locality>(),
                 envoy::config::endpoint::v3::Endpoint::HealthCheckConfig().default_instance(), 0,
                 envoy::config::core::v3::UNKNOWN),
             std::unique_ptr<HostImpl>)));
         ENVOY_LOG(debug, "Created host {} {}.", *host, host->address()->asString());
+
+        if (!host_map_) {
+          worker_hosts_.emplace(key, WorkerHost{host});
+          if (worker_hosts_.size() == 1) {
+            worker_cleanup_timer_->enableTimer(parent_->cluster_->cleanup_interval_ms_);
+          }
+          return {host};
+        }
 
         // Tell the cluster about the new host
         // lambda cannot capture a member by value.
@@ -196,10 +244,9 @@ OriginalDstCluster::OriginalDstCluster(
     ClusterFactoryContext& context, absl::Status& creation_status)
     : ClusterImplBase(config, context, creation_status),
       dispatcher_(context.serverFactoryContext().mainThreadDispatcher()),
+      thread_local_(context.serverFactoryContext().threadLocal()),
       cleanup_interval_ms_(
-          std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(config, cleanup_interval, 5000))),
-      cleanup_timer_(dispatcher_.createTimer([this]() -> void { cleanup(); })),
-      host_map_(std::make_shared<HostMultiMap>()) {
+          std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(config, cleanup_interval, 5000))) {
   if (original_dst_config.use_http_header()) {
     http_header_name_ = original_dst_config.http_header_name().empty()
                             ? Http::Headers::get().EnvoyOriginalDstHost
@@ -211,7 +258,12 @@ OriginalDstCluster::OriginalDstCluster(
   if (original_dst_config.has_upstream_port_override()) {
     port_override_ = original_dst_config.upstream_port_override().value();
   }
-  cleanup_timer_->enableTimer(cleanup_interval_ms_);
+
+  if (requiresHostPublication(config, context.serverFactoryContext().bootstrap())) {
+    host_map_ = std::make_shared<HostMultiMap>();
+    cleanup_timer_ = dispatcher_.createTimer([this] { cleanup(); });
+    cleanup_timer_->enableTimer(cleanup_interval_ms_);
+  }
 }
 
 void OriginalDstCluster::addHost(HostSharedPtr& host) {
