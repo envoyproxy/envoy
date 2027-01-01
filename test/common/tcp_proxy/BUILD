@@ -123,6 +123,7 @@ envoy_cc_test(
     },
     deps = [
         "//source/common/formatter:formatter_extension_lib",
+        "//source/common/router:router_lib",
         "//source/common/stream_info:filter_state_lib",
         "//source/common/stream_info:internal_connection_tunnel_state_lib",
         "//source/common/tcp_proxy",
