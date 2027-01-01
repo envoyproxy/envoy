@@ -41,6 +41,12 @@ public:
   }
 
   /**
+   * @return whether the pool has no connections and no pending streams, as
+   * Envoy::ConnectionPool::Instance::isIdle() reports.
+   */
+  bool isIdle() const { return pool_->isIdle(); }
+
+  /**
    * See documentation of Envoy::ConnectionPool::Instance.
    */
   void addIdleCallback(ConnectionPool::Instance::IdleCb cb) { pool_->addIdleCallback(cb); };
