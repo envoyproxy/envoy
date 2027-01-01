@@ -205,6 +205,7 @@ envoy_cc_library(
         "//envoy/event:timer_interface",
         "//source/common/common:scope_tracker",
         "//source/common/common:utility_lib",
+        "//source/common/runtime:runtime_features_lib",
     ],
 )
 

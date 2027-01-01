@@ -68,6 +68,8 @@ private:
   void internalEnableTimer(const timeval& tv, const ScopeTrackedObject* scope);
   TimerCb cb_;
   Dispatcher& dispatcher_;
+  // envoy.reloadable_features.timer_refresh_cached_time, read when the timer is created.
+  const bool refresh_cached_time_;
   // This has to be atomic for alarms which are handled out of thread, for
   // example if the DispatcherImpl::post is called by two threads, they race to
   // both set this to null.

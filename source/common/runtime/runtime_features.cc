@@ -312,6 +312,9 @@ RUNTIME_GUARD(envoy_reloadable_features_tap_honor_tap_enabled);
 RUNTIME_GUARD(envoy_reloadable_features_tcp_tunnel_allow_upstream_half_close);
 RUNTIME_GUARD(envoy_reloadable_features_tcp_upstream_no_error_reset_after_end_stream);
 RUNTIME_GUARD(envoy_reloadable_features_test_feature_true);
+// When enabled, a timer with a non-zero duration counts it from the time the timer is enabled, not
+// from the time libevent cached when the event loop woke up.
+RUNTIME_GUARD(envoy_reloadable_features_timer_refresh_cached_time);
 RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_stats_scope);
 RUNTIME_GUARD(envoy_reloadable_features_tls_distinct_unnamed_certificate_names);
 RUNTIME_GUARD(envoy_reloadable_features_tls_ecdsa_selection_check_supported_versions);
