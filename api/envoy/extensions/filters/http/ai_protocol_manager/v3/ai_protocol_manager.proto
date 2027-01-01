@@ -61,15 +61,20 @@ message AiProtocolManager {
   config.core.v3.TypedExtensionConfig external_buffer_config = 4;
 }
 
-// Request-side processing configuration. The filter only holds unframed HTTP
-// JSON requests (``application/json`` or a ``+json`` suffix, excluding gRPC,
-// gRPC-Web, Connect streaming, upgrades, and CONNECT); non-JSON, full-duplex,
-// and tunnel requests pass through untouched on every route. Because AI filters
-// (including :ref:`schema validation
+// Request-side processing configuration. The filter only holds unencoded,
+// unframed HTTP JSON requests (``application/json`` or a ``+json`` suffix,
+// excluding gRPC, gRPC-Web, Connect streaming, ``application/stream+json``,
+// upgrades, CONNECT, and non-identity ``Content-Encoding``); non-JSON,
+// compressed, full-duplex, and tunnel requests pass through untouched on every
+// route. To inspect compressed JSON requests, place Envoy's (downstream-only)
+// decompressor filter ahead of this filter on the downstream decode path.
+// Because AI filters (including :ref:`schema validation
 // <envoy_v3_api_msg_extensions.http.ai_filters.schema_validation.v3.SchemaValidation>`)
-// only run on unframed JSON requests, deployments relying on them for
-// fail-closed enforcement must enforce ``Content-Type`` at the route or
-// upstream. A route whose :ref:`per-route request declaration
+// only run on unencoded, unframed JSON requests, deployments relying on them
+// for fail-closed enforcement must enforce ``Content-Type`` and
+// ``Content-Encoding`` (or decompress and reject any remaining non-identity
+// ``Content-Encoding``) at the route, filter chain, or upstream.
+// A route whose :ref:`per-route request declaration
 // <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManagerPerRoute.request>`
 // names a wire API parses JSON payloads strictly: a body that is not
 // well-formed JSON is rejected with a 400 rather than forwarded for the
@@ -102,12 +107,13 @@ message RequestHandling {
   // with no API declared, and one of them may reject the request. The response runs them only
   // if one of them detected the request's API and at least one filter handles responses.
   //
-  // As on all routes, only unframed HTTP JSON requests are held: the request
-  // must carry an unframed JSON content type (``application/json`` or a
-  // ``+json`` suffix, excluding gRPC, gRPC-Web, and Connect streaming) and must
-  // not be an upgrade or a CONNECT. Holding a full-duplex request would stall
-  // it, since the client may not finish the request until it sees a response
-  // the held upstream cannot produce.
+  // As on all routes, only unencoded, unframed HTTP JSON requests are held: the
+  // request must carry an unframed JSON content type (``application/json`` or a
+  // ``+json`` suffix, excluding gRPC, gRPC-Web, Connect streaming, and
+  // ``application/stream+json``), identity ``Content-Encoding``, and must not
+  // be an upgrade or a CONNECT. Holding a full-duplex request would stall it,
+  // since the client may not finish the request until it sees a response the
+  // held upstream cannot produce.
   bool parse_unconfigured_routes = 1;
 
   // Request-path parsing limits. Defaults apply when unset.
@@ -265,13 +271,14 @@ message TokenUsageExtractionLimits {
 // <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.TokenUsageExtraction.default_llm_protocol>`,
 // then auto-detection.
 message AiProtocolManagerPerRoute {
-  // Request-side route configuration. Its presence opts the route's unframed
-  // HTTP JSON payloads into request inspection (when :ref:`request_handling
+  // Request-side route configuration. Its presence opts the route's unencoded,
+  // unframed HTTP JSON payloads into request inspection (when
+  // :ref:`request_handling
   // <envoy_v3_api_field_extensions.filters.http.ai_protocol_manager.v3.AiProtocolManager.request_handling>`
   // is enabled): strictly when ``llm_protocol`` (or the
   // ``envoy.ai.llm_protocol.request`` filter state) names a wire API, and
-  // best-effort otherwise. Non-JSON, full-duplex, and tunnel requests pass
-  // through untouched.
+  // best-effort otherwise. Non-JSON, compressed, full-duplex, and tunnel
+  // requests pass through untouched.
   RequestPerRoute request = 1;
 
   // Optional response-side route configuration. When absent, response
