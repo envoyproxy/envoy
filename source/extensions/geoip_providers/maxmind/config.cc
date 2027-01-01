@@ -96,20 +96,22 @@ private:
     }
 
     DbFileProviders db_file_providers;
-    db_file_providers.city_db_ =
-        getDbFileProvider(GeoDbType::City, proto_config.city_db_path(), context);
-    db_file_providers.isp_db_ =
-        getDbFileProvider(GeoDbType::Isp, proto_config.isp_db_path(), context);
-    db_file_providers.anon_db_ =
-        getDbFileProvider(GeoDbType::Anon, proto_config.anon_db_path(), context);
-    db_file_providers.asn_db_ =
-        getDbFileProvider(GeoDbType::Asn, proto_config.asn_db_path(), context);
-    db_file_providers.country_db_ =
-        getDbFileProvider(GeoDbType::Country, proto_config.country_db_path(), context);
+    const bool allow_missing_database = proto_config.allow_missing_database();
+    db_file_providers.city_db_ = getDbFileProvider(GeoDbType::City, proto_config.city_db_path(),
+                                                   allow_missing_database, context);
+    db_file_providers.isp_db_ = getDbFileProvider(GeoDbType::Isp, proto_config.isp_db_path(),
+                                                  allow_missing_database, context);
+    db_file_providers.anon_db_ = getDbFileProvider(GeoDbType::Anon, proto_config.anon_db_path(),
+                                                   allow_missing_database, context);
+    db_file_providers.asn_db_ = getDbFileProvider(GeoDbType::Asn, proto_config.asn_db_path(),
+                                                  allow_missing_database, context);
+    db_file_providers.country_db_ = getDbFileProvider(
+        GeoDbType::Country, proto_config.country_db_path(), allow_missing_database, context);
     return db_file_providers;
   }
 
   DbFileProviderSharedPtr getDbFileProvider(GeoDbType db_type, const std::string& db_path,
+                                            bool allow_missing_database,
                                             Server::Configuration::ServerFactoryContext& context) {
     if (db_path.empty()) {
       return nullptr;
@@ -119,6 +121,10 @@ private:
     if (it != db_file_providers_.end()) {
       DbFileProviderSharedPtr db_file_provider = it->second.lock();
       if (db_file_provider != nullptr) {
+        if (!allow_missing_database && db_file_provider->db() == nullptr) {
+          throwEnvoyExceptionOrPanic(absl::StrCat("Unable to open Maxmind database file ", db_path,
+                                                  ": configured database has not loaded"));
+        }
         return db_file_provider;
       }
     }
@@ -126,8 +132,9 @@ private:
     // away, so drop the expired entries before adding another one.
     absl::erase_if(db_file_providers_, [](const auto& entry) { return entry.second.expired(); });
 
-    DbFileProviderSharedPtr db_file_provider = std::make_shared<DbFileProvider>(
-        context.mainThreadDispatcher(), db_file_stats_scope_, db_type, db_path);
+    DbFileProviderSharedPtr db_file_provider =
+        std::make_shared<DbFileProvider>(context.mainThreadDispatcher(), db_file_stats_scope_,
+                                         db_type, db_path, allow_missing_database);
     db_file_providers_[key] = db_file_provider;
     return db_file_provider;
   }
