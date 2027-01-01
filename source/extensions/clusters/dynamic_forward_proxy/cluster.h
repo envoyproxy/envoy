@@ -241,6 +241,9 @@ private:
       const std::string& host,
       const Common::DynamicForwardProxy::DnsHostInfoSharedPtr& host_info) const;
 
+  // Adds a host, replaces it, or updates its address in place. An in-place change of a published
+  // host onto an address whose holder in the cross priority host map has a queued removal publishes
+  // the queued host updates at once.
   absl::Status
   addOrUpdateHost(absl::string_view host,
                   const Extensions::Common::DynamicForwardProxy::DnsHostInfoSharedPtr& host_info,
@@ -254,6 +257,8 @@ private:
   // instead of once per DNS result (dfp_cluster_coalesce_host_updates). Never true with outlier
   // detection or health checking. Creates the flush callback on first use.
   bool coalesceHostUpdates();
+  // True if the host that holds the address in the cross priority host map has a queued removal.
+  bool queuedRemovalHoldsAddress(absl::string_view address) const;
   void queueHostUpdate(const Upstream::HostVector& hosts_added,
                        const Upstream::HostVector& hosts_removed);
   void flushHostUpdates() ABSL_LOCKS_EXCLUDED(host_map_lock_);
@@ -281,7 +286,7 @@ private:
   // Main thread only. Created lazily by coalesceHostUpdates().
   Event::SchedulableCallbackPtr host_update_flush_;
   absl::flat_hash_set<Upstream::HostSharedPtr> pending_hosts_added_;
-  Upstream::HostVector pending_hosts_removed_;
+  absl::flat_hash_set<Upstream::HostSharedPtr> pending_hosts_removed_;
 
   mutable absl::Mutex cluster_map_lock_;
   ClusterInfoMap cluster_map_ ABSL_GUARDED_BY(cluster_map_lock_);
