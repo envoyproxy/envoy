@@ -26,13 +26,31 @@ public:
     setUpstreamCount(3);
   }
 
-  void initializeConfig(bool legacy_api = false) {
+  void initializeConfig(bool legacy_api = false, bool worker_local_cache = false) {
+    if (worker_local_cache) {
+      // The cluster has no endpoints to assign the fake upstream ports to.
+      config_helper_.skipPortUsageValidation();
+    }
     config_helper_.addConfigModifier(
-        [legacy_api](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+        [legacy_api, worker_local_cache](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
           auto* cluster_0 = bootstrap.mutable_static_resources()->mutable_clusters()->Mutable(0);
           ASSERT(cluster_0->name() == "cluster_0");
 
-          std::string cluster_yaml = R"EOF(
+          std::string cluster_yaml;
+          if (worker_local_cache) {
+            cluster_yaml = R"EOF(
+            name: cluster_0
+            connect_timeout: 1.250s
+            lb_policy: CLUSTER_PROVIDED
+            cluster_type:
+              name: envoy.cluster.original_dst
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.clusters.original_dst.v3.OriginalDstCluster
+                use_http_header: true
+                worker_local_host_cache: {}
+          )EOF";
+          } else {
+            cluster_yaml = R"EOF(
             name: cluster_0
             connect_timeout: 1.250s
             type: ORIGINAL_DST
@@ -40,6 +58,7 @@ public:
             original_dst_lb_config:
               use_http_header: true
           )EOF";
+          }
 
           TestUtility::loadFromYaml(cluster_yaml, *cluster_0);
 
@@ -65,7 +84,7 @@ public:
     HttpIntegrationTest::initialize();
   }
 
-  void runNormalLoadBalancing() {
+  void runNormalLoadBalancing(bool worker_local_cache = false) {
     for (uint64_t i = 0; i < 4; i++) {
       for (size_t upstream_index = 0; upstream_index < fake_upstreams_.size(); upstream_index++) {
         codec_client_ = makeHttpConnection(lookupPort("http"));
@@ -95,6 +114,15 @@ public:
         cleanupUpstreamAndDownstream();
       }
     }
+
+    if (worker_local_cache) {
+      // The workers created the hosts themselves, without host set updates from the main thread.
+      EXPECT_GE(test_server_->counter("cluster.cluster_0.membership_change")->value(), 3);
+      EXPECT_EQ(0, test_server_->counter("cluster_manager.cluster_updated")->value());
+    } else {
+      // Each new host is added to the host set on the main thread.
+      test_server_->waitForCounter("cluster_manager.cluster_updated", testing::Ge(3));
+    }
   }
 };
 
@@ -114,6 +142,16 @@ TEST_P(ClusterProvidedIntegrationTest, NormalLoadBalancing) {
 TEST_P(ClusterProvidedIntegrationTest, NormalLoadBalancingWithLegacyAPI) {
   initializeConfig(true);
   runNormalLoadBalancing();
+}
+
+TEST_P(ClusterProvidedIntegrationTest, NormalLoadBalancingWorkerLocalCache) {
+  initializeConfig(/*legacy_api=*/false, /*worker_local_cache=*/true);
+  runNormalLoadBalancing(/*worker_local_cache=*/true);
+}
+
+TEST_P(ClusterProvidedIntegrationTest, NormalLoadBalancingWithLegacyAPIWorkerLocalCache) {
+  initializeConfig(/*legacy_api=*/true, /*worker_local_cache=*/true);
+  runNormalLoadBalancing(/*worker_local_cache=*/true);
 }
 
 } // namespace

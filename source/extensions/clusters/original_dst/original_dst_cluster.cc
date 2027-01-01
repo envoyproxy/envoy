@@ -1,5 +1,6 @@
 #include "source/extensions/clusters/original_dst/original_dst_cluster.h"
 
+#include <algorithm>
 #include <chrono>
 #include <list>
 #include <string>
@@ -19,6 +20,8 @@
 #include "source/common/protobuf/utility.h"
 #include "source/common/runtime/runtime_features.h"
 
+#include "absl/base/optimization.h"
+
 namespace Envoy {
 namespace Upstream {
 
@@ -27,6 +30,180 @@ OriginalDstClusterHandle::~OriginalDstClusterHandle() {
   cluster_.reset();
   Event::Dispatcher& dispatcher = cluster->dispatcher_;
   dispatcher.post([cluster = std::move(cluster)]() mutable { cluster.reset(); });
+}
+
+OriginalDstCluster::WorkerLocalLoadBalancer::WorkerLocalLoadBalancer(
+    const OriginalDstClusterHandleSharedPtr& parent)
+    : parent_(parent), cluster_info_(parent->cluster_->info()),
+      default_socket_factory_(parent->cluster_->defaultSocketFactory()),
+      default_socket_match_stats_(parent->cluster_->defaultSocketMatchStats()),
+      http_header_name_(parent->cluster_->httpHeaderName()),
+      metadata_key_(parent->cluster_->metadataKey()),
+      port_override_(parent->cluster_->portOverride()),
+      cleanup_interval_ms_(parent->cluster_->cleanupIntervalMs()) {
+  if (Event::Dispatcher* worker_dispatcher = parent_->cluster_->workerDispatcher();
+      worker_dispatcher != nullptr) {
+    sweep_timer_ = worker_dispatcher->createTimer([this]() { onSweepTimer(); });
+    if (sweep_timer_ != nullptr) {
+      scheduleSweepTimer();
+    }
+  }
+}
+
+OriginalDstCluster::WorkerLocalLoadBalancer::~WorkerLocalLoadBalancer() {
+  if (sweep_timer_ != nullptr) {
+    sweep_timer_->disableTimer();
+  }
+  if (local_cache_.size() > 0 && cluster_info_ != nullptr) {
+    cluster_info_->endpointStats().membership_total_.sub(local_cache_.size());
+    cluster_info_->endpointStats().membership_healthy_.sub(local_cache_.size());
+  }
+}
+
+size_t OriginalDstCluster::WorkerLocalLoadBalancer::runIncrementalCleanup(size_t budget) {
+  const size_t removed = local_cache_.sweepIdle(budget);
+  if (removed > 0) {
+    cluster_info_->endpointStats().membership_total_.sub(removed);
+    cluster_info_->endpointStats().membership_healthy_.sub(removed);
+    cluster_info_->endpointStats().membership_change_.inc();
+  }
+  return removed;
+}
+
+void OriginalDstCluster::WorkerLocalLoadBalancer::onSweepTimer() {
+  runIncrementalCleanup(sweep_budget_);
+  scheduleSweepTimer();
+}
+
+void OriginalDstCluster::WorkerLocalLoadBalancer::scheduleSweepTimer() {
+  if (sweep_timer_ == nullptr) {
+    return;
+  }
+  // A pass over the table takes about one cleanup interval. Up to kWorkerLocalSweepBudget hosts
+  // are swept in one tick per interval. More hosts are swept in more frequent ticks of
+  // kWorkerLocalSweepBudget hosts each, and once the ticks are kWorkerLocalMinSweepTickMs apart
+  // the number of hosts per tick grows instead.
+  const uint64_t interval_ms = std::max<int64_t>(1, cleanup_interval_ms_.count());
+  const uint64_t max_ticks = std::max<uint64_t>(1, interval_ms / kWorkerLocalMinSweepTickMs);
+  const uint64_t count = local_cache_.size();
+  const uint64_t ticks = std::clamp<uint64_t>(
+      (count + kWorkerLocalSweepBudget - 1) / kWorkerLocalSweepBudget, 1, max_ticks);
+  sweep_budget_ = std::max(kWorkerLocalSweepBudget, (count + ticks - 1) / ticks);
+  sweep_timer_->enableTimer(std::chrono::milliseconds(interval_ms / ticks));
+}
+
+HostSelectionResponse
+OriginalDstCluster::WorkerLocalLoadBalancer::chooseHost(LoadBalancerContext* context) {
+  if (ABSL_PREDICT_FALSE(context == nullptr)) {
+    return logMissingDestination();
+  }
+
+  // Fast path: request stream-info filter state override (zero refcount on hit).
+  if (const auto* req_si = context->requestStreamInfo(); req_si != nullptr) {
+    if (const auto* dst = req_si->filterState().getDataReadOnly<Network::AddressObject>(
+            OriginalDstClusterFilterStateKey);
+        dst != nullptr) {
+      if (auto ip = dst->getIp(); ip.has_value()) {
+        OriginalDstIpPortKey key;
+        if (ABSL_PREDICT_TRUE(OriginalDstIpPortKey::fromAddress(ip.ref(), port_override_, key))) {
+          if (HostSharedPtr cached = local_cache_.lookup(key);
+              ABSL_PREDICT_TRUE(cached != nullptr)) {
+            return {std::move(cached)};
+          }
+          return createAndInsertHost(key, dst->address());
+        }
+        return logInvalidAddress(ip.ref());
+      }
+    }
+  }
+
+  return chooseHostFallback(context);
+}
+
+HostSelectionResponse
+OriginalDstCluster::WorkerLocalLoadBalancer::chooseHostFallback(LoadBalancerContext* context) {
+  const Network::Address::Instance* addr = nullptr;
+  const Network::AddressObject* filter_obj = nullptr;
+  Network::Address::InstanceConstSharedPtr owned_addr;
+
+  const Network::Connection* connection = context->downstreamConnection();
+  if (connection != nullptr) {
+    if (const auto* dst =
+            connection->streamInfo().filterState().getDataReadOnly<Network::AddressObject>(
+                OriginalDstClusterFilterStateKey);
+        dst != nullptr) {
+      if (auto ip = dst->getIp(); ip.has_value()) {
+        addr = &ip.ref();
+        filter_obj = dst;
+      }
+    }
+  }
+
+  if (addr == nullptr) {
+    owned_addr = OriginalDstCluster::metadataOverrideHost(context, metadata_key_, *cluster_info_);
+    addr = owned_addr.get();
+  }
+
+  if (addr == nullptr) {
+    owned_addr =
+        OriginalDstCluster::requestOverrideHost(context, http_header_name_, *cluster_info_);
+    addr = owned_addr.get();
+  }
+
+  bool from_local_address = false;
+  if (addr == nullptr && connection != nullptr &&
+      connection->connectionInfoProvider().localAddressRestored()) {
+    addr = connection->connectionInfoProvider().localAddress().get();
+    from_local_address = (addr != nullptr);
+  }
+
+  if (addr != nullptr) {
+    OriginalDstIpPortKey key;
+    if (OriginalDstIpPortKey::fromAddress(*addr, port_override_, key)) {
+      if (HostSharedPtr cached = local_cache_.lookup(key); cached != nullptr) {
+        return {std::move(cached)};
+      }
+      Network::Address::InstanceConstSharedPtr dst_host;
+      if (filter_obj != nullptr) {
+        dst_host = filter_obj->address();
+      } else if (from_local_address) {
+        dst_host = connection->connectionInfoProvider().localAddress();
+      } else {
+        dst_host = std::move(owned_addr);
+      }
+      return createAndInsertHost(key, std::move(dst_host));
+    }
+    return logInvalidAddress(*addr);
+  }
+
+  return logMissingDestination();
+}
+
+HostSelectionResponse OriginalDstCluster::WorkerLocalLoadBalancer::createAndInsertHost(
+    const OriginalDstIpPortKey& key, Network::Address::InstanceConstSharedPtr dst_host) {
+  HostSharedPtr host = OriginalDstHostImpl::create(cluster_info_, std::move(dst_host),
+                                                   default_socket_factory_, port_override_);
+  if (host != nullptr) {
+    default_socket_match_stats_.total_match_count_.inc();
+    ENVOY_LOG(debug, "Created host {}.", host->address()->asString());
+    local_cache_.insert(key, host);
+    cluster_info_->endpointStats().membership_total_.inc();
+    cluster_info_->endpointStats().membership_healthy_.inc();
+    cluster_info_->endpointStats().membership_change_.inc();
+    return {std::move(host)};
+  }
+  return logMissingDestination();
+}
+
+HostSelectionResponse OriginalDstCluster::WorkerLocalLoadBalancer::logInvalidAddress(
+    const Network::Address::Instance& addr) {
+  ENVOY_LOG(debug, "Failed to create host for {}.", addr.asString());
+  return logMissingDestination();
+}
+
+HostSelectionResponse OriginalDstCluster::WorkerLocalLoadBalancer::logMissingDestination() {
+  ENVOY_LOG(warn, "original_dst_load_balancer: No downstream connection or no original_dst.");
+  return {nullptr};
 }
 
 HostSelectionResponse OriginalDstCluster::LoadBalancer::chooseHost(LoadBalancerContext* context) {
@@ -120,16 +297,17 @@ OriginalDstCluster::LoadBalancer::filterStateOverrideHost(LoadBalancerContext* c
   return nullptr;
 }
 
-Network::Address::InstanceConstSharedPtr
-OriginalDstCluster::LoadBalancer::requestOverrideHost(LoadBalancerContext* context) {
-  if (!http_header_name_.has_value()) {
+Network::Address::InstanceConstSharedPtr OriginalDstCluster::requestOverrideHost(
+    LoadBalancerContext* context, const std::optional<Http::LowerCaseString>& http_header_name,
+    const ClusterInfo& cluster_info) {
+  if (!http_header_name.has_value()) {
     return nullptr;
   }
   const Http::HeaderMap* downstream_headers = context->downstreamHeaders();
   if (!downstream_headers) {
     return nullptr;
   }
-  Http::HeaderMap::GetResult override_header = downstream_headers->get(*http_header_name_);
+  Http::HeaderMap::GetResult override_header = downstream_headers->get(*http_header_name);
   if (override_header.empty()) {
     return nullptr;
   }
@@ -141,7 +319,7 @@ OriginalDstCluster::LoadBalancer::requestOverrideHost(LoadBalancerContext* conte
   if (request_host == nullptr) {
     ENVOY_LOG(debug, "original_dst_load_balancer: invalid override header value. {}",
               request_override_host);
-    parent_->cluster_->info()->trafficStats()->original_dst_host_invalid_.inc();
+    cluster_info.trafficStats()->original_dst_host_invalid_.inc();
     return nullptr;
   }
   ENVOY_LOG(debug, "Using request override host {}.", request_override_host);
@@ -149,8 +327,10 @@ OriginalDstCluster::LoadBalancer::requestOverrideHost(LoadBalancerContext* conte
 }
 
 Network::Address::InstanceConstSharedPtr
-OriginalDstCluster::LoadBalancer::metadataOverrideHost(LoadBalancerContext* context) {
-  if (!metadata_key_.has_value()) {
+OriginalDstCluster::metadataOverrideHost(LoadBalancerContext* context,
+                                         const std::optional<Config::MetadataKey>& metadata_key,
+                                         const ClusterInfo& cluster_info) {
+  if (!metadata_key.has_value()) {
     return nullptr;
   }
   const auto streamInfos = {
@@ -162,7 +342,7 @@ OriginalDstCluster::LoadBalancer::metadataOverrideHost(LoadBalancerContext* cont
       continue;
     }
     const auto& metadata = streamInfo->dynamicMetadata();
-    value = &Config::Metadata::metadataValue(&metadata, metadata_key_.value());
+    value = &Config::Metadata::metadataValue(&metadata, metadata_key.value());
     // Path can refer to a list, in which case we extract the first element.
     if (value->kind_case() == Protobuf::Value::kListValue) {
       const auto& values = value->list_value().values();
@@ -183,11 +363,19 @@ OriginalDstCluster::LoadBalancer::metadataOverrideHost(LoadBalancerContext* cont
   if (metadata_host == nullptr) {
     ENVOY_LOG(debug, "original_dst_load_balancer: invalid override metadata value. {}",
               metadata_override_host);
-    parent_->cluster_->info()->trafficStats()->original_dst_host_invalid_.inc();
+    cluster_info.trafficStats()->original_dst_host_invalid_.inc();
     return nullptr;
   }
   ENVOY_LOG(debug, "Using metadata override host {}.", metadata_override_host);
   return metadata_host;
+}
+
+Event::Dispatcher* OriginalDstCluster::workerDispatcher() const {
+  if (worker_dispatcher_slot_ == nullptr) {
+    return nullptr;
+  }
+  OptRef<WorkerDispatcherSlot> slot = worker_dispatcher_slot_->get();
+  return slot.has_value() ? &slot->dispatcher_ : nullptr;
 }
 
 OriginalDstCluster::OriginalDstCluster(
@@ -198,8 +386,10 @@ OriginalDstCluster::OriginalDstCluster(
       dispatcher_(context.serverFactoryContext().mainThreadDispatcher()),
       cleanup_interval_ms_(
           std::chrono::milliseconds(PROTOBUF_GET_MS_OR_DEFAULT(config, cleanup_interval, 5000))),
-      cleanup_timer_(dispatcher_.createTimer([this]() -> void { cleanup(); })),
       host_map_(std::make_shared<HostMultiMap>()) {
+  if (!creation_status.ok()) {
+    return;
+  }
   if (original_dst_config.use_http_header()) {
     http_header_name_ = original_dst_config.http_header_name().empty()
                             ? Http::Headers::get().EnvoyOriginalDstHost
@@ -211,7 +401,22 @@ OriginalDstCluster::OriginalDstCluster(
   if (original_dst_config.has_upstream_port_override()) {
     port_override_ = original_dst_config.upstream_port_override().value();
   }
-  cleanup_timer_->enableTimer(cleanup_interval_ms_);
+  if (original_dst_config.has_worker_local_host_cache()) {
+    worker_local_host_cache_ = true;
+    const auto match = info_->transportSocketMatcher().resolve(nullptr, nullptr);
+    default_socket_factory_ = &match.factory_;
+    default_socket_match_stats_ = &match.stats_;
+    if (!context.serverFactoryContext().threadLocal().isShutdown()) {
+      worker_dispatcher_slot_ = ThreadLocal::TypedSlot<WorkerDispatcherSlot>::makeUnique(
+          context.serverFactoryContext().threadLocal());
+      worker_dispatcher_slot_->set([](Event::Dispatcher& dispatcher) {
+        return std::make_shared<WorkerDispatcherSlot>(dispatcher);
+      });
+    }
+  } else {
+    cleanup_timer_ = dispatcher_.createTimer([this]() -> void { cleanup(); });
+    cleanup_timer_->enableTimer(cleanup_interval_ms_);
+  }
 }
 
 void OriginalDstCluster::addHost(HostSharedPtr& host) {
@@ -402,6 +607,21 @@ OriginalDstClusterFactory::createClusterWithConfig(
         "ORIGINAL_DST cluster: invalid config http_header_name={} and use_http_header is "
         "false. Set use_http_header to true if http_header_name is desired.",
         proto_config.http_header_name()));
+  }
+  if (proto_config.has_worker_local_host_cache()) {
+    if (!cluster.health_checks().empty()) {
+      return absl::InvalidArgumentError(
+          "ORIGINAL_DST cluster with worker_local_host_cache does not support health_checks");
+    }
+    if (cluster.has_outlier_detection()) {
+      return absl::InvalidArgumentError(
+          "ORIGINAL_DST cluster with worker_local_host_cache does not support outlier_detection");
+    }
+    if (cluster.track_cluster_stats().per_endpoint_stats()) {
+      return absl::InvalidArgumentError(
+          "ORIGINAL_DST cluster with worker_local_host_cache does not support "
+          "track_cluster_stats.per_endpoint_stats");
+    }
   }
 
   absl::Status creation_status = absl::OkStatus();

@@ -47,4 +47,37 @@ message OriginalDstCluster {
   // The dynamic metadata key to override destination address.
   // First the request metadata is considered, then the connection one.
   type.metadata.v3.MetadataKey metadata_key = 4;
+
+  // Configuration for the worker-local host cache mode.
+  //
+  // .. note::
+  //
+  //   Because hosts are kept privately by each worker thread and never published into the
+  //   cluster ``PrioritySet``, the following cluster features are incompatible with
+  //   ``worker_local_host_cache`` and rejected at configuration load time:
+  //
+  //   * ``health_checks`` (active health checking)
+  //   * ``outlier_detection``
+  //   * ``track_cluster_stats.per_endpoint_stats``
+  //
+  //   Additional behavioral differences relative to the default mode:
+  //
+  //   * Hosts are not listed in ``/clusters`` or ``/config_dump`` endpoint dumps, and
+  //     ``PrioritySet`` member/priority callbacks are not invoked.
+  //   * Each worker thread that routes to a destination creates its own host for it. The
+  //     cluster-level ``membership_total`` and ``membership_healthy`` gauges are the sum of the
+  //     per-worker host counts, so a destination used by N workers is counted N times. The
+  //     gauges are not accurate after a CDS update switches an existing cluster between the
+  //     two modes.
+  //   * ``circuit_breakers.thresholds.max_connections_per_host`` is enforced per worker thread
+  //     rather than cluster-wide (cluster-wide ``max_connections`` remains global).
+  //   * As in the default mode, the number of hosts is not bounded. Each worker removes a host
+  //     after it has not been selected for at least one ``cleanup_interval`` and no connection
+  //     pool references it.
+  message WorkerLocalHostCache {
+  }
+
+  // If set, each worker thread keeps its own hosts and removes idle ones itself, instead of
+  // posting new hosts to the main thread and broadcasting ``PrioritySet`` updates to all workers.
+  WorkerLocalHostCache worker_local_host_cache = 5;
 }

@@ -216,6 +216,44 @@ TEST_P(ProxyProtoIntegrationTest, ClusterProvided) {
   testRouterRequestAndResponseWithBody(1024, 512, false, false, &creator);
 }
 
+TEST_P(ProxyProtoIntegrationTest, ClusterProvidedWorkerLocalCache) {
+  // The cluster has no endpoint to assign the fake upstream port to.
+  config_helper_.skipPortUsageValidation();
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) -> void {
+    auto* cluster = bootstrap.mutable_static_resources()->mutable_clusters(0);
+    const std::string cluster_yaml = R"EOF(
+      name: cluster_0
+      connect_timeout: 5s
+      lb_policy: CLUSTER_PROVIDED
+      cluster_type:
+        name: envoy.cluster.original_dst
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.clusters.original_dst.v3.OriginalDstCluster
+          worker_local_host_cache: {}
+    )EOF";
+    TestUtility::loadFromYaml(cluster_yaml, *cluster);
+  });
+
+  ConnectionCreationFunction creator = [&]() -> Network::ClientConnectionPtr {
+    Network::ClientConnectionPtr conn = makeClientConnection(lookupPort("http"));
+    std::string proxyLine = fmt::format(
+        "PROXY {} {} 65535 {}\r\n",
+        GetParam() == Network::Address::IpVersion::v4 ? "TCP4 1.2.3.4" : "TCP6 1:2:3::4",
+        Network::Test::getLoopbackAddressString(GetParam()),
+        fake_upstreams_[0]->localAddress()->ip()->port());
+
+    Buffer::OwnedImpl buf(proxyLine);
+    conn->write(buf, false);
+    return conn;
+  };
+
+  testRouterRequestAndResponseWithBody(1024, 512, false, false, &creator);
+
+  // The worker created the host itself, without a host set update from the main thread.
+  EXPECT_GE(test_server_->counter("cluster.cluster_0.membership_change")->value(), 1);
+  EXPECT_EQ(0, test_server_->counter("cluster_manager.cluster_updated")->value());
+}
+
 ProxyProtoTcpIntegrationTest::ProxyProtoTcpIntegrationTest()
     : BaseIntegrationTest(GetParam(), ConfigHelper::tcpProxyConfig()) {
   config_helper_.addConfigModifier(insertProxyProtocolFilterConfigModifier);
