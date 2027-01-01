@@ -23,7 +23,9 @@ public:
       : HttpConnPoolImplBase(std::move(host), std::move(priority), dispatcher, options,
                              transport_socket_options, random_generator, state,
                              {Protocol::Http2, Protocol::Http11}, overload_manager),
-        http_server_properties_cache_(http_server_properties_cache), origin_(origin) {}
+        http_server_properties_cache_(http_server_properties_cache) {
+    setOrigin(origin);
+  }
 
   Envoy::ConnectionPool::ActiveClientPtr instantiateActiveClient() override;
   CodecClientPtr createCodecClient(Upstream::Host::CreateConnectionData& data) override;
@@ -33,11 +35,14 @@ public:
 
   absl::string_view protocolDescription() const override { return "HTTP/1 HTTP/2 ALPN"; }
 
+  Http::HttpServerPropertiesCacheSharedPtr cache() override {
+    return http_server_properties_cache_;
+  }
+
 private:
   // Default to HTTP/1, as servers which don't support ALPN are probably HTTP/1 only.
   Http::Protocol protocol_ = Protocol::Http11;
   Http::HttpServerPropertiesCacheSharedPtr http_server_properties_cache_;
-  std::optional<HttpServerPropertiesCache::Origin> origin_;
 };
 
 } // namespace Http
