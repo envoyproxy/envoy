@@ -72,6 +72,20 @@ provides access to client certificates for RBAC policies that use :ref:`authenti
   the initial greeting (e.g., SMTP, MySQL, POP3). For such protocols, use the default ``IMMEDIATE``
   mode and accept that upstream connections may be established before RBAC enforcement.
 
+.. _config_network_filters_rbac_quic:
+
+Usage with QUIC
+---------------
+
+QUIC (HTTP/3) connections don't pass data to network filters, so on a QUIC listener the filter checks
+a connection when its handshake completes. A resumed connection that sends early data is also checked
+before its first early request, and checked again when the handshake completes, since a client
+certificate may only be available then. A request is never processed before the first check. A
+denied connection is closed at once, and
+:ref:`delay_deny <envoy_v3_api_field_extensions.filters.network.rbac.v3.RBAC.delay_deny>` is rejected
+on QUIC listeners. These checks apply to both
+:ref:`enforcement types <envoy_v3_api_field_extensions.filters.network.rbac.v3.RBAC.enforcement_type>`.
+
 .. _config_network_filters_rbac_dynamic_metadata:
 
 Dynamic Metadata
