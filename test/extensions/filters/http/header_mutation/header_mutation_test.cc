@@ -1354,6 +1354,55 @@ TEST_F(RequestCookieMutationTest, CookieAddedByLaterLevelIsForwarded) {
   EXPECT_THAT(decodeCookies({"a=0; b=2"}), testing::ElementsAre("b=2", "a=1"));
 }
 
+
+TEST(HeaderMutationFilterTest, QueryMutationPreservesEncodedParametersTest) {
+  const std::string config_yaml = R"EOF(
+  mutations:
+    query_parameter_mutations:
+    - append:
+        record:
+          key: "c"
+          value: "v#w"
+        action: "APPEND_IF_EXISTS_OR_ADD"
+    - append:
+        record:
+          key: "a"
+          value: "p&q"
+        action: "OVERWRITE_IF_EXISTS"
+  )EOF";
+
+  NiceMock<Server::Configuration::MockFactoryContext> context;
+
+  ProtoConfig proto_config;
+  TestUtility::loadFromYaml(config_yaml, proto_config);
+  absl::Status creation_status = absl::OkStatus();
+  HeaderMutationConfigSharedPtr global_config =
+      std::make_shared<HeaderMutationConfig>(proto_config, context, creation_status);
+  ASSERT_TRUE(creation_status.ok()) << creation_status.message();
+
+  {
+    NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks;
+    NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks;
+
+    HeaderMutation filter{global_config};
+    filter.setDecoderFilterCallbacks(decoder_callbacks);
+    filter.setEncoderFilterCallbacks(encoder_callbacks);
+
+    Envoy::Http::TestRequestHeaderMapImpl request_headers = {
+        {":method", "GET"},
+        {":path", "/path?a=1%26b=%23x"},
+        {":scheme", "http"},
+        {":authority", "host"}};
+
+    filter.decodeHeaders(request_headers, false);
+
+    // Parameters the filter does not touch are re-serialized byte-for-byte ('%26' stays an
+    // encoded '&', '%23' stays an encoded '#') and the mutation values are URL-encoded exactly
+    // once. Mutations are applied in key order of the sorted map ('a', then the append of 'c').
+    EXPECT_EQ("/path?a=p%26q&b=%23x&c=v%23w", request_headers.getPathValue());
+  }
+}
+
 } // namespace
 } // namespace HeaderMutation
 } // namespace HttpFilters
