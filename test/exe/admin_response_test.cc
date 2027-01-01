@@ -439,4 +439,35 @@ TEST_F(AdminStreamingTest, RetainedStatsResponseReleasedAfterShutdown) {
   response.reset();
 }
 
+// If another thread detaches a started response before terminateAdminRequests() acquires the set
+// mutex, termination must wait until that thread finishes destroying the request before returning.
+TEST_F(AdminStreamingTest, TerminateWaitsForInFlightRequestDestruction) {
+  absl::Notification destroying_request;
+  absl::Notification allow_finish_destroy;
+  destroy_hook_ = [&destroying_request, &allow_finish_destroy]() {
+    destroying_request.Notify();
+    allow_finish_destroy.WaitForNotification();
+  };
+
+  AdminResponseSharedPtr response = streamingResponse();
+  waitForHeaders(response);
+  absl::Notification main_synced;
+  main_common_->dispatcherForTest().post([&main_synced]() { main_synced.Notify(); });
+  main_synced.WaitForNotification();
+  ASSERT_EQ(1, response.use_count());
+
+  pause_after_run_ = true;
+  std::thread destroy_thread([&response]() { response.reset(); });
+  destroying_request.WaitForNotification();
+
+  adminRequest("/quitquitquit", "POST");
+  EXPECT_FALSE(pause_point_.WaitForNotificationWithTimeout(absl::Milliseconds(200)));
+
+  allow_finish_destroy.Notify();
+  destroy_thread.join();
+  pause_point_.WaitForNotification();
+  resume_.Notify();
+  EXPECT_TRUE(waitForEnvoyToExit());
+}
+
 } // namespace Envoy

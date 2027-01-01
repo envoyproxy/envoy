@@ -18,7 +18,19 @@ AdminResponse::AdminResponse(Server::Instance& server, absl::string_view path,
 
 AdminResponse::~AdminResponse() {
   cancel();
-  shared_response_set_->detachResponse(this);
+  Server::Admin::RequestPtr request;
+  {
+    absl::MutexLock lock(mutex_);
+    request = std::move(request_);
+  }
+  // Track in-flight request destruction while detaching so terminateAdminRequests() waits until
+  // any stats held by the request finish being released before stats_store_ can be destroyed.
+  const bool track_destruction = request != nullptr;
+  shared_response_set_->detachResponse(this, track_destruction);
+  if (track_destruction) {
+    request.reset();
+    shared_response_set_->finishRequestDestruction();
+  }
 }
 
 void AdminResponse::getHeaders(HeadersFn fn) {
@@ -170,7 +182,8 @@ void AdminResponse::PtrSet::terminateAdminRequests() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
 
   // Destroy terminated requests after releasing mutex_, since a request destructor may drop the
-  // last reference to another AdminResponse and reenter detachResponse().
+  // last reference to another AdminResponse and reenter detachResponse(). Wait for any already
+  // detached request destruction to finish so stats_store_ outlives it.
   std::vector<Server::Admin::RequestPtr> requests_to_destroy;
   {
     absl::MutexLock lock(mutex_);
@@ -186,6 +199,7 @@ void AdminResponse::PtrSet::terminateAdminRequests() {
       }
     }
     response_set_.clear();
+    mutex_.Await(absl::Condition(this, &PtrSet::noActiveRequestDestructions));
   }
 }
 
@@ -201,9 +215,18 @@ void AdminResponse::PtrSet::attachResponse(AdminResponse* response) {
   }
 }
 
-void AdminResponse::PtrSet::detachResponse(AdminResponse* response) {
+void AdminResponse::PtrSet::detachResponse(AdminResponse* response, bool destroying_request) {
   absl::MutexLock lock(mutex_);
   response_set_.erase(response);
+  if (destroying_request) {
+    ++active_request_destructions_;
+  }
+}
+
+void AdminResponse::PtrSet::finishRequestDestruction() {
+  absl::MutexLock lock(mutex_);
+  ASSERT(active_request_destructions_ > 0);
+  --active_request_destructions_;
 }
 
 } // namespace Envoy

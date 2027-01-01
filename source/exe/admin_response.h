@@ -64,8 +64,15 @@ public:
      * from the set that will be used by terminateAdminRequests below.
      *
      * @param response the response pointer to be removed from the set.
+     * @param destroying_request whether the caller is about to destroy an active request and
+     *                           will call finishRequestDestruction() afterward.
      */
-    void detachResponse(AdminResponse* response);
+    void detachResponse(AdminResponse* response, bool destroying_request = false);
+
+    /**
+     * Called after destroying a request tracked by detachResponse().
+     */
+    void finishRequestDestruction();
 
     /**
      * Called after the server run-loop finishes; any outstanding streaming
@@ -74,8 +81,13 @@ public:
      */
     void terminateAdminRequests();
 
+    bool noActiveRequestDestructions() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+      return active_request_destructions_ == 0;
+    }
+
     mutable absl::Mutex mutex_;
     absl::flat_hash_set<AdminResponse*> response_set_ ABSL_GUARDED_BY(mutex_);
+    uint64_t active_request_destructions_ ABSL_GUARDED_BY(mutex_) = 0;
     bool accepting_admin_requests_ ABSL_GUARDED_BY(mutex_) = true;
   };
   using SharedPtrSet = std::shared_ptr<PtrSet>;
