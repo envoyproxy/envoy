@@ -89,6 +89,7 @@ envoy_cc_library(
         "//source/common/network:utility_lib",
         "//source/common/router:config_lib",
         "//source/common/router:scoped_config_lib",
+        "//source/common/runtime:runtime_features_lib",
         "//source/common/stats:isolated_store_lib",
         "//source/extensions/access_loggers/common:file_access_log_lib",
         "//source/extensions/http/header_validators/envoy_default:config",

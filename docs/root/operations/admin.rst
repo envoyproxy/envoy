@@ -30,6 +30,12 @@ modify different aspects of the server:
   All mutations must be sent as HTTP POST operations. When a mutation is requested via GET,
   the request has no effect, and an HTTP 400 (Invalid Request) response is returned.
 
+  A mutation is also rejected, with an HTTP 403 (Forbidden) response, if a web browser sends it on
+  behalf of another site. The ``Sec-Fetch-Site`` request header shows this, or a host in the
+  ``Origin`` request header that differs from the ``Host`` header. This check only protects from
+  pages that a user of the administration interface opens in a browser. It does not replace the
+  network restrictions above.
+
 .. note::
 
   For an endpoint with *?format=json*, it dumps data as a JSON-serialized proto. Fields with default
