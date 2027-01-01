@@ -29,8 +29,7 @@ message ExpressionFilter {
   string expression = 1;
 
   // CEL expression configuration that modifies the evaluation behavior of the ``expression`` field.
-  // If specified, string conversion, concatenation, and manipulation functions may be enabled
-  // for the filter expression. See :ref:`CelExpressionConfig <envoy_v3_api_msg_config.core.v3.CelExpressionConfig>`
+  // See :ref:`CelExpressionConfig <envoy_v3_api_msg_config.core.v3.CelExpressionConfig>`
   // for more details.
   config.core.v3.CelExpressionConfig cel_config = 2;
 }

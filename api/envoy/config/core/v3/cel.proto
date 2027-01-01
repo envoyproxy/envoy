@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package envoy.config.core.v3;
 
+import "google/protobuf/wrappers.proto";
+
 import "udpa/annotations/status.proto";
 
 option java_package = "io.envoyproxy.envoy.config.core.v3";
@@ -15,7 +17,28 @@ option (udpa.annotations.file_status).package_version_status = ACTIVE;
 // CEL expression evaluation configuration.
 // These options control the behavior of the Common Expression Language runtime for
 // individual CEL expressions.
+// [#next-free-field: 7]
 message CelExpressionConfig {
+  // Configuration for CEL comprehension macros (such as ``all``, ``exists``, ``exists_one``, ``filter``, and
+  // ``map``) for CEL expressions. When enabled, comprehensions run with bounded iteration (see
+  // ``max_iterations``).
+  message ComprehensionConfig {
+    // Maximum number of iterations allowed across all comprehension expressions during a single
+    // CEL evaluation, including nested loops. Defaults to 100 if not specified. Set to 0 to disable
+    // the upper bound.
+    // Result of evaluation of a CEL expression that exceeded number of iteration depends on the context.
+    // In contexts where CEL expression produces a string, such as access logging, the result is an empty string.
+    // In contexts where CEL expression produces a boolean value, such as header matching, the result is ``False``.
+    //
+    // .. attention::
+    //
+    //  Care must be taken when writing ``DENY`` match rules using expressions with limited number of iterations.
+    //  An untrusted client may evade ``DENY`` rules by supplying a header with the number of values,
+    //  exceeding iteration limit. In such cases using RegEx matcher on a comma concatenated header value is
+    //  recommended.
+    google.protobuf.UInt32Value max_iterations = 1;
+  }
+
   // Enable string conversion functions for CEL expressions. When enabled, CEL expressions
   // can convert values to strings using the ``string()`` function.
   //
@@ -60,4 +83,21 @@ message CelExpressionConfig {
   //   proportional to input data size. Under adversarial inputs this can lead to
   //   unbounded allocations and memory exhaustion.
   bool enable_string_functions = 3;
+
+  // Enable comprehension macros.
+  ComprehensionConfig comprehension = 4;
+
+  // Enable CEL lists library functions (such as ``lists.slice``
+  // ``list.sort``, or ``lists.range``) for CEL expressions.
+  //
+  // For the complete list of the lists functions refer to the
+  // `CEL lists library documentation <https://cel.dev/reference/api-reference#lists_library>`_.
+  bool enable_list_library = 5;
+
+  // Enable CEL sets library functions (``sets.contains``, ``sets.intersects``, and
+  // ``sets.equivalent``) for CEL expressions.
+  //
+  // For the complete list of the sets functions refer to the
+  // `CEL sets library documentation <https://cel.dev/reference/api-reference#sets_library>`_.
+  bool enable_set_library = 6;
 }

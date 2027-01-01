@@ -10,6 +10,7 @@
 #include "source/common/singleton/const_singleton.h"
 #include "source/common/stream_info/utility.h"
 
+#include "absl/strings/string_view.h"
 #include "eval/public/cel_value.h"
 #include "eval/public/containers/container_backed_list_impl.h"
 #include "eval/public/structs/cel_proto_wrapper.h"
@@ -33,6 +34,7 @@ constexpr absl::string_view Method = "method";
 constexpr absl::string_view Referer = "referer";
 constexpr absl::string_view Headers = "headers";
 constexpr absl::string_view HeadersBytes = "headers_bytes";
+constexpr absl::string_view ValueList = "value_list";
 constexpr absl::string_view Time = "time";
 constexpr absl::string_view ID = "id";
 constexpr absl::string_view UserAgent = "useragent";
@@ -176,7 +178,16 @@ std::optional<CelValue>
 convertHeaderEntry(Protobuf::Arena& arena,
                    Http::HeaderUtility::GetAllOfHeaderAsStringResult&& result);
 
-template <class T> class HeadersWrapper : public google::api::expr::runtime::CelMap {
+class HeadersWrapperBase : public google::api::expr::runtime::CelMap {
+public:
+  const google::api::expr::runtime::CelList* valueList(Protobuf::Arena& arena,
+                                                       absl::string_view key) const;
+
+protected:
+  virtual const Http::HeaderMap* rawHeaders() const PURE;
+};
+
+template <class T> class HeadersWrapper : public HeadersWrapperBase {
 public:
   HeadersWrapper(Protobuf::Arena& arena, const T* value) : arena_(arena), value_(value) {}
   std::optional<CelValue> operator[](CelValue key) const override {
@@ -216,6 +227,7 @@ public:
 protected:
   friend class RequestLookupValues;
   friend class ResponseLookupValues;
+  const Http::HeaderMap* rawHeaders() const override { return value_; }
   Protobuf::Arena& arena_;
   const T* value_;
 };
