@@ -1,17 +1,20 @@
 #include "source/common/stream_info/stream_id_provider_impl.h"
 
-#include "source/common/common/utility.h"
+#include <charconv>
 
 namespace Envoy {
 namespace StreamInfo {
 
-std::optional<uint64_t> StreamIdProviderImpl::toInteger() const {
-  if (id_.length() < 8) {
+std::optional<uint64_t> parseUuidPrefix(absl::string_view id) {
+  constexpr size_t PrefixLength = 8;
+  if (id.size() < PrefixLength) {
     return std::nullopt;
   }
 
-  uint64_t value;
-  if (!StringUtil::atoull(id_.substr(0, 8).c_str(), value, 16)) {
+  const char* end = id.data() + PrefixLength;
+  uint32_t value;
+  const auto [ptr, ec] = std::from_chars(id.data(), end, value, 16);
+  if (ec != std::errc{} || ptr != end) {
     return std::nullopt;
   }
 

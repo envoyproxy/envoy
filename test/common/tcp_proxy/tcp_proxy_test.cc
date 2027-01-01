@@ -2185,6 +2185,27 @@ TEST_P(TcpProxyTest, UpstreamFlushNoTimeout) {
   EXPECT_EQ(0U, config_->stats().upstream_flush_active_.value());
 }
 
+// An upstream flush keeps a draining hot restart parent from reporting that it has drained.
+TEST_P(TcpProxyTest, UpstreamFlushIsHotRestartDrainWork) {
+  setup(1);
+  raiseEventUpstreamConnected(0);
+  EXPECT_CALL(*upstream_connections_.at(0), close(Network::ConnectionCloseType::FlushWrite, _))
+      .WillOnce(Return());
+  EXPECT_CALL(*upstream_connections_.at(0), state())
+      .WillOnce(Return(Network::Connection::State::Closing));
+  filter_callbacks_.connection_.raiseEvent(Network::ConnectionEvent::RemoteClose);
+  filter_.reset();
+  EXPECT_TRUE(Network::HotRestartDrainTracker::get(
+                  factory_context_.server_factory_context_.singletonManager())
+                  ->hasPendingWork());
+
+  upstream_callbacks_->onEvent(Network::ConnectionEvent::LocalClose);
+  filter_callbacks_.connection_.dispatcher_.clearDeferredDeleteList();
+  EXPECT_FALSE(Network::HotRestartDrainTracker::get(
+                   factory_context_.server_factory_context_.singletonManager())
+                   ->hasPendingWork());
+}
+
 // Tests that upstream flush works with an idle timeout configured, but the connection
 // finishes draining before the timer expires.
 TEST_P(TcpProxyTest, UpstreamFlushTimeoutConfigured) {

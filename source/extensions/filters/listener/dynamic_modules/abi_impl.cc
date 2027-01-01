@@ -655,11 +655,18 @@ void envoy_dynamic_module_callback_listener_filter_close_socket(
   if (callbacks == nullptr) {
     return;
   }
+  auto& io_handle = callbacks->socket().ioHandle();
+  // Closing a closed socket is an error, and a module can ask for it twice. The Rust SDK panic
+  // wrapper, for one, closes the socket of a filter that had closed it before it failed. The first
+  // close keeps its termination details.
+  if (!io_handle.isOpen()) {
+    return;
+  }
   if (details.ptr != nullptr && details.length > 0) {
     callbacks->streamInfo().setConnectionTerminationDetails(
         absl::string_view(details.ptr, details.length));
   }
-  callbacks->socket().ioHandle().close();
+  io_handle.close();
 }
 
 int64_t envoy_dynamic_module_callback_listener_filter_write_to_socket(

@@ -51,8 +51,8 @@ size_t maxSamplesPerHost(const Config& config) {
 // Host data attachment implementation.
 
 PeakEwmaHostDataAttacher::PeakEwmaHostDataAttacher(const Upstream::PrioritySet& priority_set,
-                                                   size_t max_samples)
-    : priority_set_(priority_set), max_samples_(max_samples) {}
+                                                   size_t max_samples, TimeSource& time_source)
+    : priority_set_(priority_set), max_samples_(max_samples), time_source_(time_source) {}
 
 void PeakEwmaHostDataAttacher::initialize() {
   for (const auto& host_set : priority_set_.hostSetsPerPriority()) {
@@ -70,7 +70,8 @@ void PeakEwmaHostDataAttacher::initialize() {
 void PeakEwmaHostDataAttacher::attachToHosts(const Upstream::HostVector& hosts) {
   for (const auto& host_ptr : hosts) {
     if (!host_ptr->typedLbPolicyData<PeakEwmaHostLbPolicyData>().has_value()) {
-      host_ptr->addLbPolicyData(std::make_unique<PeakEwmaHostLbPolicyData>(max_samples_));
+      host_ptr->addLbPolicyData(
+          std::make_unique<PeakEwmaHostLbPolicyData>(max_samples_, time_source_));
     }
   }
 }

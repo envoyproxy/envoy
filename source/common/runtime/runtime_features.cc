@@ -65,6 +65,11 @@ RUNTIME_GUARD(envoy_reloadable_features_dfp_cluster_coalesce_host_updates);
 RUNTIME_GUARD(envoy_reloadable_features_direct_local_reply_flush_saved_response_metadata);
 RUNTIME_GUARD(envoy_reloadable_features_disallow_quic_client_udp_mmsg);
 RUNTIME_GUARD(envoy_reloadable_features_disallow_redirect_prefix_rewrite_with_path_match_policy);
+// When enabled, which is the default, an HTTP dynamic module's TLS connection string attribute,
+// such as the peer certificate subject, reads as absent when its value is empty, as it already
+// does for every other dynamic module category. Disable to restore the previous behavior, in which
+// the attribute was reported present with an empty value.
+RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_http_empty_ssl_attribute_absent);
 // When enabled, which is the default, a load of a dynamic module that is already loaded runs its
 // envoy_dynamic_module_on_program_init again if it failed before, for example on a module that
 // do_not_close keeps loaded. Disable to restore the previous behavior, in which such a load skips
@@ -79,6 +84,10 @@ RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_rtld_now);
 // changes nothing, so it never turns a header-only request or response into one with an empty body.
 // Disable to restore the previous behavior, in which such an append created an empty buffered body.
 RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_skip_empty_buffered_append);
+// When enabled, which is the default, a UDP listener dynamic module's send_datagram returns false
+// when the listener's packet writer reports a failed or blocked send. Disable to restore the
+// previous behavior, in which it returned true once the datagram reached the writer.
+RUNTIME_GUARD(envoy_reloadable_features_dynamic_modules_udp_send_datagram_result);
 // When enabled, the filter factory of an ECDS HTTP filter uses the stats prefix of its parent
 // (e.g. "http.<stat_prefix>.") rather than "extension_config_discovery.<type>.<name>.".
 RUNTIME_GUARD(envoy_reloadable_features_ecds_filter_use_parent_stats_prefix);
@@ -118,6 +127,9 @@ RUNTIME_GUARD(envoy_reloadable_features_ext_proc_return_stop_iteration);
 // removal) with the configured Server::Options::drainStrategy() instead of always forcing
 // DrainStrategy::Immediate.
 RUNTIME_GUARD(envoy_reloadable_features_filter_chain_drain_uses_configured_strategy);
+// Defer clean upstream resets until encoder filters have delivered the complete response, so
+// asynchronous filters can drain buffered response data before stream teardown.
+RUNTIME_GUARD(envoy_reloadable_features_filter_manager_defer_no_error_reset);
 // When a filter drains the current data frame into the filter-manager buffer via
 // addDecoded/EncodedData() and then returns Continue (e.g. a wasm filter resuming after buffering),
 // forward that buffered data down the chain instead of the now-empty frame, so the frame is not
@@ -282,8 +294,11 @@ RUNTIME_GUARD(envoy_reloadable_features_sanitize_html_stats_names);
 RUNTIME_GUARD(envoy_reloadable_features_sanitize_upstream_stream_duration_header);
 RUNTIME_GUARD(envoy_reloadable_features_scope_upstream_tls_session_cache_by_sni);
 RUNTIME_GUARD(envoy_reloadable_features_shadow_policy_inherit_dynamic_metadata);
+// Skip firing PrioritySetImpl member update callbacks when batchHostUpdate() performs no
+// per-priority host updates. Disable to restore unconditional end-of-batch callbacks (for
+// example, connection draining on unchanged EDS pushes with close_connections_on_host_set_change).
+RUNTIME_GUARD(envoy_reloadable_features_skip_empty_batch_host_update_callbacks);
 RUNTIME_GUARD(envoy_reloadable_features_skip_partition_original_dst_hosts);
-RUNTIME_GUARD(envoy_reloadable_features_skip_pending_overflow_count_on_active_rq);
 RUNTIME_GUARD(envoy_reloadable_features_spiffe_validator_disable_resumption_for_dynamic_trust);
 RUNTIME_GUARD(envoy_reloadable_features_spiffe_validator_reject_empty_trust_bundle);
 RUNTIME_GUARD(envoy_reloadable_features_spiffe_validator_use_upstream_subject_alt_names);
@@ -320,7 +335,6 @@ RUNTIME_GUARD(envoy_reloadable_features_upstream_filter_local_reply_via_upstream
 // and paused/resumed reading counters.
 RUNTIME_GUARD(envoy_reloadable_features_upstream_filter_manager_watermark_propagation);
 RUNTIME_GUARD(envoy_reloadable_features_upstream_http_filters_correct_stats_prefix);
-RUNTIME_GUARD(envoy_reloadable_features_upstream_wasm_filter_uses_root_scope);
 RUNTIME_GUARD(envoy_reloadable_features_uri_template_mixed_variable_literals);
 RUNTIME_GUARD(envoy_reloadable_features_use_canonical_suffix_for_quic_brokenness);
 // Decide connection drain-close (HCM, TCP proxy, and the Mongo, Redis, Thrift and generic proxies)
@@ -375,6 +389,9 @@ RUNTIME_GUARD(envoy_restart_features_worker_threads_watchdog_fix);
 // The unified xDS mux tracks a subscription to every resource of a type as the "*" wildcard
 // instead of an empty interest. Read when each unified xDS mux is created.
 RUNTIME_GUARD(envoy_restart_features_xds_explicit_wildcard_interest);
+// Delta xDS treats a non-xdstp "<prefix>/*" resource name as a single-level glob collection
+// subscription. Read when each WatchMap and delta subscription state is created.
+RUNTIME_GUARD(envoy_restart_features_xds_prefix_glob_subscription);
 // Begin false flags. Most of them should come with a TODO to flip true.
 
 // Opt in to reverse-tunnel listener drain handling and responder exclusion of draining nodes.

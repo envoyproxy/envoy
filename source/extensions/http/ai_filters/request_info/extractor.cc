@@ -354,6 +354,8 @@ RequestAttributes extractRequestAttributes(LLMProtocol protocol, const nlohmann:
   case LLMProtocol::GeminiGenerateContent:
     readGeminiGenerateContent(json, attrs);
     break;
+  // No dialect-specific attributes yet: the common ones, as for an undeclared API.
+  case LLMProtocol::GeminiInteractions:
   case LLMProtocol::Unspecified:
     readCommon(json, attrs);
     break;

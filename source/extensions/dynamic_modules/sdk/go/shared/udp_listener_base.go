@@ -26,7 +26,13 @@ type UdpListenerFilterHandle interface {
 	GetPeerAddress() (address UnsafeEnvoyBuffer, port uint32, ok bool)
 	// GetLocalAddress returns the local IP address and port the current datagram was received on.
 	GetLocalAddress() (address UnsafeEnvoyBuffer, port uint32, ok bool)
-	// SendDatagram sends data from the UDP listener socket to peerAddress:peerPort.
+	// SendDatagram sends data from the UDP listener socket to peerAddress:peerPort. It returns true
+	// if the listener's packet writer accepted the datagram, and false when peerAddress cannot be
+	// parsed, when no peer or local address is known, or when the writer reports a failed or
+	// blocked send, which drops the datagram. After a blocked send the writer stays blocked until
+	// the socket is writable again, so do not send any datagram at once. A writer that batches
+	// datagrams reports success for one it only queued, so true does not prove the datagram was
+	// sent.
 	SendDatagram(data []byte, peerAddress string, peerPort uint32) (ok bool)
 
 	// IncrementCounterValue increases a counter metric by value.

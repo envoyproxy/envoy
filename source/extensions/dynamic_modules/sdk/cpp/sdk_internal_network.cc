@@ -136,6 +136,8 @@ public:
       : host_plugin_ptr_(host_plugin_ptr), read_buffer_(host_plugin_ptr),
         write_buffer_(host_plugin_ptr) {}
 
+  ~NetworkFilterHandleImpl() override { scheduler_.closeAndDestroy(plugin_); }
+
   NetworkBuffer& readBuffer() override { return read_buffer_; }
   NetworkBuffer& writeBuffer() override { return write_buffer_; }
 
@@ -511,12 +513,7 @@ public:
         host_plugin_ptr_);
   }
 
-  std::shared_ptr<Scheduler> getScheduler() override {
-    if (!scheduler_) {
-      scheduler_ = std::make_shared<NetworkSchedulerImpl>(host_plugin_ptr_);
-    }
-    return scheduler_;
-  }
+  std::shared_ptr<Scheduler> getScheduler() override { return scheduler_.get(host_plugin_ptr_); }
 
   uint32_t getWorkerIndex() override {
     return envoy_dynamic_module_callback_network_filter_get_worker_index(host_plugin_ptr_);
@@ -538,7 +535,7 @@ public:
 
   std::unique_ptr<NetworkFilter> plugin_;
   std::map<uint64_t, HttpCalloutCallback*> callout_callbacks_;
-  std::shared_ptr<NetworkSchedulerImpl> scheduler_;
+  LazyScheduler<NetworkSchedulerImpl> scheduler_;
 
 private:
   using AddressGetter = bool (*)(envoy_dynamic_module_type_network_filter_envoy_ptr,
@@ -616,12 +613,7 @@ public:
     return {metric_id, result};
   }
 
-  std::shared_ptr<Scheduler> getScheduler() override {
-    if (!scheduler_) {
-      scheduler_ = std::make_shared<NetworkConfigSchedulerImpl>(host_config_ptr_);
-    }
-    return scheduler_;
-  }
+  std::shared_ptr<Scheduler> getScheduler() override { return scheduler_.get(host_config_ptr_); }
 
   std::unique_ptr<LoadShedPoint> getLoadShedPoint(std::string_view name) override {
     return newLoadShedPoint(envoy_dynamic_module_callback_network_filter_config_get_load_shed_point(
@@ -642,13 +634,15 @@ public:
         location.line());
   }
 
-  std::shared_ptr<NetworkConfigSchedulerImpl> scheduler_;
+  LazyScheduler<NetworkConfigSchedulerImpl> scheduler_;
 
 private:
   envoy_dynamic_module_type_network_filter_config_envoy_ptr host_config_ptr_;
 };
 
 struct NetworkFilterFactoryWrapper {
+  ~NetworkFilterFactoryWrapper() { config_handle_->scheduler_.closeAndDestroy(factory_); }
+
   std::unique_ptr<NetworkFilterConfigHandleImpl> config_handle_;
   std::unique_ptr<NetworkFilterFactory> factory_;
 };
@@ -840,10 +834,10 @@ void envoy_dynamic_module_on_network_filter_scheduled(
   failClosedVoid("envoy_dynamic_module_on_network_filter_scheduled", [&]() {
     static_cast<void>(filter_envoy_ptr);
     auto* plugin_handle = unwrapPointer<NetworkFilterHandleImpl>(filter_module_ptr);
-    if (!plugin_handle || !plugin_handle->scheduler_) {
+    if (!plugin_handle) {
       return;
     }
-    plugin_handle->scheduler_->onScheduled(event_id);
+    plugin_handle->scheduler_.onScheduled(event_id);
   });
 }
 
@@ -852,11 +846,10 @@ void envoy_dynamic_module_on_network_filter_config_scheduled(
     uint64_t event_id) {
   failClosedVoid("envoy_dynamic_module_on_network_filter_config_scheduled", [&]() {
     auto* factory_wrapper = unwrapPointer<NetworkFilterFactoryWrapper>(filter_config_ptr);
-    if (factory_wrapper == nullptr || factory_wrapper->config_handle_ == nullptr ||
-        factory_wrapper->config_handle_->scheduler_ == nullptr) {
+    if (factory_wrapper == nullptr || factory_wrapper->config_handle_ == nullptr) {
       return;
     }
-    factory_wrapper->config_handle_->scheduler_->onScheduled(event_id);
+    factory_wrapper->config_handle_->scheduler_.onScheduled(event_id);
   });
 }
 

@@ -13,6 +13,7 @@
 #include "source/extensions/dynamic_modules/abi/abi.h"
 #include "source/extensions/filters/http/dynamic_modules/filter.h"
 
+#include "test/extensions/dynamic_modules/pending_task.h"
 #include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/http/mocks.h"
@@ -1332,6 +1333,11 @@ TEST_P(DynamicModuleHttpLanguageTests, DynamicMetadataCallbacks) {
   key = ns_req_body->second.fields().find("key");
   ASSERT_NE(key, ns_req_body->second.fields().end());
   EXPECT_EQ(key->second.string_value(), "value");
+  // The module stored an empty string here; its own read-back fails decodeData when absent.
+  key = ns_req_body->second.fields().find("empty_key");
+  ASSERT_NE(key, ns_req_body->second.fields().end());
+  EXPECT_TRUE(key->second.has_string_value());
+  EXPECT_EQ(key->second.string_value(), "");
   auto ns_res_body = metadata.filter_metadata().find("ns_res_body");
   ASSERT_NE(ns_res_body, metadata.filter_metadata().end());
   key = ns_res_body->second.fields().find("key");
@@ -1408,6 +1414,11 @@ TEST_P(DynamicModuleHttpLanguageTests, FilterStateCallbacks) {
       stream_info.filterState()->getDataReadOnly<Router::StringAccessor>("req_body_key");
   ASSERT_NE(req_body_value, nullptr);
   EXPECT_EQ(req_body_value->serializeAsString(), "req_body_value");
+  // The module stored an empty value here; its own read-back fails decodeData when absent.
+  const auto* req_body_empty_value =
+      stream_info.filterState()->getDataReadOnly<Router::StringAccessor>("req_body_empty_key");
+  ASSERT_NE(req_body_empty_value, nullptr);
+  EXPECT_EQ(req_body_empty_value->serializeAsString(), "");
   const auto* req_trailer_value =
       stream_info.filterState()->getDataReadOnly<Router::StringAccessor>("req_trailer_key");
   ASSERT_NE(req_trailer_value, nullptr);
@@ -1661,6 +1672,44 @@ TEST_P(DynamicModuleHttpLanguageTests, ResetStream) {
   EXPECT_EQ(FilterHeadersStatus::Continue, filter->decodeHeaders(request_headers, false));
 
   filter->onDestroy();
+}
+
+TEST_P(DynamicModuleHttpLanguageTests, TasksThatNeverRunAreReleased) {
+  if (GetParam() == "rust") {
+    GTEST_SKIP() << "the Rust SDK schedules event ids, which hold nothing";
+  }
+  NiceMock<Server::Configuration::MockServerFactoryContext> context;
+  ON_CALL(context.dispatcher_, post(_)).WillByDefault([](Event::PostCb) {});
+  Stats::IsolatedStoreImpl stats_store;
+
+  PendingTaskModule(testSharedObjectPath("http", GetParam()))
+      .expectFiltersReleased(
+          GetParam(),
+          [&](DynamicModulePtr module, const std::string& mode) {
+            return newDynamicModuleHttpFilterConfig("pending_task", mode, DefaultMetricsNamespace,
+                                                    false, std::move(module),
+                                                    *stats_store.createScope(""), context);
+          },
+          [&](const DynamicModuleHttpFilterConfigSharedPtr& config, const std::string& mode) {
+            NiceMock<Http::MockStreamDecoderFilterCallbacks> callbacks;
+            ON_CALL(callbacks.dispatcher_, post(_)).WillByDefault([](Event::PostCb) {});
+            auto filter =
+                std::make_shared<DynamicModuleHttpFilter>(config, stats_store.symbolTable(), 0);
+            filter->setDecoderFilterCallbacks(callbacks);
+            filter->initializeInModuleFilter();
+            Http::TestRequestHeaderMapImpl request_headers{};
+            EXPECT_EQ(FilterHeadersStatus::StopIteration,
+                      filter->decodeHeaders(request_headers, true));
+            // An upstream filter is destroyed without this call, as in the other modes.
+            if (mode == "before_destroy") {
+              filter->onStreamComplete();
+            }
+            const std::weak_ptr<void> target = filter->ensureSchedulerTarget();
+            filter->onDestroy();
+            filter.reset();
+            callbacks.dispatcher_.to_delete_.clear();
+            return target;
+          });
 }
 
 TEST_P(DynamicModuleHttpLanguageTests, SendGoAwayAndClose) {

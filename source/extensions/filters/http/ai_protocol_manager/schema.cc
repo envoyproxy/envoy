@@ -257,7 +257,11 @@ absl::Status Schema::validateObject(const nlohmann::json& json, absl::string_vie
           absl::StrCat("missing required field: ", makeChildPath(path, prop.name)));
     }
   }
+  // A property is set by a non-null value in the body or, like a required field, by `supplied`.
   auto is_property_set = [&](absl::string_view prop_name) -> bool {
+    if (absl::c_linear_search(supplied, prop_name)) {
+      return true;
+    }
     auto is_non_null = [&](const std::string& key) -> bool {
       auto it = json.find(key);
       return it != json.end() && !it->is_null();
@@ -287,6 +291,15 @@ absl::Status Schema::validateObject(const nlohmann::json& json, absl::string_vie
     if (present.size() > 1) {
       return absl::InvalidArgumentError(absl::StrCat(
           "field '", path, "' sets mutually exclusive fields: ", absl::StrJoin(present, ", ")));
+    }
+  }
+  for (const auto& group : at_least_one_of_) {
+    if (absl::c_none_of(group, is_property_set)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "missing required field: ",
+          absl::StrJoin(group, " or ", [&](std::string* out, const std::string& prop_name) {
+            absl::StrAppend(out, makeChildPath(path, prop_name));
+          })));
     }
   }
   if (!allow_unknown_fields_) {

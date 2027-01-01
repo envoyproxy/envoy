@@ -5338,6 +5338,42 @@ TEST(PrioritySet, BatchUpdateMemberCallbackFiresOnce) {
   EXPECT_EQ(50, priority_set.hostSetsPerPriority()[1]->hosts().size());
 }
 
+// Verify that batchHostUpdate() skips member update callbacks when no priorities were updated,
+// and restores legacy unconditional callbacks when the runtime guard is disabled.
+TEST(PrioritySet, NoOpBatchUpdateRuntimeGuard) {
+  PrioritySetImpl priority_set;
+  int priority_cb_count = 0;
+  int member_cb_count = 0;
+
+  auto priority_update_cb =
+      priority_set.addPriorityUpdateCb([&](uint32_t, const HostVector&, const HostVector&) {
+        priority_cb_count++;
+        return absl::OkStatus();
+      });
+  auto member_update_cb = priority_set.addMemberUpdateCb(
+      [&](const HostVector&, const HostVector&) { member_cb_count++; });
+
+  class NoOpBatchUpdateCb : public PrioritySet::BatchUpdateCb {
+  public:
+    void batchUpdate(PrioritySet::HostUpdateCb&) override {}
+  };
+
+  NoOpBatchUpdateCb noop_batch;
+
+  // With the guard enabled (default), an empty batch does not fire member update callbacks.
+  priority_set.batchHostUpdate(noop_batch);
+  EXPECT_EQ(0, priority_cb_count);
+  EXPECT_EQ(0, member_cb_count);
+
+  // With the guard disabled, legacy behavior fires member update callbacks unconditionally.
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues(
+      {{"envoy.reloadable_features.skip_empty_batch_host_update_callbacks", "false"}});
+  priority_set.batchHostUpdate(noop_batch);
+  EXPECT_EQ(0, priority_cb_count);
+  EXPECT_EQ(1, member_cb_count);
+}
+
 // Helper class used to test MainPrioritySetImpl.
 class TestMainPrioritySetImpl : public MainPrioritySetImpl {
 public:

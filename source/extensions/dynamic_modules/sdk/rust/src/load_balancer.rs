@@ -205,16 +205,25 @@ pub trait EnvoyLoadBalancer {
   ) -> Option<(EnvoyBuffer<'a>, usize)>;
 
   /// Returns the maximum number of times host selection should be retried if the chosen host
-  /// is rejected by [`context_should_select_another_host`]. Built-in load balancers use this
-  /// value as the upper bound of a retry loop during host selection.
+  /// is rejected by [`context_should_select_another_healthy_host`] or
+  /// [`context_should_select_another_host`]. Built-in load balancers use this value as the upper
+  /// bound of a retry loop during host selection.
   /// Only valid during choose_host callback.
   fn context_get_host_selection_retry_count(&self) -> u32;
 
   /// Checks whether the load balancer should reject the given host and retry selection.
   /// This is used during retries to avoid selecting hosts that were already attempted.
-  /// The host is identified by priority and index within all hosts at that priority.
+  /// The host is identified by priority and index within all hosts at that priority, which is
+  /// not the index `choose_host` returns. Use [`context_should_select_another_healthy_host`] to
+  /// check the host `choose_host` is about to return.
   /// Only valid during choose_host callback.
   fn context_should_select_another_host(&self, priority: u32, index: usize) -> bool;
+
+  /// Checks whether the load balancer should reject the given host and retry selection, for a
+  /// host identified by priority and index within the healthy hosts at that priority, the index
+  /// `choose_host` returns. Returns false if the priority or index is out of range.
+  /// Only valid during choose_host callback.
+  fn context_should_select_another_healthy_host(&self, priority: u32, index: usize) -> bool;
 
   /// Returns the override host address and strict mode flag from the context. Override host
   /// allows upstream filters to direct the load balancer to prefer a specific host by address.
@@ -723,6 +732,20 @@ impl EnvoyLoadBalancer for EnvoyLoadBalancerImpl {
     }
     unsafe {
       abi::envoy_dynamic_module_callback_lb_context_should_select_another_host(
+        self.lb_ptr,
+        self.context_ptr,
+        priority,
+        index,
+      )
+    }
+  }
+
+  fn context_should_select_another_healthy_host(&self, priority: u32, index: usize) -> bool {
+    if self.context_ptr.is_null() || self.lb_ptr.is_null() {
+      return false;
+    }
+    unsafe {
+      abi::envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
         self.lb_ptr,
         self.context_ptr,
         priority,

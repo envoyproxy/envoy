@@ -896,6 +896,8 @@ TEST_F(DynamicModulesLoadBalancerTest, AbiCallbacksWithNullPointers) {
   EXPECT_EQ(envoy_dynamic_module_callback_lb_context_get_host_selection_retry_count(nullptr), 0);
   EXPECT_FALSE(
       envoy_dynamic_module_callback_lb_context_should_select_another_host(nullptr, nullptr, 0, 0));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
+      nullptr, nullptr, 0, 0));
 
   // Test override host context callback with null.
   EXPECT_FALSE(
@@ -1582,6 +1584,79 @@ TEST_F(DynamicModulesLoadBalancerTest, ShouldSelectAnotherHostInvalidPriority) {
   // Invalid host index returns false.
   EXPECT_FALSE(envoy_dynamic_module_callback_lb_context_should_select_another_host(
       lb_ptr, context_ptr, 0, 999));
+}
+
+// The healthy index check reads the host that chooseHost returns for the same priority and index,
+// while the released check reads the host at that index within all hosts.
+TEST_F(DynamicModulesLoadBalancerTest, ShouldSelectAnotherHealthyHostUsesHealthyIndex) {
+  // Priority 1 holds host3_ alone, so a check that ignores the priority reads another host.
+  auto* priority_one = priority_set_.getMockHostSet(1);
+  priority_one->hosts_ = {host3_};
+  priority_one->healthy_hosts_ = {host3_};
+
+  envoy::extensions::load_balancing_policies::dynamic_modules::v3::DynamicModulesLoadBalancerConfig
+      config;
+  config.mutable_dynamic_module_config()->set_name("lb_round_robin");
+  config.set_lb_policy_name("test_lb");
+
+  Factory factory;
+  auto lb_config_or_error = factory.loadConfig(factory_context_, config);
+  ASSERT_OK(lb_config_or_error);
+
+  auto thread_aware_lb =
+      factory.create(OptRef<const Upstream::LoadBalancerConfig>(*lb_config_or_error.value()),
+                     cluster_info_, priority_set_, runtime_, random_, time_source_);
+  ASSERT_NE(thread_aware_lb, nullptr);
+  ASSERT_OK(thread_aware_lb->initialize());
+
+  Upstream::LoadBalancerParams params{priority_set_, nullptr};
+  auto lb = thread_aware_lb->factory()->create(params);
+  ASSERT_NE(lb, nullptr);
+
+  auto* lb_ptr = static_cast<DynamicModuleLoadBalancer*>(lb.get());
+
+  // host1_ leaves the healthy hosts while it stays ahead of host2_ in all hosts, so index 0 names
+  // host1_ within all hosts and host2_ within the healthy hosts.
+  priority_set_.getMockHostSet(0)->healthy_hosts_ = {host2_};
+
+  // Only host2_ was attempted before.
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  ON_CALL(context, shouldSelectAnotherHost(_)).WillByDefault(Return(false));
+  ON_CALL(context, shouldSelectAnotherHost(testing::Ref(*host2_))).WillByDefault(Return(true));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
+      lb_ptr, context_ptr, 0, 0));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_context_should_select_another_host(
+      lb_ptr, context_ptr, 0, 0));
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_context_should_select_another_host(
+      lb_ptr, context_ptr, 0, 1));
+
+  // Index 1 is within all hosts but past the one healthy host.
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
+      lb_ptr, context_ptr, 0, 1));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
+      lb_ptr, context_ptr, 999, 0));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
+      lb_ptr, nullptr, 0, 0));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
+      nullptr, context_ptr, 0, 0));
+
+  // Only host3_ was attempted before, and it is the one healthy host at priority 1.
+  NiceMock<Upstream::MockLoadBalancerContext> priority_one_context;
+  ON_CALL(priority_one_context, shouldSelectAnotherHost(_)).WillByDefault(Return(false));
+  ON_CALL(priority_one_context, shouldSelectAnotherHost(testing::Ref(*host3_)))
+      .WillByDefault(Return(true));
+  auto* priority_one_context_ptr =
+      static_cast<Upstream::LoadBalancerContext*>(&priority_one_context);
+
+  EXPECT_TRUE(envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
+      lb_ptr, priority_one_context_ptr, 1, 0));
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
+      lb_ptr, priority_one_context_ptr, 0, 0));
+  // Priority 2 is one past the last host set.
+  EXPECT_FALSE(envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
+      lb_ptr, priority_one_context_ptr, 2, 0));
 }
 
 // =============================================================================
