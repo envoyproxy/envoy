@@ -503,13 +503,17 @@ EnvoyQuicServerStream::validateHeader(absl::string_view header_name,
   if (result != Http::HeaderUtility::HeaderValidationResult::ACCEPT) {
     return result;
   }
-  // Do request specific checks.
+#ifndef ENVOY_ENABLE_UHV
   result = Http::HeaderUtility::checkHeaderNameForUnderscores(
       header_name, headers_with_underscores_action_, stats_);
   if (result != Http::HeaderUtility::HeaderValidationResult::ACCEPT) {
     details_ = Http3ResponseCodeDetailValues::invalid_underscore;
     return result;
   }
+#else
+  // Workaround for gcc not understanding [[maybe_unused]] for class members.
+  (void)headers_with_underscores_action_;
+#endif
   ASSERT(!header_name.empty());
   if (!Http::HeaderUtility::isPseudoHeader(header_name)) {
     if (header_name == "cookie" && header_value.empty()) {
