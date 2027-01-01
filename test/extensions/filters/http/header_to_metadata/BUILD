@@ -47,3 +47,22 @@ envoy_extension_cc_test(
         "@envoy_api//envoy/extensions/filters/http/header_to_metadata/v3:pkg_cc_proto",
     ],
 )
+
+envoy_extension_cc_test(
+    name = "upstream_integration_test",
+    size = "large",
+    srcs = ["upstream_integration_test.cc"],
+    extension_names = ["envoy.filters.http.header_to_metadata"],
+    rbe_pool = {
+        "gcc": {"build": "linux_x64_small"},
+        "openssl": {"link": "linux_x64_small"},
+        "coverage": {"link": "linux_x64_large"},
+        "tsan": {"link": "linux_x64_small"},
+    },
+    deps = [
+        "//source/extensions/filters/http/header_mutation:config",
+        "//source/extensions/filters/http/header_to_metadata:config",
+        "//test/integration:http_integration_lib",
+        "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
+    ],
+)

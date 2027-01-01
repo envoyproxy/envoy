@@ -153,6 +153,40 @@ request_rules:
   cb(filter_callbacks);
 }
 
+// Tests that the filter is registered and constructible as an upstream HTTP filter.
+TEST(HeaderToMetadataFilterConfigTest, UpstreamFilter) {
+  auto* factory =
+      Registry::FactoryRegistry<Server::Configuration::UpstreamHttpFilterConfigFactory>::getFactory(
+          "envoy.filters.http.header_to_metadata");
+  ASSERT_NE(factory, nullptr);
+
+  const std::string yaml = R"EOF(
+response_rules:
+  - header: content-length
+    on_header_present:
+      metadata_namespace: test.upstream
+      key: content-length-present
+      value: 'true'
+      type: STRING
+    on_header_missing:
+      metadata_namespace: test.upstream
+      key: content-length-present
+      value: 'false'
+      type: STRING
+  )EOF";
+
+  HeaderToMetadataProtoConfig proto_config;
+  TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  testing::NiceMock<Server::Configuration::MockUpstreamFactoryContext> context;
+  Http::FilterFactoryCb cb =
+      Server::Configuration::createHttpFilterFactory(*factory, proto_config, "stats", context)
+          .value();
+  Http::MockFilterChainFactoryCallbacks filter_callbacks;
+  EXPECT_CALL(filter_callbacks, addStreamFilter(_));
+  cb(filter_callbacks);
+}
+
 // Tests that per route config properly overrides the global config.
 TEST(HeaderToMetadataFilterConfigTest, PerRouteConfig) {
   const std::string yaml = R"EOF(
