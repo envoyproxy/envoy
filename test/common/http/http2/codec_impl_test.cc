@@ -1618,6 +1618,92 @@ TEST_P(Http2CodecImplTest, ConnectionMetadataEmptyMapIsIgnored) {
   EXPECT_EQ(server_stats_store_.counter("http2.metadata_empty_frames").value(), 1);
 }
 
+TEST_P(Http2CodecImplTest, ConnectionMetadataIsIgnoredWhenNotAllowed) {
+  allow_metadata_ = false;
+  initialize();
+
+  const Http::MetadataMap metadata_map = {{"key", "value"}};
+  const Http2Frame metadata_frame = Http2Frame::makeMetadataFrameFromMetadataMap(
+      0, metadata_map, Http2Frame::MetadataFlags::EndMetadata);
+  const Http::MetadataMap empty_metadata_map;
+  const Http2Frame empty_metadata_frame = Http2Frame::makeMetadataFrameFromMetadataMap(
+      0, empty_metadata_map, Http2Frame::MetadataFlags::EndMetadata);
+
+  EXPECT_CALL(server_callbacks_, onMetadata(_)).Times(0);
+  Buffer::OwnedImpl c2s_nonempty(std::string(metadata_frame.begin(), metadata_frame.end()));
+  client_connection_.write(c2s_nonempty, false);
+  Buffer::OwnedImpl c2s_empty(
+      std::string(empty_metadata_frame.begin(), empty_metadata_frame.end()));
+  client_connection_.write(c2s_empty, false);
+
+  EXPECT_CALL(client_callbacks_, onMetadata(_)).Times(0);
+  Buffer::OwnedImpl s2c_nonempty(std::string(metadata_frame.begin(), metadata_frame.end()));
+  server_connection_.write(s2c_nonempty, false);
+  Buffer::OwnedImpl s2c_empty(
+      std::string(empty_metadata_frame.begin(), empty_metadata_frame.end()));
+  server_connection_.write(s2c_empty, false);
+
+  driveToCompletion();
+  EXPECT_TRUE(server_wrapper_->status_.ok());
+  EXPECT_TRUE(client_wrapper_->status_.ok());
+  EXPECT_EQ(server_stats_store_.counter("http2.metadata_empty_frames").value(), 0);
+  EXPECT_EQ(server_stats_store_.counter("http2.metadata_dropped").value(), 0);
+  EXPECT_EQ(client_stats_store_.counter("http2.metadata_empty_frames").value(), 0);
+  EXPECT_EQ(client_stats_store_.counter("http2.metadata_dropped").value(), 0);
+}
+
+TEST_P(Http2CodecImplTest, OversizedConnectionMetadataIsIgnoredWhenNotAllowed) {
+  allow_metadata_ = false;
+  server_http2_options_.mutable_max_metadata_size()->set_value(10);
+  client_http2_options_.mutable_max_metadata_size()->set_value(10);
+  initialize();
+
+  const Http::MetadataMap oversized_map = {{"oversized-key", "0123456789abcdef"}};
+  const Http2Frame metadata_frame = Http2Frame::makeMetadataFrameFromMetadataMap(
+      0, oversized_map, Http2Frame::MetadataFlags::EndMetadata);
+
+  EXPECT_CALL(server_callbacks_, onMetadata(_)).Times(0);
+  Buffer::OwnedImpl c2s_buf(std::string(metadata_frame.begin(), metadata_frame.end()));
+  client_connection_.write(c2s_buf, false);
+
+  EXPECT_CALL(client_callbacks_, onMetadata(_)).Times(0);
+  Buffer::OwnedImpl s2c_buf(std::string(metadata_frame.begin(), metadata_frame.end()));
+  server_connection_.write(s2c_buf, false);
+
+  driveToCompletion();
+  EXPECT_TRUE(server_wrapper_->status_.ok()) << server_wrapper_->status_;
+  EXPECT_TRUE(client_wrapper_->status_.ok()) << client_wrapper_->status_;
+}
+
+TEST_P(Http2CodecImplTest, StreamMetadataIsIgnoredWhenNotAllowed) {
+  allow_metadata_ = false;
+  initialize();
+
+  TestRequestHeaderMapImpl request_headers;
+  HttpTestUtility::addDefaultHeaders(request_headers);
+  EXPECT_CALL(request_decoder_, decodeHeaders_(_, false));
+  EXPECT_OK(request_encoder_->encodeHeaders(request_headers, false));
+  driveToCompletion();
+
+  const Http::MetadataMap metadata_map = {{"key", "value"}};
+  const Http2Frame stream_metadata_frame = Http2Frame::makeMetadataFrameFromMetadataMap(
+      1, metadata_map, Http2Frame::MetadataFlags::EndMetadata);
+
+  EXPECT_CALL(request_decoder_, decodeMetadata_(_)).Times(0);
+  Buffer::OwnedImpl c2s_buf(
+      std::string(stream_metadata_frame.begin(), stream_metadata_frame.end()));
+  client_connection_.write(c2s_buf, false);
+
+  EXPECT_CALL(response_decoder_, decodeMetadata_(_)).Times(0);
+  Buffer::OwnedImpl s2c_buf(
+      std::string(stream_metadata_frame.begin(), stream_metadata_frame.end()));
+  server_connection_.write(s2c_buf, false);
+
+  driveToCompletion();
+  EXPECT_TRUE(server_wrapper_->status_.ok()) << server_wrapper_->status_;
+  EXPECT_TRUE(client_wrapper_->status_.ok()) << client_wrapper_->status_;
+}
+
 // Validate the keepalive PINGs are sent and received correctly.
 TEST_P(Http2CodecImplTest, ConnectionKeepalive) {
   expect_buffered_data_on_teardown_ = true;
