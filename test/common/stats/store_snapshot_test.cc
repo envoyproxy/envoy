@@ -216,20 +216,30 @@ TEST_F(StoreSnapshotTest, StatSnapshotDestroyedOffMainThread) {
   EXPECT_EQ(root_refs, root.use_count());
 }
 
-// Threads list the stats of a store over and over while the main thread creates and deletes their
-// scopes. Meaningful primarily under TSAN and ASAN.
+// Threads list the stats of a store while the main thread removes a scope they are all holding
+// snapshots of, then continue taking snapshots across scope churn. Meaningful primarily under TSAN
+// and ASAN.
 TEST_F(StoreSnapshotTest, ThreadedSnapshotsDuringScopeChurn) {
   constexpr uint32_t kThreads = 4;
   constexpr uint32_t kRounds = 200;
   Counter& root = store_.rootScope()->counterFromString("root");
   const uint32_t root_refs = root.use_count();
+  ScopeSharedPtr pinned_scope = makeStats(store_);
   std::atomic<bool> done{false};
-  absl::BlockingCounter started(kThreads);
+  absl::BlockingCounter observed_pinned(kThreads);
+  absl::Notification pinned_scope_removed;
+  absl::BlockingCounter started_churn(kThreads);
   std::vector<Thread::ThreadPtr> threads;
   Thread::ThreadFactory& thread_factory = Thread::threadFactoryForTest();
   for (uint32_t i = 0; i < kThreads; ++i) {
-    threads.push_back(thread_factory.createThread([this, &done, &started]() {
-      started.DecrementCount();
+    threads.push_back(thread_factory.createThread([&]() {
+      {
+        const StoreSnapshot snapshot(store_, /*include_text_readouts=*/true);
+        EXPECT_THAT(names(snapshot.counters()), UnorderedElementsAre("root", "scope.counter"));
+        observed_pinned.DecrementCount();
+        pinned_scope_removed.WaitForNotification();
+      }
+      started_churn.DecrementCount();
       do {
         const StoreSnapshot snapshot(store_, /*include_text_readouts=*/true);
         for (const Counter& counter : snapshot.counters()) {
@@ -238,7 +248,10 @@ TEST_F(StoreSnapshotTest, ThreadedSnapshotsDuringScopeChurn) {
       } while (!done);
     }));
   }
-  started.Wait();
+  observed_pinned.Wait();
+  pinned_scope.reset();
+  pinned_scope_removed.Notify();
+  started_churn.Wait();
   for (uint32_t i = 0; i < kRounds; ++i) {
     makeStats(store_).reset();
   }
