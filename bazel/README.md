@@ -815,6 +815,31 @@ One caveat to note is that the Git SHA1 is truncated to 16 bytes today as a
 result of the workaround in place for
 https://github.com/bazelbuild/bazel/issues/2805.
 
+## Enable Abseil hardening in optimized builds
+
+Abseil normally disables its hardening checks under `NDEBUG`. To keep both
+`ABSL_HARDENING_ASSERT` and `ABSL_HARDENING_ASSERT_SLOW` enabled, prepare a private
+copy of the Abseil module selected by Envoy's lockfile. Run from the Envoy root:
+
+```bash
+set -e
+workdir=$(mktemp -d)
+python3 tools/dependency/prepare_hardened_abseil.py "$workdir/abseil"
+override="--override_repository=abseil-cpp=$workdir/abseil"
+bazel test -c opt "$override" //test/common/common:abseil_hardening_test
+bazel build -c opt "$override" //source/exe:envoy-static
+```
+
+The helper sets `ABSL_OPTION_HARDENED` to `1` in the copy's `absl/base/options.h`.
+The [Abseil options guide](https://abseil.io/docs/cpp/guides/options) requires
+one configuration across the whole program. Use the same override for every
+build and test in this profile. Do not mix in libraries built with other Abseil
+options. Prepare a fresh copy after changing dependencies.
+
+These checks have a runtime cost and can terminate the process on failure.
+Omit the override to return to the default build. The helper does not change the
+checked-in dependency versions or Bazel's shared cache.
+
 # Coverage builds
 
 To generate coverage results, make sure you are using a Clang toolchain and have `llvm-cov` and

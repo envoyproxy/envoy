@@ -32,6 +32,14 @@ envoy_cc_test(
     ],
 )
 
+# The default configuration deliberately does not enable release hardening.
+envoy_cc_test(
+    name = "abseil_hardening_test",
+    srcs = ["abseil_hardening_test.cc"],
+    tags = ["manual"],
+    deps = ["@abseil-cpp//absl/base:core_headers"],
+)
+
 envoy_cc_test(
     name = "assert_test",
     srcs = ["assert_test.cc"],
