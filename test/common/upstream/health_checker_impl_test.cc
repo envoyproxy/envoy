@@ -5308,7 +5308,9 @@ TEST(PayloadMatcher, loadSinglePayload) {
   {
     envoy::config::core::v3::HealthCheck::Payload single_payload;
     single_payload.set_text("gg");
+    EXPECT_THAT(PayloadMatcher::loadProtoBytes(single_payload).status(), Not(IsOk()));
 
+    single_payload.set_text(std::string("390\0", 4));
     EXPECT_THAT(PayloadMatcher::loadProtoBytes(single_payload).status(), Not(IsOk()));
   }
 }

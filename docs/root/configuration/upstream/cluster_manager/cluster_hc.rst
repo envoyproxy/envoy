@@ -13,7 +13,8 @@ Health checking
 TCP health checking
 -------------------
 
-The type of matching performed is the following:
+In the ``text`` field of a ``send`` or ``receive`` payload, use two hexadecimal digits per byte
+with no spaces. For example, ``0101`` sends two bytes, each with the value ``0x01``.
 
 .. yamlinclude:: _include/cluster-hc-tcp.yaml
     :path: static_resources.clusters[name=service].health_checks[0].tcp_health_check
