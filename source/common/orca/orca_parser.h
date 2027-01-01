@@ -2,6 +2,7 @@
 
 #include "envoy/http/header_map.h"
 
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "xds/data/orca/v3/orca_load_report.pb.h"
 
@@ -23,7 +24,13 @@ static constexpr absl::string_view kMemUtilizationField = "mem_utilization";
 static constexpr absl::string_view kEpsField = "eps";
 static constexpr absl::string_view kRpsFractionalField = "rps_fractional";
 static constexpr absl::string_view kNamedMetricsFieldPrefix = "named_metrics.";
+static constexpr absl::string_view kRequestCostPrefix = "request_cost.";
 static constexpr absl::string_view kUtilizationPrefix = "utilization.";
+
+// Returns an error if the report has a NaN or infinite value, or a negative value in a field that
+// OrcaLoadReport requires to be non-negative. Every report received from a backend must pass this
+// check before it is used, whatever format or stream it arrived on.
+absl::Status validateOrcaLoadReport(const xds::data::orca::v3::OrcaLoadReport& report);
 
 // Parses ORCA load metrics from a header map into an OrcaLoadReport proto.
 // Supports native HTTP, JSON and serialized binary formats.

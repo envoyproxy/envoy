@@ -12,6 +12,7 @@
 #include "source/common/http/utility.h"
 #include "source/common/network/transport_socket_options_impl.h"
 #include "source/common/network/utility.h"
+#include "source/common/orca/orca_parser.h"
 #include "source/common/protobuf/protobuf.h"
 #include "source/common/upstream/host_utility.h"
 
@@ -384,6 +385,13 @@ void OrcaOobManager::OobSession::onReport(const xds::data::orca::v3::OrcaLoadRep
   parent_.oob_stats_.reports_received_.inc();
   backoff_->reset();
   inactivity_timer_->enableTimer(parent_.config_.reporting_period * kInactivityWatchdogMultiplier);
+  const absl::Status valid = Envoy::Orca::validateOrcaLoadReport(report);
+  if (!valid.ok()) {
+    parent_.oob_stats_.report_errors_.inc();
+    ENVOY_LOG_PERIODIC(error, std::chrono::seconds(10), "Invalid OOB ORCA report: {} for host {}",
+                       valid.message(), host_->address()->asString());
+    return;
+  }
   // Deliver to every ORCA-interested HostLbPolicyData (empty stream_info; OOB has no downstream
   // stream). No recipient, or any recipient rejecting, counts as a report error.
   bool had_recipient = false;
