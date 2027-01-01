@@ -995,6 +995,7 @@ TEST_F(OAuth2Test, DefaultAuthScope) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN + ";path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -1117,6 +1118,7 @@ TEST_F(OAuth2Test, CustomCsrfTokenExpiresIn) {
   // Verify that the CSRF token cookie (OauthNonce) expiration is set to the custom value.
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN +
            ";path=/;Max-Age=" + std::to_string(custom_csrf_token_expires_in) + ";secure;HttpOnly"},
@@ -1188,6 +1190,7 @@ TEST_F(OAuth2Test, CustomCodeVerifierTokenExpiresIn) {
   // Verify that the CSRF token cookie (OauthNonce) expiration is set to the custom value.
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN + ";path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -1251,6 +1254,7 @@ TEST_F(OAuth2Test, PreservesQueryParametersInAuthorizationEndpoint) {
   // Verify that the foo=bar query parameter is preserved in the redirect.
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN + ";path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -1313,6 +1317,7 @@ TEST_F(OAuth2Test, PreservesQueryParametersInAuthorizationEndpointWithUrlEncodin
   // Verify that the foo=bar query parameter is preserved in the redirect.
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN + ";path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -1334,6 +1339,24 @@ TEST_F(OAuth2Test, PreservesQueryParametersInAuthorizationEndpointWithUrlEncodin
            TEST_DEFAULT_SCOPE + "&state=" + TEST_ENCODED_STATE},
   };
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(HeaderMapEqualRef(&response_headers), true));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers, false));
+}
+
+TEST_F(OAuth2Test, RedirectNoStoreDisabled) {
+  TestScopedRuntime scoped_runtime;
+  scoped_runtime.mergeValues({{"envoy.reloadable_features.oauth2_redirect_no_store", "false"}});
+  Http::TestRequestHeaderMapImpl request_headers{{":path", "/_signout"},
+                                                 {":authority", "traffic.example.com"},
+                                                 {":method", "GET"},
+                                                 {":scheme", "https"}};
+
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
+      .WillOnce([](Http::ResponseHeaderMap& headers, bool) {
+        EXPECT_EQ(headers.getStatusValue(), "302");
+        EXPECT_TRUE(headers.get(Http::CustomHeaders::get().CacheControl).empty());
+      });
 
   EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
             filter_->decodeHeaders(request_headers, false));
@@ -1362,6 +1385,9 @@ TEST_F(OAuth2Test, RequestSignout) {
   EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, true))
       .WillOnce([&](Http::ResponseHeaderMap& headers, bool) {
         EXPECT_EQ(headers.Status()->value(), "302");
+        const auto cache_control = headers.get(Http::CustomHeaders::get().CacheControl);
+        ASSERT_EQ(cache_control.size(), 1);
+        EXPECT_EQ(cache_control[0]->value().getStringView(), "no-store");
         EXPECT_EQ(headers.get(Http::Headers::get().SetCookie).size(), 11);
         EXPECT_EQ(headers.get(Http::Headers::get().Location)[0]->value().getStringView(),
                   "https://traffic.example.com/");
@@ -1448,6 +1474,7 @@ TEST_P(OAuth2LogoutTest, RequestSignoutWhenEndSessionEndpointIsConfigured) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=deleted; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT"},
       {Http::Headers::get().SetCookie.get(),
@@ -1510,6 +1537,7 @@ TEST_P(OAuth2LogoutTest, RequestSignoutWithCustomPostLogoutRedirectUri) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=deleted; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT"},
       {Http::Headers::get().SetCookie.get(),
@@ -1570,6 +1598,7 @@ TEST_P(OAuth2LogoutTest, RequestSignoutWithFormattedPostLogoutRedirectUri) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=deleted; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT"},
       {Http::Headers::get().SetCookie.get(),
@@ -1631,6 +1660,7 @@ TEST_P(OAuth2LogoutTest, RequestSignoutWithDisabledPostLogoutRedirectUri) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=deleted; path=/; expires=Thu, 01 Jan 1970 00:00:00 GMT"},
       {Http::Headers::get().SetCookie.get(),
@@ -2097,6 +2127,7 @@ TEST_F(OAuth2Test, SetBearerToken) {
   // state and method of the original request, including the query string parameters.
   Http::TestRequestHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(), "OauthHMAC="
                                              "4TKyxPV/F7yyvr0XgJ2bkWFOc8t4IOFen1k29b84MAQ=;"
                                              "path=/;Max-Age=600;secure;HttpOnly"},
@@ -2668,6 +2699,7 @@ TEST_F(OAuth2Test, SetBearerTokenWithDisableTokenEncryptionConfig) {
 
   Http::TestRequestHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(), "OauthHMAC="
                                              "4TKyxPV/F7yyvr0XgJ2bkWFOc8t4IOFen1k29b84MAQ=;"
                                              "path=/;Max-Age=600;secure;HttpOnly"},
@@ -2722,6 +2754,7 @@ TEST_F(OAuth2Test, OAuthErrorNonOAuthHttpCallback) {
   // This is the immediate response - a redirect to the auth cluster.
   Http::TestResponseHeaderMapImpl first_response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN + ";path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -2786,6 +2819,7 @@ TEST_F(OAuth2Test, OAuthErrorNonOAuthHttpCallback) {
   // state and method of the original request, including the query string parameters.
   Http::TestRequestHeaderMapImpl second_response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(), "OauthHMAC="
                                              "fV62OgLipChTQQC3UFgDp+l5sCiSb3zt7nCoJiVivWw=;"
                                              "path=/;Max-Age=;secure;HttpOnly"},
@@ -3253,6 +3287,7 @@ TEST_F(OAuth2Test, RedirectToOAuthServerWithInvalidCSRFToken) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN + ";path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -3438,6 +3473,7 @@ TEST_F(OAuth2AllowedDomainsTest, AllowedRedirectDomainsHappyPath) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN + ";path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -3489,6 +3525,7 @@ TEST_F(OAuth2AllowedDomainsTest, AllowedDomainsEmptyListIsNoOp) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN + ";path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -3624,6 +3661,7 @@ TEST_F(OAuth2AllowedDomainsTest, ForwardedHeadersDriveRedirectAndState) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN + ";path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -3966,6 +4004,7 @@ TEST_F(OAuth2Test, OAuthTestUpdatePathAfterSuccess) {
 
   Http::TestRequestHeaderMapImpl expected_response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().Location.get(),
        "https://traffic.example.com/original_path?var1=1&var2=2"},
       {Http::Headers::get().SetCookie.get(),
@@ -4028,6 +4067,7 @@ TEST_F(OAuth2Test, OAuthTestFullFlowPostWithCookieDomain) {
   // This is the immediate response - a redirect to the auth cluster.
   Http::TestResponseHeaderMapImpl first_response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN +
            ";domain=example.com;path=/;Max-Age=600;secure;HttpOnly"},
@@ -4099,6 +4139,7 @@ TEST_F(OAuth2Test, OAuthTestFullFlowPostWithCookieDomain) {
   // state and method of the original request, including the query string parameters.
   Http::TestRequestHeaderMapImpl second_response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=seD1HFQMr2pDwXgZKYQ1+D8R/p8tCa2fO8xTmfAgAUg=;"
        "domain=example.com;path=/;Max-Age=10;secure;HttpOnly"},
@@ -4162,6 +4203,7 @@ TEST_F(OAuth2Test, OAuthTestFullFlowPostWithSpecialCharactersForJson) {
   // This is the immediate response - a redirect to the auth cluster.
   Http::TestResponseHeaderMapImpl first_response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN + ";path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -4234,6 +4276,7 @@ TEST_F(OAuth2Test, OAuthTestFullFlowPostWithSpecialCharactersForJson) {
   // state and method of the original request, including the query string parameters.
   Http::TestRequestHeaderMapImpl second_response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(), "OauthHMAC="
                                              "UzbL/bzvWEP8oaoPDfQrD0zu6zC6m0yBOowKx1Mdr6o=;"
                                              "path=/;Max-Age=10;secure;HttpOnly"},
@@ -4299,6 +4342,7 @@ TEST_F(OAuth2Test, SetCookieIgnoresIdTokenWhenDisabledAccessToken) {
   // Expected response after the callback & validation is complete - verifying id-token is not set.
   Http::TestRequestHeaderMapImpl expected_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(), "OauthHMAC="
                                              "kEbe8eYQkIkoHDQSzf1e38bSXNrgFCSEUWHZtEX6Q4c=;"
                                              "path=/;Max-Age=600;secure;HttpOnly"},
@@ -4365,6 +4409,7 @@ TEST_F(OAuth2Test, SetCookieIgnoresTokensWhenAllTokensAreDisabled1) {
   // Expected response after the callback & validation is complete - verifying tokens are not set.
   Http::TestRequestHeaderMapImpl expected_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(), "OauthHMAC="
                                              "Crs4S83olTGsGL7jbxBWw37gvuv0P2WbOvGTr/F6Z0o=;"
                                              "path=/;Max-Age=600;secure;HttpOnly"},
@@ -4413,6 +4458,7 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokens) {
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -4455,6 +4501,7 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensUseRefreshToken) {
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -4503,6 +4550,7 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensUseRefreshTokenAndDefaultRefr
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -4569,6 +4617,7 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensUseRefreshTokenAndRefreshToke
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -4635,6 +4684,7 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensUseRefreshTokenAndExpiredRefr
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -4699,6 +4749,7 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensUseRefreshTokenAndNoExpClaimI
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -4766,6 +4817,7 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensIdTokenExpiresInFromJwt) {
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -4847,6 +4899,7 @@ TEST_F(OAuth2Test, OAuthAccessTokenSuccessWithTokensIdTokenUsesAccessTokenExpiry
 
   Http::TestRequestHeaderMapImpl expected_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -4913,6 +4966,7 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensExpiredIdToken) {
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -4979,6 +5033,7 @@ TEST_F(OAuth2Test, OAuthAccessTokenSucessWithTokensNoExpClaimInIdToken) {
   // Expected response after the callback is complete.
   Http::TestRequestHeaderMapImpl expected_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -5099,6 +5154,7 @@ TEST_F(OAuth2Test, OAuthTestFullFlowWithUseRefreshToken) {
   // This is the immediate response - a redirect to the auth cluster.
   Http::TestResponseHeaderMapImpl first_response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN + ";path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -5165,6 +5221,7 @@ TEST_F(OAuth2Test, OAuthTestFullFlowWithUseRefreshToken) {
   // state and method of the original request, including the query string parameters.
   Http::TestRequestHeaderMapImpl second_response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(), "OauthHMAC="
                                              "fV62OgLipChTQQC3UFgDp+l5sCiSb3zt7nCoJiVivWw=;"
                                              "path=/;Max-Age=;secure;HttpOnly"},
@@ -5298,6 +5355,7 @@ TEST_F(OAuth2Test, OAuthTestRefreshAccessTokenFail) {
 
   Http::TestResponseHeaderMapImpl redirect_response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN + ";path=/;Max-Age=600;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(),
@@ -5677,6 +5735,7 @@ TEST_F(OAuth2Test, AllCookiesStrictSameSite) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly;SameSite=Strict"},
       {Http::Headers::get().SetCookie.get(),
@@ -5729,6 +5788,7 @@ TEST_F(OAuth2Test, AllCookiesNoneSameSite) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly;SameSite=None"},
       {Http::Headers::get().SetCookie.get(),
@@ -5780,6 +5840,7 @@ TEST_F(OAuth2Test, AllCookiesLaxSameSite) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly;SameSite=Lax"},
       {Http::Headers::get().SetCookie.get(),
@@ -5831,6 +5892,7 @@ TEST_F(OAuth2Test, MixedCookieSameSiteWithDisabled) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly;SameSite=Lax"},
       {Http::Headers::get().SetCookie.get(),
@@ -5882,6 +5944,7 @@ TEST_F(OAuth2Test, MixedCookieSameSiteWithoutDisabled) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly;SameSite=Lax"},
       {Http::Headers::get().SetCookie.get(),
@@ -5939,6 +6002,7 @@ TEST_F(OAuth2Test, AllCookiesPartitioned) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly;SameSite=None;Partitioned"},
       {Http::Headers::get().SetCookie.get(),
@@ -5995,6 +6059,7 @@ TEST_F(OAuth2Test, MixedCookiesPartitioned) {
 
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=" + oauthHMAC + "path=/;Max-Age=600;secure;HttpOnly;SameSite=None;Partitioned"},
       {Http::Headers::get().SetCookie.get(),
@@ -6046,6 +6111,7 @@ TEST_F(OAuth2Test, CSRFSameSiteWithCookieDomain) {
   // This is the immediate response - a redirect to the auth cluster.
   Http::TestResponseHeaderMapImpl first_response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthNonce.00000000075bcd15=" + TEST_CSRF_TOKEN +
            ";domain=example.com;path=/;Max-Age=600;secure;HttpOnly;SameSite=Strict"},
@@ -6121,6 +6187,7 @@ TEST_F(OAuth2Test, CookiesDeletedWhenTokensCleared) {
   // Expect to clear the headers
   Http::TestResponseHeaderMapImpl response_headers{
       {Http::Headers::get().Status.get(), "302"},
+      {Http::CustomHeaders::get().CacheControl.get(), "no-store"},
       {Http::Headers::get().SetCookie.get(),
        "OauthHMAC=8p68j+W60Z7OJUXYNYpVQfkb+XRUm01bM0M/xzTRVBU=;path=/;Max-Age=10;secure;HttpOnly"},
       {Http::Headers::get().SetCookie.get(), "OauthExpires=10;path=/;Max-Age=10;secure;HttpOnly"},
