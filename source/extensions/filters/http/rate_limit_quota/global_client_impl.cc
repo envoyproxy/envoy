@@ -243,6 +243,7 @@ bool protoTokenBucketsEq(const ::envoy::type::v3::TokenBucket& new_tb,
                          const ::envoy::type::v3::TokenBucket& old_tb) {
   return (new_tb.max_tokens() == old_tb.max_tokens() &&
           new_tb.tokens_per_fill().value() == old_tb.tokens_per_fill().value() &&
+          new_tb.fill_interval().seconds() == old_tb.fill_interval().seconds() &&
           new_tb.fill_interval().nanos() == old_tb.fill_interval().nanos());
 }
 
@@ -251,10 +252,10 @@ createTokenBucketFromAction(const RateLimitStrategy& strategy, TimeSource& time_
                             const AtomicTokenBucketImpl* existing_token_bucket) {
   const auto& token_bucket = strategy.token_bucket();
   const auto& interval_proto = token_bucket.fill_interval();
-  // Convert absl::duration to int64_t seconds
-  int64_t fill_interval_sec = absl::ToInt64Seconds(absl::Seconds(interval_proto.seconds()) +
-                                                   absl::Nanoseconds(interval_proto.nanos()));
-  double fill_rate_per_sec =
+  // The interval can be shorter than one second.
+  const double fill_interval_sec = absl::ToDoubleSeconds(absl::Seconds(interval_proto.seconds()) +
+                                                         absl::Nanoseconds(interval_proto.nanos()));
+  const double fill_rate_per_sec =
       static_cast<double>(token_bucket.tokens_per_fill().value()) / fill_interval_sec;
 
   uint64_t max_tokens = token_bucket.max_tokens();
