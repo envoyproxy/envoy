@@ -82,11 +82,18 @@ Notice that *B*, the buffer value added to the minRTT, allows for normal varianc
 latencies by requiring the sampled latencies the exceed the minRTT by some configurable threshold
 before decreasing the gradient value.
 
-The buffer will be a percentage of the measured minRTT value whose value is modified via the buffer field in the :ref:`minRTT calculation parameters <envoy_v3_api_msg_extensions.filters.http.adaptive_concurrency.v3.GradientControllerConfig.MinimumRTTCalculationParams>`. The buffer is calculated as follows:
+The buffer is the larger of a percentage of minRTT and the optional absolute
+:ref:`min_latency_delta
+<envoy_v3_api_field_extensions.filters.http.adaptive_concurrency.v3.GradientControllerConfig.MinimumRTTCalculationParams.min_latency_delta>`.
 
 .. math::
 
-    B = minRTT * buffer_{pct}
+    B = \max(minRTT * buffer_{pct}, min\_latency\_delta)
+
+With a minRTT of 4ms, a 100% relative buffer contributes 4ms. Setting ``min_latency_delta`` to 20ms
+makes the buffered minRTT 24ms. This can tolerate ordinary network or scheduling noise on
+low-latency services without requiring an extremely large relative buffer. Leaving
+``min_latency_delta`` unset or setting it to zero preserves the percentage-only behavior.
 
 The gradient value is then used to update the concurrency limit via:
 
