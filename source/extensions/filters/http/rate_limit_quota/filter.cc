@@ -143,7 +143,7 @@ RateLimitQuotaFilter::recordBucketUsage(const Matcher::ActionConstSharedPtr& mat
   std::shared_ptr<CachedBucket> cached_bucket = client_->getBucket(bucket_id);
   if (cached_bucket != nullptr) {
     // Found the cached bucket entry.
-    return processCachedBucket(deny_response_settings, *cached_bucket);
+    return processCachedBucket(deny_response_settings, *cached_bucket, is_preview_match);
   }
 
   // New buckets should have a configured default action pulled from
@@ -325,7 +325,7 @@ bool RateLimitQuotaFilter::shouldAllowRequest(const CachedBucket& cached_bucket)
 
 Http::FilterHeadersStatus
 RateLimitQuotaFilter::processCachedBucket(const DenyResponseSettings& deny_response_settings,
-                                          CachedBucket& cached_bucket) {
+                                          CachedBucket& cached_bucket, bool is_preview_match) {
   // The QuotaUsage of a cached bucket should never be null. If it is due to a
   // bug, this will crash.
   std::shared_ptr<QuotaUsage> quota_usage = cached_bucket.quota_usage;
@@ -336,6 +336,10 @@ RateLimitQuotaFilter::processCachedBucket(const DenyResponseSettings& deny_respo
   }
 
   incrementAtomic(quota_usage->num_requests_denied);
+  if (is_preview_match) {
+    // Preserve the would-deny result for preview logging without emitting a local reply.
+    return Envoy::Http::FilterHeadersStatus::StopIteration;
+  }
   // TODO(tyxia) Build the customized response based on
   // `DenyResponseSettings` if it is configured.
   return sendDenyResponse(callbacks_, deny_response_settings,

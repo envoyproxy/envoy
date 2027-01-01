@@ -77,7 +77,7 @@ public:
 
 private:
   Http::FilterHeadersStatus processCachedBucket(const DenyResponseSettings& deny_response_settings,
-                                                CachedBucket& cached_bucket);
+                                                CachedBucket& cached_bucket, bool is_preview_match);
   bool shouldAllowRequest(const CachedBucket& cached_bucket);
   // Handle the first Matcher that's marked with keep_matching as a preview.
   void handlePreviewMatch(const Matcher::ActionConstSharedPtr& skipped_action);

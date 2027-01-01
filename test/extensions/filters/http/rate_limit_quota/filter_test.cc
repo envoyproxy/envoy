@@ -23,6 +23,7 @@
 #include "test/mocks/http/mocks.h"
 #include "test/mocks/server/factory_context.h"
 #include "test/test_common/logging.h"
+#include "test/test_common/simulated_time_system.h"
 #include "test/test_common/status_utility.h"
 #include "test/test_common/utility.h"
 
@@ -195,6 +196,111 @@ public:
   Http::TestRequestHeaderMapImpl default_headers_{
       {":method", "GET"}, {":path", "/"}, {":scheme", "http"}, {":authority", "host"}};
 };
+
+BucketId bucketIdFromMap(const absl::flat_hash_map<std::string, std::string>& bucket_ids_map);
+
+enum class PreviewQuotaPolicy { None, AllowAll, DenyAll, ExhaustedToken };
+
+struct PreviewEnforcementCase {
+  const char* name;
+  PreviewQuotaPolicy preview;
+  bool enforced_allows;
+};
+
+class PreviewBucketEnforcementTest : public Event::TestUsingSimulatedTime,
+                                     public FilterTest,
+                                     public testing::WithParamInterface<PreviewEnforcementCase> {
+protected:
+  std::shared_ptr<CachedBucket>
+  makeBucket(const BucketId& id, bool allows,
+             std::shared_ptr<AtomicTokenBucketImpl> limiter = nullptr) {
+    auto action = std::make_unique<BucketAction>();
+    *action->mutable_bucket_id() = id;
+    auto* strategy = action->mutable_quota_assignment_action()->mutable_rate_limit_strategy();
+    if (limiter != nullptr) {
+      auto* token_bucket = strategy->mutable_token_bucket();
+      token_bucket->set_max_tokens(1);
+      token_bucket->mutable_tokens_per_fill()->set_value(1);
+      token_bucket->mutable_fill_interval()->set_seconds(60);
+    } else {
+      strategy->set_blanket_rule(allows ? RateLimitStrategy::ALLOW_ALL
+                                        : RateLimitStrategy::DENY_ALL);
+    }
+    BucketAction default_action;
+    *default_action.mutable_bucket_id() = id;
+    default_action.mutable_quota_assignment_action()
+        ->mutable_rate_limit_strategy()
+        ->set_blanket_rule(RateLimitStrategy::ALLOW_ALL);
+    return std::make_shared<CachedBucket>(
+        id, std::make_shared<QuotaUsage>(0, 0, std::chrono::nanoseconds::zero()), std::move(action),
+        nullptr, std::chrono::milliseconds::zero(), default_action, std::move(limiter));
+  }
+};
+
+TEST_P(PreviewBucketEnforcementTest, CachedPreviewNeverReplies) {
+  const auto& test_case = GetParam();
+  const bool has_preview = test_case.preview != PreviewQuotaPolicy::None;
+  addMatcherConfig(has_preview ? MatcherConfigType::ValidPreview : MatcherConfigType::Valid);
+  createFilter();
+  absl::flat_hash_map<std::string, std::string> entries = {{"environment", "staging"},
+                                                           {"group", "envoy"}};
+  buildCustomHeader(entries);
+  entries.insert({"name", "prod"});
+  const BucketId enforced_id = bucketIdFromMap(entries);
+  entries.insert({"preview_name", "preview_test"});
+  const BucketId preview_id = bucketIdFromMap(entries);
+  const size_t enforced_hash = hashBucketId(enforced_id);
+  const size_t preview_hash = hashBucketId(preview_id);
+  ASSERT_NE(enforced_hash, preview_hash);
+
+  std::shared_ptr<AtomicTokenBucketImpl> limiter;
+  if (test_case.preview == PreviewQuotaPolicy::ExhaustedToken) {
+    limiter = std::make_shared<AtomicTokenBucketImpl>(1, simTime(), 1.0 / 60.0);
+    ASSERT_TRUE(limiter->consume());
+    ASSERT_FALSE(limiter->consume());
+  }
+  auto preview = makeBucket(preview_id, test_case.preview == PreviewQuotaPolicy::AllowAll, limiter);
+  auto enforced = makeBucket(enforced_id, test_case.enforced_allows);
+  EXPECT_CALL(*mock_local_client_,
+              createBucket(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
+      .Times(0);
+  EXPECT_CALL(*mock_local_client_, getBucket(enforced_hash)).WillOnce(testing::Return(enforced));
+  if (has_preview) {
+    EXPECT_CALL(*mock_local_client_, getBucket(preview_hash)).WillOnce(testing::Return(preview));
+  } else {
+    EXPECT_CALL(*mock_local_client_, getBucket(preview_hash)).Times(0);
+  }
+  if (test_case.enforced_allows) {
+    EXPECT_CALL(decoder_callbacks_,
+                sendLocalReply(testing::_, testing::_, testing::_, testing::_, testing::_))
+        .Times(0);
+  } else {
+    EXPECT_CALL(decoder_callbacks_, sendLocalReply(::Envoy::Http::Code::TooManyRequests, testing::_,
+                                                   testing::_, testing::_, testing::_));
+  }
+
+  EXPECT_EQ(test_case.enforced_allows ? ::Envoy::Http::FilterHeadersStatus::Continue
+                                      : ::Envoy::Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(default_headers_, false));
+  EXPECT_EQ(test_case.enforced_allows ? 1 : 0,
+            enforced->quota_usage->num_requests_allowed.load(std::memory_order_relaxed));
+  EXPECT_EQ(test_case.enforced_allows ? 0 : 1,
+            enforced->quota_usage->num_requests_denied.load(std::memory_order_relaxed));
+  EXPECT_EQ(has_preview && test_case.preview == PreviewQuotaPolicy::AllowAll ? 1 : 0,
+            preview->quota_usage->num_requests_allowed.load(std::memory_order_relaxed));
+  EXPECT_EQ(has_preview && test_case.preview != PreviewQuotaPolicy::AllowAll ? 1 : 0,
+            preview->quota_usage->num_requests_denied.load(std::memory_order_relaxed));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    PreviewPolicies, PreviewBucketEnforcementTest,
+    testing::Values(
+        PreviewEnforcementCase{"PreviewDenyAll", PreviewQuotaPolicy::DenyAll, true},
+        PreviewEnforcementCase{"PreviewExhaustedToken", PreviewQuotaPolicy::ExhaustedToken, true},
+        PreviewEnforcementCase{"PreviewAllowControl", PreviewQuotaPolicy::AllowAll, true},
+        PreviewEnforcementCase{"NoPreviewAllowControl", PreviewQuotaPolicy::None, true},
+        PreviewEnforcementCase{"NoPreviewDenyControl", PreviewQuotaPolicy::None, false}),
+    [](const testing::TestParamInfo<PreviewEnforcementCase>& info) { return info.param.name; });
 
 TEST_F(FilterTest, EmptyMatcherConfig) {
   addMatcherConfig(MatcherConfigType::Empty);
