@@ -53,6 +53,19 @@ public:
   mutable Router::GenericConnPoolPtr pool_;
 };
 
+class MockHttpUpstream : public Router::GenericUpstream {
+public:
+  MOCK_METHOD(void, encodeData, (Buffer::Instance&, bool), (override));
+  MOCK_METHOD(void, encodeMetadata, (const Http::MetadataMapVector&), (override));
+  MOCK_METHOD(Http::Status, encodeHeaders, (const Http::RequestHeaderMap&, bool), (override));
+  MOCK_METHOD(void, encodeTrailers, (const Http::RequestTrailerMap&), (override));
+  MOCK_METHOD(void, enableTcpTunneling, (), (override));
+  MOCK_METHOD(void, readDisable, (bool), (override));
+  MOCK_METHOD(void, resetStream, (), (override));
+  MOCK_METHOD(void, setAccount, (Buffer::BufferMemoryAccountSharedPtr), (override));
+  MOCK_METHOD(const StreamInfo::BytesMeterSharedPtr&, bytesMeter, (), (override));
+};
+
 class MockRouterContext : public Router::MockRouterFilterInterface,
                           public Upstream::MockLoadBalancerContext {};
 
@@ -72,7 +85,44 @@ protected:
   Router::GenericConnPoolPtr create(Upstream::LoadBalancerContext* context) {
     return factory_.createGenericConnPool(
         nullptr, cluster_, Router::GenericConnPoolFactory::UpstreamProtocol::HTTP,
-        Upstream::ResourcePriority::Default, Http::Protocol::Http11, context, PoolConfig{});
+        Upstream::ResourcePriority::Default, Http::Protocol::Http11, context, config_);
+  }
+
+  // The state of an accepted tunnel, as published on its upstream connection.
+  void acceptedTunnel(bool peer_draining) {
+    auto state = std::make_shared<ConnectState>();
+    if (peer_draining) {
+      state->setPeerDraining();
+    }
+    upstream_info_.filterState()->setData(ConnectState::Key, state,
+                                          StreamInfo::FilterState::LifeSpan::Connection);
+  }
+
+  void expectRetryState(uint32_t attempt, uint32_t retries,
+                        uint32_t retry_on = Router::RetryPolicy::RETRY_ON_CONNECT_FAILURE,
+                        bool response_started = false, uint64_t buffer_limit = 0,
+                        uint64_t route_buffer_limit = std::numeric_limits<uint64_t>::max()) {
+    EXPECT_CALL(downstream_.route_->route_entry_, requestBodyBufferLimit())
+        .WillRepeatedly(Return(route_buffer_limit));
+    downstream_.route_->route_entry_.retry_policy_->num_retries_ = retries;
+    downstream_.route_->route_entry_.retry_policy_->retry_on_ = retry_on;
+    EXPECT_CALL(router_, downstreamResponseStarted()).WillRepeatedly(Return(response_started));
+    EXPECT_CALL(router_, attemptCount()).WillRepeatedly(Return(attempt));
+    EXPECT_CALL(downstream_, route()).Times(testing::AnyNumber());
+    EXPECT_CALL(downstream_, bufferLimit()).WillRepeatedly(Return(buffer_limit));
+    EXPECT_CALL(router_, cluster()).Times(testing::AnyNumber());
+    EXPECT_CALL(router_, config()).Times(testing::AnyNumber());
+  }
+
+  void expectTunnelUsed() {
+    StrictMock<Network::MockConnection> connection;
+    EXPECT_CALL(connection, connectionInfoProvider());
+    EXPECT_CALL(callbacks_, onPoolReady(_, host_, _, _, testing::Optional(Http::Protocol::Http11)));
+    adapter_callbacks_->onPoolReady(std::make_unique<StrictMock<MockHttpUpstream>>(), host_,
+                                    connection.connectionInfoProvider(), upstream_info_,
+                                    Http::Protocol::Http11);
+    EXPECT_FALSE(info_.hasAnyResponseFlag());
+    run();
   }
 
   void initialize() {
@@ -97,6 +147,9 @@ protected:
   Event::DispatcherPtr dispatcher_;
   StreamInfo::StreamInfoImpl info_{time_system_, nullptr,
                                    StreamInfo::FilterState::LifeSpan::Request};
+  StreamInfo::StreamInfoImpl upstream_info_{time_system_, nullptr,
+                                            StreamInfo::FilterState::LifeSpan::Connection};
+  PoolConfig config_;
   StrictMock<Upstream::MockThreadLocalCluster> cluster_;
   StrictMock<MockRouterContext> router_;
   StrictMock<Http::MockStreamDecoderFilterCallbacks> downstream_;
@@ -193,6 +246,207 @@ TEST_F(HboneHttpPoolTest, DestructionRemovesAlreadyScheduledRejection) {
   reject();
   pool_.reset();
   run();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsDiscardedWhenRetryIsAvailable) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1);
+  auto upstream = std::make_unique<StrictMock<MockHttpUpstream>>();
+  EXPECT_CALL(*upstream, resetStream());
+  StrictMock<Network::MockConnection> connection;
+  EXPECT_CALL(connection, connectionInfoProvider());
+  EXPECT_CALL(callbacks_, onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                        PeerDrainingReason, host_));
+  adapter_callbacks_->onPoolReady(std::move(upstream), host_, connection.connectionInfoProvider(),
+                                  upstream_info_, Http::Protocol::Http11);
+  run();
+}
+
+// An HTTP/2 application connection carries many requests over one tunnel, and the
+// draining mark stays on that connection. Each request decides for itself: one on its
+// last attempt uses the tunnel, a later one that can retry is discarded, and the
+// discard resets only its own stream.
+TEST_F(HboneHttpPoolTest, DrainingHttp2TunnelIsDecidedPerRequest) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  StrictMock<Network::MockConnection> connection;
+  EXPECT_CALL(connection, connectionInfoProvider()).Times(2);
+
+  expectRetryState(2, 1);
+  std::unique_ptr<Router::GenericUpstream> active;
+  EXPECT_CALL(callbacks_, onPoolReady(_, host_, _, _, testing::Optional(Http::Protocol::Http2)))
+      .WillOnce([&active](std::unique_ptr<Router::GenericUpstream>&& upstream, auto&&...) {
+        active = std::move(upstream);
+      });
+  adapter_callbacks_->onPoolReady(std::make_unique<StrictMock<MockHttpUpstream>>(), host_,
+                                  connection.connectionInfoProvider(), upstream_info_,
+                                  Http::Protocol::Http2);
+  ASSERT_NE(nullptr, active);
+
+  // A second request reaches the same connection through its own pool adapter.
+  pool_.reset();
+  inner_factory_.pool_ = std::make_unique<StrictMock<Router::MockGenericConnPool>>();
+  inner_ = static_cast<StrictMock<Router::MockGenericConnPool>*>(inner_factory_.pool_.get());
+  EXPECT_CALL(*inner_, cancelAnyPendingStream()).WillRepeatedly(Return(false));
+  adapter_callbacks_ = nullptr;
+  initialize();
+  expectRetryState(1, 1);
+  auto discarded = std::make_unique<StrictMock<MockHttpUpstream>>();
+  EXPECT_CALL(*discarded, resetStream());
+  EXPECT_CALL(callbacks_, onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                        PeerDrainingReason, host_));
+  adapter_callbacks_->onPoolReady(std::move(discarded), host_, connection.connectionInfoProvider(),
+                                  upstream_info_, Http::Protocol::Http2);
+  // The strict mock verifies that the first request's stream was not touched.
+  run();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedOnLastAttempt) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(2, 1);
+  expectTunnelUsed();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWithoutOptIn) {
+  initialize();
+  acceptedTunnel(true);
+  // The strict router and downstream mocks verify that no retry state is consulted.
+  expectTunnelUsed();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWithoutConnectFailureRetry) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1, Router::RetryPolicy::RETRY_ON_5XX);
+  expectTunnelUsed();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedAfterDownstreamResponseStarted) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1, Router::RetryPolicy::RETRY_ON_CONNECT_FAILURE, true);
+  expectTunnelUsed();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRequestExceedsRetryBuffer) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  info_.addBytesReceived(8);
+  expectRetryState(1, 1, Router::RetryPolicy::RETRY_ON_CONNECT_FAILURE, false, 4);
+  expectTunnelUsed();
+}
+
+// The router disables retries for requests that match none of the route's retriable
+// request headers. The adapter does not repeat the match and keeps the tunnel.
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRouteLimitsRetriableRequests) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1);
+  // The matcher is never evaluated.
+  downstream_.route_->route_entry_.retry_policy_->retriable_request_headers_.push_back(nullptr);
+  expectTunnelUsed();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRetryCircuitBreakerIsOpen) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1);
+  router_.cluster_info_->resetResourceManager(1, 1, 1, 0, 1);
+  expectTunnelUsed();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRetryBudgetIsExhausted) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1);
+  router_.cluster_info_->resetResourceManagerWithRetryBudget(1, 1, 1, 1, 1, 0.0, 20000, 0);
+  expectTunnelUsed();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRuntimeCanDisableRetries) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1);
+  EXPECT_CALL(router_.context_.server_factory_context_.runtime_loader_.snapshot_,
+              getInteger("upstream.use_retry", 100))
+      .WillRepeatedly(Return(99));
+  expectTunnelUsed();
+}
+
+// Without a buffered body the router cannot retry a request that is still arriving.
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenBodyBufferingIsDisabledMidRequest) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1);
+  info_.setShouldDisableRequestBodyBuffering(true);
+  EXPECT_CALL(router_, downstreamEndStream()).WillRepeatedly(Return(false));
+  expectTunnelUsed();
+}
+
+// Once the request is complete the router retries it even without body buffering.
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsDiscardedWhenBodyBufferingIsDisabledAfterRequest) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  expectRetryState(1, 1);
+  info_.setShouldDisableRequestBodyBuffering(true);
+  EXPECT_CALL(router_, downstreamEndStream()).WillRepeatedly(Return(true));
+  auto upstream = std::make_unique<StrictMock<MockHttpUpstream>>();
+  EXPECT_CALL(*upstream, resetStream());
+  StrictMock<Network::MockConnection> connection;
+  EXPECT_CALL(connection, connectionInfoProvider());
+  EXPECT_CALL(callbacks_, onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                        PeerDrainingReason, host_));
+  adapter_callbacks_->onPoolReady(std::move(upstream), host_, connection.connectionInfoProvider(),
+                                  upstream_info_, Http::Protocol::Http11);
+  run();
+}
+
+// The route's limit is the one the router buffers against, even when the stream allows more.
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsUsedWhenRequestExceedsRouteRetryBuffer) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  info_.addBytesReceived(8);
+  expectRetryState(1, 1, Router::RetryPolicy::RETRY_ON_CONNECT_FAILURE, false, 16, 4);
+  expectTunnelUsed();
+}
+
+TEST_F(HboneHttpPoolTest, DrainingTunnelIsDiscardedWithinRouteRetryBuffer) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(true);
+  info_.addBytesReceived(8);
+  expectRetryState(1, 1, Router::RetryPolicy::RETRY_ON_CONNECT_FAILURE, false, 4, 16);
+  auto upstream = std::make_unique<StrictMock<MockHttpUpstream>>();
+  EXPECT_CALL(*upstream, resetStream());
+  StrictMock<Network::MockConnection> connection;
+  EXPECT_CALL(connection, connectionInfoProvider());
+  EXPECT_CALL(callbacks_, onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                        PeerDrainingReason, host_));
+  adapter_callbacks_->onPoolReady(std::move(upstream), host_, connection.connectionInfoProvider(),
+                                  upstream_info_, Http::Protocol::Http11);
+  run();
+}
+
+TEST_F(HboneHttpPoolTest, HealthyTunnelIsUsedWithOptIn) {
+  config_.set_discard_draining_tunnels(true);
+  initialize();
+  acceptedTunnel(false);
+  expectTunnelUsed();
 }
 
 class MockTcpPool : public TcpProxy::GenericConnPool {
@@ -400,6 +654,24 @@ tunneling_config:
                                            downstream_.connectionInfoProvider(), nullptr);
   }
 
+  // As TCP proxy does with propagate_response_headers.
+  void connectResponse(absl::string_view status, bool draining) {
+    auto headers = Http::ResponseHeaderMapImpl::create();
+    headers->setStatus(status);
+    if (draining) {
+      headers->addCopy(Http::LowerCaseString(std::string(DrainingHeader)), "true");
+    }
+    info_.filterState()->setData(
+        TcpProxy::TunnelResponseHeaders::key(),
+        std::make_shared<TcpProxy::TunnelResponseHeaders>(std::move(headers)),
+        StreamInfo::FilterState::LifeSpan::Connection);
+  }
+
+  void closeAcceptedTunnel() {
+    EXPECT_CALL(upstream_callbacks_, onEvent(Network::ConnectionEvent::LocalClose));
+    inner_factory_.upstream_callbacks_->onEvent(Network::ConnectionEvent::LocalClose);
+  }
+
   testing::NiceMock<Server::Configuration::MockFactoryContext> factory_context_;
   std::shared_ptr<TcpProxy::Config> tcp_config_;
   ConnectStateSharedPtr state_{std::make_shared<ConnectState>()};
@@ -461,6 +733,63 @@ TEST_F(HboneTunnelPoolTest, ReadyDestroysPoolAndTransfersCallbacksToUpstream) {
         EXPECT_EQ(ConnectState::Phase::Failed, state_->phase());
       });
   inner_factory_.upstream_callbacks_->onEvent(Network::ConnectionEvent::LocalClose);
+}
+
+TEST_F(HboneTunnelPoolTest, AcceptedConnectResponseMarksPeerDraining) {
+  initialize();
+  connectResponse("200", true);
+  ready();
+  EXPECT_EQ(ConnectState::Phase::Accepted, state_->phase());
+  EXPECT_TRUE(state_->peerDraining());
+  closeAcceptedTunnel();
+}
+
+TEST_F(HboneTunnelPoolTest, AcceptedConnectResponseWithoutHeaderIsNotDraining) {
+  initialize();
+  connectResponse("200", false);
+  ready();
+  EXPECT_FALSE(state_->peerDraining());
+  closeAcceptedTunnel();
+}
+
+// The label is diagnostic only. The tunnel pool has no discard setting, so it is
+// recorded whether or not the application cluster opts in to discarding.
+TEST_F(HboneTunnelPoolTest, TransientFailureFromDrainingPeerStaysTransient) {
+  initialize();
+  connectResponse("503", true);
+  EXPECT_CALL(callbacks_,
+              onGenericPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                   "tunnel_response:503", nullptr))
+      .WillOnce([this](auto, auto, auto) { pool_.reset(); });
+  adapter_callbacks_->onGenericPoolFailure(
+      ConnectionPool::PoolFailureReason::RemoteConnectionFailure, "tunnel_response:503", nullptr);
+  EXPECT_EQ(ConnectState::Phase::Pending, state_->phase());
+  EXPECT_EQ("tunnel_response:503,istio_hbone_peer_draining", state_->failureReason());
+  EXPECT_FALSE(state_->peerDraining());
+}
+
+TEST_F(HboneTunnelPoolTest, EarlierDrainingResponseDoesNotLabelLaterTransportFailure) {
+  initialize();
+  connectResponse("503", true);
+  EXPECT_CALL(callbacks_, onGenericPoolFailure(ConnectionPool::PoolFailureReason::Timeout,
+                                               "TLS error", nullptr))
+      .WillOnce([this](auto, auto, auto) { pool_.reset(); });
+  adapter_callbacks_->onGenericPoolFailure(ConnectionPool::PoolFailureReason::Timeout, "TLS error",
+                                           nullptr);
+  EXPECT_EQ("TLS error", state_->failureReason());
+}
+
+TEST_F(HboneTunnelPoolTest, PermanentRejectionFromDrainingPeerStaysPermanent) {
+  initialize();
+  connectResponse("403", true);
+  adapter_callbacks_->onGenericPoolFailure(
+      ConnectionPool::PoolFailureReason::RemoteConnectionFailure, "tunnel_response:403", nullptr);
+  EXPECT_EQ("istio_hbone_connect_rejected:403", state_->failureReason());
+  EXPECT_EQ(ConnectState::Phase::Failed, state_->phase());
+  EXPECT_CALL(downstream_,
+              close(Network::ConnectionCloseType::NoFlush, "istio_hbone_connect_rejected:403"))
+      .WillOnce([this](auto, auto) { pool_.reset(); });
+  run();
 }
 
 TEST_F(HboneTunnelPoolTest, CloseDuringReadyCallbackWinsOverAcceptance) {

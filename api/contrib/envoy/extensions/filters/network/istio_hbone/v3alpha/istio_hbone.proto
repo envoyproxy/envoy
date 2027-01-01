@@ -45,4 +45,13 @@ message UpstreamConfig {
 // Must be deployed together with the adapter sockets.
 // [#extension: envoy.upstreams.istio_hbone]
 message ConnectionPoolConfig {
+  // Applies to HTTP callers of an application cluster. A draining HBONE peer accepts
+  // CONNECT but adds ``x-istio-draining`` to its CONNECT response. When this is set and
+  // the route can still retry a connection failure, the accepted tunnel is discarded
+  // before any request bytes are written to it and the attempt is reported as a
+  // connection failure, so that the router selects another host. When no retry is
+  // available, the draining tunnel is used. The header is read only from the CONNECT
+  // response, which requires ``propagate_response_headers`` in the TCP proxy tunneling
+  // config of the HBONE origination listener. Defaults to false.
+  bool discard_draining_tunnels = 1;
 }

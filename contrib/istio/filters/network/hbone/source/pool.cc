@@ -1,12 +1,18 @@
 #include "contrib/istio/filters/network/hbone/source/pool.h"
 
+#include <limits>
+
 #include "envoy/router/router_filter_interface.h"
 #include "envoy/stream_info/bool_accessor.h"
 
 #include "source/common/common/assert.h"
 #include "source/common/config/utility.h"
+#include "source/common/router/router.h"
+#include "source/common/tcp_proxy/tcp_proxy.h"
 #include "source/common/tcp_proxy/upstream.h"
 
+#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "contrib/istio/filters/network/hbone/source/hbone.h"
 
 namespace Envoy {
@@ -25,12 +31,22 @@ void recordRejection(StreamInfo::StreamInfo& info, absl::string_view reason,
   info.setResponseCodeDetails(reason);
 }
 
+// Only the HBONE cluster's adapter reads CONNECT response headers.
+bool connectResponseMarksDraining(const StreamInfo::StreamInfo& info) {
+  const auto* headers = info.filterState().getDataReadOnly<TcpProxy::TunnelResponseHeaders>(
+      TcpProxy::TunnelResponseHeaders::key());
+  return headers != nullptr &&
+         !headers->value().get(Http::LowerCaseString(std::string(DrainingHeader))).empty();
+}
+
 // Intercept only failed establishment. Successful pools and application responses
 // retain the stock router behavior, including application-level retry policies.
 class HttpPool : public Router::GenericConnPool, public Router::GenericConnectionPoolCallbacks {
 public:
-  HttpPool(Router::GenericConnPoolPtr inner, Http::StreamDecoderFilterCallbacks& downstream)
-      : inner_(std::move(inner)), downstream_(downstream) {}
+  HttpPool(Router::GenericConnPoolPtr inner, Router::RouterFilterInterface& router,
+           bool discard_draining_tunnels)
+      : inner_(std::move(inner)), router_(router), downstream_(*router.callbacks()),
+        discard_draining_tunnels_(discard_draining_tunnels) {}
   ~HttpPool() override { cancelAnyPendingStream(); }
 
   void newStream(Router::GenericConnectionPoolCallbacks* callbacks) override {
@@ -53,6 +69,18 @@ public:
                    Upstream::HostDescriptionConstSharedPtr host,
                    const Network::ConnectionInfoProvider& address_provider,
                    StreamInfo::StreamInfo& info, std::optional<Http::Protocol> protocol) override {
+    const auto* state = discard_draining_tunnels_
+                            ? info.filterState()->getDataReadOnly<ConnectState>(ConnectState::Key)
+                            : nullptr;
+    if (state != nullptr && state->peerDraining() && retryAvailable()) {
+      // Nothing has been encoded on this upstream. Release it and report a connection
+      // failure so that the router selects another host.
+      upstream->resetStream();
+      upstream.reset();
+      callbacks_->onPoolFailure(ConnectionPool::PoolFailureReason::RemoteConnectionFailure,
+                                PeerDrainingReason, host);
+      return;
+    }
     callbacks_->onPoolReady(std::move(upstream), host, address_provider, info, protocol);
   }
   void onPoolFailure(ConnectionPool::PoolFailureReason reason, absl::string_view failure_reason,
@@ -89,8 +117,61 @@ public:
   }
 
 private:
+  // An estimate: the router does not expose its retry state. A wrong "yes" fails a request
+  // that the draining tunnel could have served, so every check errs towards "no". Not seen:
+  // an x-envoy-max-retries override, which the router removes from the request before this
+  // pool runs, and hedging. A lower override can therefore still discard a usable tunnel.
+  bool retryAvailable() {
+    if (router_.downstreamResponseStarted()) {
+      return false;
+    }
+    const auto route = downstream_.route();
+    const auto* entry = route.has_value() ? route->routeEntry() : nullptr;
+    if (entry == nullptr) {
+      return false;
+    }
+    const auto& policy = entry->retryPolicy();
+    if (policy == nullptr ||
+        (policy->retryOn() & Router::RetryPolicy::RETRY_ON_CONNECT_FAILURE) == 0 ||
+        router_.attemptCount() > policy->numRetries()) {
+      return false;
+    }
+    // The router disables retries for a request that matches none of these. It matched
+    // before rewriting the request, so the match is not repeated here.
+    if (!policy->retriableRequestHeaders().empty()) {
+      return false;
+    }
+    // The retry circuit breaker and the retry budget.
+    const auto cluster = router_.cluster();
+    if (cluster == nullptr || !cluster->resourceManager(entry->priority()).retries().canCreate()) {
+      return false;
+    }
+    // The router samples this key per retry. Any value that can refuse one keeps the tunnel.
+    if (router_.config().runtime_.snapshot().getInteger("upstream.use_retry", 100) < 100) {
+      return false;
+    }
+    // A filter can tell the router to keep no copy of the request body. With nothing to
+    // replay, the router refuses retries until the whole request has arrived.
+    if (downstream_.streamInfo().shouldDisableRequestBodyBuffering() &&
+        !router_.downstreamEndStream()) {
+      return false;
+    }
+    // The router abandons retries once the request body exceeds its buffer limit. As in
+    // the router, the route's limit takes precedence over the stream's.
+    uint64_t limit = entry->requestBodyBufferLimit();
+    if (limit == std::numeric_limits<uint64_t>::max()) {
+      limit = downstream_.bufferLimit();
+      if (limit == 0) {
+        return true;
+      }
+    }
+    return downstream_.streamInfo().bytesReceived() <= limit;
+  }
+
   Router::GenericConnPoolPtr inner_;
+  Router::RouterFilterInterface& router_;
   Http::StreamDecoderFilterCallbacks& downstream_;
+  const bool discard_draining_tunnels_;
   Event::SchedulableCallbackPtr reject_;
   Router::GenericConnectionPoolCallbacks* callbacks_{};
   std::string failure_reason_;
@@ -226,6 +307,9 @@ public:
                           Ssl::ConnectionInfoConstSharedPtr ssl_info) override {
     if (tunnel_) {
       const auto state = tunnel_->state();
+      if (connectResponseMarksDraining(info_)) {
+        state->setPeerDraining();
+      }
       tunnel_->accepted();
       auto wrapped = std::make_unique<TunnelUpstream>(std::move(upstream), tunnel_);
       // TCP proxy destroys this pool inside the callback. The upstream now owns
@@ -240,10 +324,16 @@ public:
                             absl::string_view failure_reason,
                             Upstream::HostDescriptionConstSharedPtr host) override {
     if (tunnel_) {
-      const auto detail = tunnelFailureReason(failure_reason);
+      auto detail = tunnelFailureReason(failure_reason);
       if (permanentConnectRejection(detail)) {
         tunnel_->reject(detail, host);
         return;
+      }
+      // Diagnostics only. The stored headers belong to this attempt only when the
+      // failure is a CONNECT response.
+      if (absl::StartsWith(failure_reason, "tunnel_response:") &&
+          connectResponseMarksDraining(info_)) {
+        detail = absl::StrCat(detail, ",", PeerDrainingReason);
       }
       tunnel_->state()->recordAttemptFailure(detail);
     }
@@ -294,7 +384,9 @@ Router::GenericConnPoolPtr HttpPoolFactory::createGenericConnPool(
     ENVOY_BUG(false, "HBONE HTTP pool requires a router context");
     return inner;
   }
-  return std::make_unique<HttpPool>(std::move(inner), *router->callbacks());
+  const auto* pool_config = dynamic_cast<const PoolConfig*>(&config);
+  return std::make_unique<HttpPool>(
+      std::move(inner), *router, pool_config != nullptr && pool_config->discard_draining_tunnels());
 }
 
 TcpProxy::GenericConnPoolPtr TcpPoolFactory::createGenericConnPool(

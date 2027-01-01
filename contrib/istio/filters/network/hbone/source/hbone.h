@@ -20,6 +20,12 @@ namespace Hbone {
 std::optional<uint32_t> permanentConnectRejection(absl::string_view reason);
 std::string tunnelFailureReason(absl::string_view reason);
 
+// Set by a draining HBONE peer on its CONNECT responses. This is tunnel metadata:
+// it is read only from the CONNECT response and never from application traffic.
+inline constexpr absl::string_view DrainingHeader = "x-istio-draining";
+// Connection failure detail for an accepted tunnel discarded because its peer is draining.
+inline constexpr absl::string_view PeerDrainingReason = "istio_hbone_peer_draining";
+
 // Shared only across one internal socket pair, on its worker thread. This object
 // must not be propagated into the outer HTTP/2 pool or affect its pool key.
 class ConnectState : public StreamInfo::FilterState::Object {
@@ -31,6 +37,9 @@ public:
   void recordAttemptFailure(absl::string_view reason);
   void fail(absl::string_view reason);
   void connected();
+  // The peer accepted CONNECT but reported that it is draining.
+  void setPeerDraining() { peer_draining_ = true; }
+  bool peerDraining() const { return peer_draining_; }
   void setCallback(std::function<void()> callback) { callback_ = std::move(callback); }
   Phase phase() const { return phase_; }
   absl::string_view failureReason() const { return failure_reason_; }
@@ -40,6 +49,7 @@ private:
   Phase phase_{Phase::Pending};
   std::string failure_reason_;
   std::function<void()> callback_;
+  bool peer_draining_{false};
 };
 
 using ConnectStateSharedPtr = std::shared_ptr<ConnectState>;

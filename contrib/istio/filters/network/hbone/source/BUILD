@@ -21,6 +21,8 @@ envoy_cc_contrib_extension(
         "//envoy/tcp:upstream_interface",
         "//source/common/common:assert_lib",
         "//source/common/config:utility_lib",
+        "//source/common/router:router_lib",
+        "//source/common/tcp_proxy",
         "//source/common/tcp_proxy:upstream_lib",
         "//source/extensions/upstreams/http/generic:config",
         "//source/extensions/upstreams/tcp/generic:config",

@@ -69,8 +69,13 @@ public:
       service->mutable_connect_timeout()->set_seconds(5);
       service->set_lb_policy(envoy::config::cluster::v3::Cluster::ROUND_ROBIN);
       service->mutable_upstream_config()->set_name("envoy.upstreams.istio_hbone");
+      PoolConfig service_pool;
+      service_pool.set_discard_draining_tunnels(discard_draining_);
       ASSERT_TRUE(
-          service->mutable_upstream_config()->mutable_typed_config()->PackFrom(PoolConfig{}));
+          service->mutable_upstream_config()->mutable_typed_config()->PackFrom(service_pool));
+      if (retry_breaker_open_) {
+        service->mutable_circuit_breakers()->add_thresholds()->mutable_max_retries()->set_value(0);
+      }
       if (outlier_detection_) {
         for (auto& cluster : *resources->mutable_clusters()) {
           auto* outlier = cluster.mutable_outlier_detection();
@@ -136,7 +141,7 @@ value:
         tcp->set_cluster("cluster_0");
         tcp->mutable_tunneling_config()->set_hostname(absl::StrCat("app-", i, ":8080"));
         tcp->mutable_tunneling_config()->set_propagate_response_headers(
-            !peer_metadata_listener_.empty());
+            propagate_headers_ || !peer_metadata_listener_.empty());
         if (nested_) {
           const auto outer_name = absl::StrCat("outer_", i);
           const auto inner_name = absl::StrCat("inner_", i);
@@ -180,6 +185,12 @@ value:
                             ->mutable_routes(0)
                             ->mutable_route();
           route->set_cluster("service");
+          if (route_buffer_limit_ != 0) {
+            hcm.mutable_route_config()
+                ->mutable_virtual_hosts(0)
+                ->mutable_request_body_buffer_limit()
+                ->set_value(route_buffer_limit_);
+          }
           if (retry_) {
             auto* retry = route->mutable_retry_policy();
             retry->set_retry_on(retry_on_);
@@ -188,6 +199,11 @@ value:
               retry->add_retriable_status_codes(429);
             }
             retry->mutable_num_retries()->set_value(1);
+            if (retry_get_only_) {
+              auto* matcher = retry->add_retriable_request_headers();
+              matcher->set_name(":method");
+              matcher->mutable_string_match()->set_exact("GET");
+            }
             retry->set_host_selection_retry_max_attempts(3);
             auto* predicate = retry->add_retry_host_predicate();
             predicate->set_name("envoy.retry_host_predicates.previous_hosts");
@@ -257,8 +273,11 @@ value:
   }
 
   void acceptAndRespond(FakeStream& stream, IntegrationStreamDecoder& response,
-                        bool with_baggage = false) {
+                        bool with_baggage = false, bool draining = false) {
     Http::TestResponseHeaderMapImpl headers{{":status", "200"}};
+    if (draining) {
+      headers.addCopy("x-istio-draining", "true");
+    }
     if (with_baggage) {
       headers.addCopy("baggage", "k8s.namespace.name=default,k8s.cluster.name=remote");
     }
@@ -290,11 +309,16 @@ value:
                                                         {":authority", "service"},
                                                         {"content-length", "7"}};
   bool retry_{false};
+  bool propagate_headers_{false};
+  bool discard_draining_{false};
   bool outlier_detection_{false};
   bool tcp_downstream_{false};
   bool tcp_early_data_{false};
   bool nested_{false};
   uint32_t tunnel_attempts_{1};
+  uint64_t route_buffer_limit_{0};
+  bool retry_get_only_{false};
+  bool retry_breaker_open_{false};
   std::string retry_on_{"connect-failure"};
   std::string peer_metadata_listener_;
   std::vector<FakeStreamPtr> completed_streams_;
@@ -699,6 +723,202 @@ TEST_P(HboneIntegrationTest, GracefulGoawayPreservesAcceptedStream) {
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_EQ("200", response->headers().getStatusValue());
   EXPECT_EQ("ok", response->body());
+}
+
+TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsDiscardedBeforePayload) {
+  retry_ = true;
+  propagate_headers_ = true;
+  discard_draining_ = true;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  FakeStreamPtr draining;
+  waitForConnect(draining);
+  const std::string draining_host(draining->headers().getHostValue());
+  draining->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-istio-draining", "true"}}, false);
+  waitForConnect(upstream_request_);
+  EXPECT_NE(draining_host, upstream_request_->headers().getHostValue());
+  acceptAndRespond(*upstream_request_, *response);
+  // The discarded tunnel carried no application bytes and is released.
+  ASSERT_TRUE(draining->waitForReset());
+  EXPECT_EQ(0, draining->bodyLength());
+  // Tunnel metadata never reaches the application response.
+  EXPECT_TRUE(response->headers().get(Http::LowerCaseString("x-istio-draining")).empty());
+  test_server_->waitForCounter("cluster.service.upstream_rq_retry", Eq(1));
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_total", Eq(1));
+}
+
+TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsUsedWithoutRetryPolicy) {
+  propagate_headers_ = true;
+  discard_draining_ = true;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  waitForConnect(upstream_request_);
+  acceptAndRespond(*upstream_request_, *response, false, true);
+  EXPECT_TRUE(response->headers().get(Http::LowerCaseString("x-istio-draining")).empty());
+  EXPECT_EQ(0, test_server_->counter("cluster.service.upstream_cx_connect_fail")->value());
+}
+
+TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsUsedOnLastAttempt) {
+  retry_ = true;
+  propagate_headers_ = true;
+  discard_draining_ = true;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  FakeStreamPtr first;
+  waitForConnect(first);
+  first->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-istio-draining", "true"}}, false);
+  waitForConnect(upstream_request_);
+  acceptAndRespond(*upstream_request_, *response, false, true);
+  EXPECT_EQ(0, first->bodyLength());
+  test_server_->waitForCounter("cluster.service.upstream_rq_retry", Eq(1));
+}
+
+// The route's body limit is below the stream's. Once the body exceeds it the router
+// has given up on retries, so the draining tunnel must carry the request.
+TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsUsedWhenBodyExceedsRouteBufferLimit) {
+  retry_ = true;
+  propagate_headers_ = true;
+  discard_draining_ = true;
+  route_buffer_limit_ = 4;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  waitForConnect(upstream_request_);
+  test_server_->waitForCounter("cluster.service.retry_or_shadow_abandoned", Eq(1));
+  acceptAndRespond(*upstream_request_, *response, false, true);
+  EXPECT_EQ(0, test_server_->counter("cluster.service.upstream_rq_retry")->value());
+}
+
+// The route retries only GET. The router will not retry this POST, so the draining
+// tunnel must carry it.
+TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsUsedWhenRequestIsNotRetriable) {
+  retry_ = true;
+  retry_get_only_ = true;
+  propagate_headers_ = true;
+  discard_draining_ = true;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  waitForConnect(upstream_request_);
+  acceptAndRespond(*upstream_request_, *response, false, true);
+  EXPECT_EQ(0, test_server_->counter("cluster.service.upstream_rq_retry")->value());
+}
+
+// The cluster's retry circuit breaker admits no retries.
+TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsUsedWhenRetryBreakerIsOpen) {
+  retry_ = true;
+  retry_breaker_open_ = true;
+  propagate_headers_ = true;
+  discard_draining_ = true;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  waitForConnect(upstream_request_);
+  acceptAndRespond(*upstream_request_, *response, false, true);
+  EXPECT_EQ(0, test_server_->counter("cluster.service.upstream_rq_retry")->value());
+  EXPECT_EQ(0, test_server_->counter("cluster.service.upstream_rq_retry_overflow")->value());
+}
+
+TEST_P(HboneIntegrationTest, DrainingPeerTunnelIsUsedWithoutOptIn) {
+  retry_ = true;
+  propagate_headers_ = true;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  waitForConnect(upstream_request_);
+  acceptAndRespond(*upstream_request_, *response, false, true);
+  EXPECT_EQ(0, test_server_->counter("cluster.service.upstream_rq_retry")->value());
+}
+
+// The peer sends GOAWAY before its draining CONNECT response. The retry must not
+// reuse the draining connection.
+TEST_P(HboneIntegrationTest, DrainingPeerGoawayThenHeaderRetriesOnNewConnection) {
+  retry_ = true;
+  propagate_headers_ = true;
+  discard_draining_ = true;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  FakeStreamPtr draining;
+  waitForConnect(draining);
+  fake_upstream_connection_->encodeGoAway();
+  draining->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-istio-draining", "true"}}, false);
+  FakeHttpConnectionPtr second_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, second_connection));
+  ASSERT_TRUE(second_connection->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+  EXPECT_EQ("CONNECT", upstream_request_->headers().getMethodValue());
+  acceptAndRespond(*upstream_request_, *response);
+  EXPECT_EQ(0, draining->bodyLength());
+  test_server_->waitForCounter("cluster.service.upstream_rq_retry", Eq(1));
+  test_server_->waitForCounter("cluster.cluster_0.upstream_cx_total", Eq(2));
+  ASSERT_TRUE(second_connection->close());
+  ASSERT_TRUE(second_connection->waitForDisconnect());
+}
+
+// Double HBONE: the inner CONNECT response is the one that gates the application
+// connection, so its draining mark is honoured.
+TEST_P(HboneIntegrationTest, NestedInnerDrainingPeerTunnelIsDiscarded) {
+  retry_ = true;
+  propagate_headers_ = true;
+  discard_draining_ = true;
+  initializeWithInnerTlsPeer();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  FakeStreamPtr draining;
+  waitForConnect(draining);
+  draining->encodeHeaders(
+      Http::TestResponseHeaderMapImpl{{":status", "200"}, {"x-istio-draining", "true"}}, false);
+  // Each application host has its own outer tunnel, and so its own inner connection.
+  FakeHttpConnectionPtr second_connection;
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, second_connection));
+  ASSERT_TRUE(second_connection->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForHeadersComplete());
+  acceptAndRespond(*upstream_request_, *response);
+  EXPECT_EQ(0, draining->bodyLength());
+  test_server_->waitForCounter("cluster.service.upstream_rq_retry", Eq(1));
+  ASSERT_TRUE(second_connection->close());
+  ASSERT_TRUE(second_connection->waitForDisconnect());
+}
+
+// A header of this name in the application's own response is user traffic. It is
+// passed through and has no effect on the tunnel.
+TEST_P(HboneIntegrationTest, ApplicationDrainingHeaderIsUserTraffic) {
+  retry_ = true;
+  retry_on_ = "connect-failure,reset,5xx";
+  propagate_headers_ = true;
+  discard_draining_ = true;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  waitForConnect(upstream_request_);
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, false);
+  ASSERT_TRUE(upstream_request_->waitForData(*dispatcher_, [](const std::string& data) {
+    return absl::StrContains(data, "\r\n\r\npayload");
+  }));
+  upstream_request_->encodeData(
+      "HTTP/1.1 200 OK\r\nx-istio-draining: true\r\nContent-Length: 2\r\n\r\nok", false);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_FALSE(response->headers().get(Http::LowerCaseString("x-istio-draining")).empty());
+  EXPECT_EQ(0, test_server_->counter("cluster.service.upstream_rq_retry")->value());
+}
+
+TEST_P(HboneIntegrationTest, DrainingHeaderIgnoredWithoutPropagatedConnectHeaders) {
+  retry_ = true;
+  discard_draining_ = true;
+  initialize();
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response = codec_client_->makeRequestWithBody(request_headers_, "payload");
+  waitForConnect(upstream_request_);
+  acceptAndRespond(*upstream_request_, *response, false, true);
+  EXPECT_EQ(0, test_server_->counter("cluster.service.upstream_rq_retry")->value());
 }
 
 TEST_P(HboneIntegrationTest, NoConnectFailureRetryAfterApplicationBytesWereSent) {

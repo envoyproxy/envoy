@@ -118,6 +118,12 @@ Api::SysCallIntResult UpstreamSocket::connect(Network::ConnectionSocket& socket)
   if (state_->phase() == ConnectState::Phase::Failed) {
     return {-1, SOCKET_ERROR_INVAL};
   }
+  // Let the application cluster's pool adapter read this tunnel's state from the
+  // upstream connection it is handed. This is not shared with any other connection.
+  // Not done in setTransportSocketCallbacks: the client connection's stream info is
+  // not constructed yet when the base connection installs the callbacks.
+  callbacks_->connection().streamInfo().filterState()->setData(
+      ConnectState::Key, state_, StreamInfo::FilterState::LifeSpan::Connection);
   return InternalSocket::connect(socket);
 }
 
