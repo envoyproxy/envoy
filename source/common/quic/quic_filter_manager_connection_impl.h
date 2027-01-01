@@ -213,6 +213,9 @@ protected:
   std::shared_ptr<QuicSslConnectionInfo> quic_ssl_info_;
   QuicStatNames& quic_stat_names_;
   Stats::Scope& stats_scope_;
+  // While set, close() records the close type in deferred_close_type_ instead of closing.
+  bool defer_close_{false};
+  std::optional<Network::ConnectionCloseType> deferred_close_type_;
 
 private:
   friend class Envoy::TestPauseFilterForQuic;
