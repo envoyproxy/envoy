@@ -100,6 +100,7 @@ envoy_cc_test(
         "//contrib/istio/filters/common/source:workload_discovery_lib",
         "//contrib/istio/filters/http/istio_stats/source:istio_stats",
         "//contrib/istio/filters/network/metadata_exchange/source:config",
+        "//source/extensions/filters/network/set_filter_state:config",
         "//source/extensions/filters/network/tcp_proxy:config",
         "//source/extensions/transport_sockets/tls:config",
         "//test/config:utility_lib",

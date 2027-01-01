@@ -45,6 +45,8 @@ TEST_P(IstioTwoProxyIntegrationTest, RequestsTotalBothSidecars) {
   EXPECT_EQ("http", tagValue(*client, "request_protocol").value_or(""));
   EXPECT_EQ("client-v1", tagValue(*client, "source_workload").value_or(""));
   EXPECT_EQ("server-v1", tagValue(*client, "destination_workload").value_or(""));
+  // plaintext hops have no TLS group
+  EXPECT_EQ("unknown", tagValue(*client, "connection_tls_group").value_or(""));
 
   auto server = serverCounter("istio_requests_total");
   ASSERT_NE(server, nullptr);
@@ -56,6 +58,40 @@ TEST_P(IstioTwoProxyIntegrationTest, RequestsTotalBothSidecars) {
   EXPECT_EQ("client-ns", tagValue(*server, "source_workload_namespace").value_or(""));
   EXPECT_EQ("server-v1", tagValue(*server, "destination_workload").value_or(""));
   EXPECT_EQ("server-ns", tagValue(*server, "destination_workload_namespace").value_or(""));
+  EXPECT_EQ("unknown", tagValue(*server, "connection_tls_group").value_or(""));
+}
+
+// A set_filter_state filter that sets io.istio.tls_group from a format string, as istiod
+// does with %DOWNSTREAM_TLS_GROUP% on the outer HBONE listener.
+std::string tlsGroupFilterState(absl::string_view format) {
+  return absl::StrCat(R"EOF(
+name: envoy.filters.http.set_filter_state
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.http.set_filter_state.v3.Config
+  on_request_headers:
+  - object_key: io.istio.tls_group
+    factory_key: envoy.string
+    format_string:
+      text_format_source:
+        inline_string: ")EOF",
+                      format, "\"\n");
+}
+
+// Without downstream TLS (HBONE terminated on an outer listener), the destination reads the
+// TLS group from the io.istio.tls_group filter state that istiod sets on the outer listener.
+// The source has no TLS upstream, so it stays unknown.
+TEST_P(IstioTwoProxyIntegrationTest, TlsGroupFromFilterState) {
+  server_extra_filters_.push_back(tlsGroupFilterState("X25519MLKEM768"));
+  initializeTwoProxies();
+  runRequest("GET", "/", "server-svc.server-ns.svc.cluster.local");
+
+  auto server = serverCounter("istio_requests_total");
+  ASSERT_NE(server, nullptr);
+  EXPECT_EQ("X25519MLKEM768", tagValue(*server, "connection_tls_group").value_or(""));
+
+  auto client = clientCounter("istio_requests_total");
+  ASSERT_NE(client, nullptr);
+  EXPECT_EQ("unknown", tagValue(*client, "connection_tls_group").value_or(""));
 }
 
 // Related upstream e2e: stats_plugin/TestStatsPayload (custom-dimension case).
@@ -196,6 +232,8 @@ TEST_P(IstioTwoProxyIntegrationTest, TagsToRemove) {
   server_stats_body_ = R"EOF(  metrics:
   - tags_to_remove:
     - request_protocol
+    - connection_tls_group
+    - upstream_tls_group
 )EOF";
   initializeTwoProxies();
   runRequest("GET", "/", "server-svc.server-ns.svc.cluster.local");
@@ -204,6 +242,8 @@ TEST_P(IstioTwoProxyIntegrationTest, TagsToRemove) {
   ASSERT_NE(server, nullptr);
   EXPECT_EQ(1, server->value());
   EXPECT_FALSE(tagValue(*server, "request_protocol").has_value());
+  EXPECT_FALSE(tagValue(*server, "connection_tls_group").has_value());
+  EXPECT_FALSE(tagValue(*server, "upstream_tls_group").has_value());
   EXPECT_EQ("destination", tagValue(*server, "reporter").value_or(""));
 }
 
@@ -651,6 +691,7 @@ TEST_P(IstioTwoProxyIntegrationTest, StreamingGrpcBothSidecars) {
 TEST_P(IstioTwoProxyIntegrationTest, StreamingGrpcMidStreamReporting) {
   http2_hops_ = true;
   server_extra_filters_.push_back(kGrpcStatsFilter);
+  server_extra_filters_.push_back(tlsGroupFilterState("X25519MLKEM768"));
   client_extra_filters_.push_back(kGrpcStatsFilter);
   // Short periodic report interval so the timer fires mid-stream.
   server_stats_body_ = R"EOF(  tcp_reporting_duration: 0.1s
@@ -722,6 +763,15 @@ TEST_P(IstioTwoProxyIntegrationTest, StreamingGrpcMidStreamReporting) {
                                          kFirstResponseMessages);
   ASSERT_NE(mid_resp_client, nullptr);
   EXPECT_GE(mid_resp_client->value(), kFirstResponseMessages);
+
+  for (const auto& counter : {mid_req, mid_resp}) {
+    EXPECT_EQ("X25519MLKEM768", tagValue(*counter, "connection_tls_group").value_or(""));
+    EXPECT_EQ("unknown", tagValue(*counter, "upstream_tls_group").value_or(""));
+  }
+  for (const auto& counter : {mid_req_client, mid_resp_client}) {
+    EXPECT_EQ("unknown", tagValue(*counter, "connection_tls_group").value_or(""));
+    EXPECT_EQ("unknown", tagValue(*counter, "upstream_tls_group").value_or(""));
+  }
 
   // Close the stream: one final response message + trailers, end the request.
   Buffer::OwnedImpl last_response = grpcFrame("response-final");
