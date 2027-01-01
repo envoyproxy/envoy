@@ -61,11 +61,13 @@ protected:
           mock_upstreams_callbacks_.emplace_back(std::ref(callbacks));
           auto ret = mock_upstreams_.back().get();
           mock_upstreams_headers_sent_.emplace_back();
+          mock_upstreams_request_headers_.emplace_back(nullptr);
           ON_CALL(*ret, sendHeaders)
               .WillByDefault([this, i](Http::RequestHeaderMap& headers, bool end_stream) {
                 EXPECT_EQ(mock_upstreams_headers_sent_[i], std::nullopt)
                     << "headers should only be sent once";
                 EXPECT_TRUE(end_stream) << "post requests should be bypassing the filter";
+                mock_upstreams_request_headers_[i] = &headers;
                 mock_upstreams_headers_sent_[i] = Http::TestRequestHeaderMapImpl();
                 mock_upstreams_headers_sent_[i]->copyFrom(headers);
               });
@@ -295,6 +297,7 @@ protected:
   std::vector<std::unique_ptr<Http::MockAsyncClientStream>> mock_upstreams_;
   std::vector<std::reference_wrapper<Http::AsyncClient::StreamCallbacks>> mock_upstreams_callbacks_;
   std::vector<std::optional<Http::TestRequestHeaderMapImpl>> mock_upstreams_headers_sent_;
+  std::vector<const Http::RequestHeaderMap*> mock_upstreams_request_headers_;
   Api::ApiPtr api_ = Api::createApiForTest();
   Event::DispatcherPtr dispatcher_ = api_->allocateDispatcher("test_thread");
   const Seconds delay_ = Seconds(10);
@@ -377,6 +380,27 @@ TEST_F(CacheFilterTest, CacheMiss) {
     EXPECT_THAT(lookupStatus(), IsOkAndHolds(LookupStatus::CacheMiss));
     EXPECT_THAT(insertStatus(), IsOkAndHolds(InsertStatus::InsertSucceeded));
   }
+}
+
+// The upstream stream of a cache miss can keep running after the downstream request has been
+// destroyed, for example when the client disconnects while the response is being cached. It must
+// not keep a pointer to the downstream request headers.
+TEST_F(CacheFilterTest, UpstreamStreamOwnsRequestHeaders) {
+  request_headers_.setHost("UpstreamOwnsRequestHeaders");
+  CacheFilterSharedPtr filter = makeFilter(simple_cache_);
+  auto downstream_headers = std::make_unique<Http::TestRequestHeaderMapImpl>(request_headers_);
+  const Http::RequestHeaderMap* downstream_ptr = downstream_headers.get();
+  EXPECT_EQ(filter->decodeHeaders(*downstream_headers, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+  pumpDispatcher();
+  ASSERT_THAT(mock_upstreams_request_headers_, testing::SizeIs(1));
+  const Http::RequestHeaderMap* upstream_ptr = mock_upstreams_request_headers_[0];
+  ASSERT_NE(upstream_ptr, nullptr);
+  EXPECT_NE(upstream_ptr, downstream_ptr);
+  // The client goes away and the downstream request headers are destroyed.
+  downstream_headers.reset();
+  // The upstream stream still has its headers.
+  EXPECT_EQ(upstream_ptr->getHostValue(), "UpstreamOwnsRequestHeaders");
 }
 
 TEST_F(CacheFilterTest, Disabled) {

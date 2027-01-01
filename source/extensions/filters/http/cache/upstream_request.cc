@@ -1,6 +1,7 @@
 #include "source/extensions/filters/http/cache/upstream_request.h"
 
 #include "source/common/common/enum_to_int.h"
+#include "source/common/http/header_map_impl.h"
 #include "source/common/http/utility.h"
 #include "source/extensions/filters/http/cache/cache_custom_headers.h"
 #include "source/extensions/filters/http/cache/cache_filter.h"
@@ -154,7 +155,12 @@ void UpstreamRequest::sendHeaders(Http::RequestHeaderMap& request_headers) {
   // If this request had a body or trailers, CacheFilter::decodeHeaders
   // would have bypassed cache lookup and insertion, so this class wouldn't
   // be instantiated. So end_stream will always be true.
-  stream_->sendHeaders(request_headers, true);
+  // The stream's router keeps a pointer to these headers while the stream runs. The downstream
+  // headers belong to the downstream stream, which is destroyed when the client goes away, but
+  // this stream can keep running to fill the cache. Give the stream a copy that this request
+  // owns.
+  request_headers_ = Http::createHeaderMap<Http::RequestHeaderMapImpl>(request_headers);
+  stream_->sendHeaders(*request_headers_, true);
 }
 
 void UpstreamRequest::abort() {
