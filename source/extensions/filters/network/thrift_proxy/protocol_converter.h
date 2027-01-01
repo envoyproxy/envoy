@@ -132,7 +132,7 @@ public:
   }
 
 private:
-  Protocol* proto_;
+  Protocol* proto_{};
   Buffer::Instance* buffer_{};
 };
 

@@ -134,7 +134,7 @@ public:
   Buffer::OwnedImpl& buffer() override { return upstream_request_buffer_; }
   Event::Dispatcher& dispatcher() override;
   void addSize(uint64_t size) override { request_size_ += size; }
-  void continueDecoding() override { flushPendingCallbacks(); }
+  void continueDecoding() override;
   void resetDownstreamConnection() override {}
   void sendLocalReply(const ThriftProxy::DirectResponse&, bool) override {}
 
@@ -201,7 +201,7 @@ private:
   std::unique_ptr<UpstreamRequest> upstream_request_;
   uint64_t request_size_{};
   uint64_t response_size_{};
-  bool request_ready_ : 1;
+  bool request_ready_ : 1 = false;
 
   std::list<ConverterCallback> pending_callbacks_;
   bool removed_{};

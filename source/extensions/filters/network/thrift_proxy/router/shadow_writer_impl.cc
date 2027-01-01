@@ -80,6 +80,20 @@ void ShadowRouterImpl::flushPendingCallbacks() {
   pending_callbacks_.clear();
 }
 
+void ShadowRouterImpl::continueDecoding() {
+  if (requestStarted()) {
+    flushPendingCallbacks();
+    return;
+  }
+
+  // The upstream connection never became usable, for example because the
+  // pending request timed out, so the queued callbacks can never be encoded:
+  // the protocol converter was never initialized. Drop them instead of
+  // flushing them into the uninitialized converter.
+  pending_callbacks_.clear();
+  maybeCleanup();
+}
+
 FilterStatus ShadowRouterImpl::runOrSave(std::function<FilterStatus()>&& cb,
                                          const std::function<void()>& on_save) {
   if (requestStarted()) {
