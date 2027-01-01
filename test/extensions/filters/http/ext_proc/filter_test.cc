@@ -8157,6 +8157,112 @@ TEST_F(HttpFilterTest, DownstreamWatermarkPushbackSkippedStatWithoutSidestreamCa
   filter_->onDestroy();
 }
 
+TEST_F(HttpFilterTest, DirectionalSidestreamPushbackLifecycle) {
+  initializeTestFullDuplexFlowControl(true);
+
+  auto& wm = FilterAccessor::watermarkCallbacks(*filter_);
+  // Before response headers arrive: FC1 enabled (request active), FC2 disabled.
+  EXPECT_TRUE(wm.sidestreamToDownstreamPushbackEnabled());
+  EXPECT_FALSE(wm.sidestreamToUpstreamPushbackEnabled());
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_TRUE(wm.sidestreamToDownstreamPushbackEnabled());
+  EXPECT_FALSE(wm.sidestreamToUpstreamPushbackEnabled());
+
+  // Side-stream hits high watermark during request upload: only downstream is pushed back.
+  EXPECT_CALL(decoder_callbacks_, onDecoderFilterAboveWriteBufferHighWatermark()).Times(1);
+  EXPECT_CALL(encoder_callbacks_, onEncoderFilterAboveWriteBufferHighWatermark()).Times(0);
+  wm.onSidestreamAboveHighWatermark();
+
+  processRequestHeaders(true, std::nullopt);
+  EXPECT_TRUE(wm.sidestreamToDownstreamPushbackEnabled());
+  EXPECT_FALSE(wm.sidestreamToUpstreamPushbackEnabled());
+
+  // Downstream end_stream disables FC1 and unwinds the active downstream high watermark.
+  EXPECT_CALL(decoder_callbacks_, onDecoderFilterBelowWriteBufferLowWatermark()).Times(1);
+  Buffer::OwnedImpl req_data("req");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(req_data, true));
+  EXPECT_FALSE(wm.sidestreamToDownstreamPushbackEnabled());
+  EXPECT_FALSE(wm.sidestreamToUpstreamPushbackEnabled());
+
+  // Upstream response headers enable FC2 and replay the still-active side-stream high watermark.
+  EXPECT_CALL(encoder_callbacks_, onEncoderFilterAboveWriteBufferHighWatermark()).Times(1);
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_FALSE(wm.sidestreamToDownstreamPushbackEnabled());
+  EXPECT_TRUE(wm.sidestreamToUpstreamPushbackEnabled());
+
+  processResponseHeaders(false, std::nullopt);
+
+  // Upstream end_stream disables FC2 and unwinds the active upstream high watermark.
+  EXPECT_CALL(encoder_callbacks_, onEncoderFilterBelowWriteBufferLowWatermark()).Times(1);
+  Buffer::OwnedImpl resp_data("resp");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(resp_data, true));
+  EXPECT_FALSE(wm.sidestreamToDownstreamPushbackEnabled());
+  EXPECT_FALSE(wm.sidestreamToUpstreamPushbackEnabled());
+
+  // Side-stream drops below low watermark after both directions are disabled: no double-unwind.
+  EXPECT_CALL(decoder_callbacks_, onDecoderFilterBelowWriteBufferLowWatermark()).Times(0);
+  EXPECT_CALL(encoder_callbacks_, onEncoderFilterBelowWriteBufferLowWatermark()).Times(0);
+  wm.onSidestreamBelowLowWatermark();
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DirectionalSidestreamPushbackDisabledWhenNoFurtherExternalProcess) {
+  initialize(R"EOF(
+  grpc_service:
+    envoy_grpc:
+      cluster_name: "ext_proc_server"
+  processing_mode:
+    request_header_mode: "SEND"
+    response_header_mode: "SKIP"
+    request_body_mode: "NONE"
+    response_body_mode: "NONE"
+    request_trailer_mode: "SKIP"
+    response_trailer_mode: "SKIP"
+  )EOF");
+
+  auto& wm = FilterAccessor::watermarkCallbacks(*filter_);
+  EXPECT_TRUE(wm.sidestreamToDownstreamPushbackEnabled());
+  EXPECT_FALSE(wm.sidestreamToUpstreamPushbackEnabled());
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_TRUE(wm.sidestreamToDownstreamPushbackEnabled());
+
+  // Once request headers response arrives with request_body_mode=NONE and no trailers,
+  // no further request external processing will happen so FC1 is disabled even before end_stream.
+  processRequestHeaders(false, std::nullopt);
+  EXPECT_FALSE(wm.sidestreamToDownstreamPushbackEnabled());
+  EXPECT_FALSE(wm.sidestreamToUpstreamPushbackEnabled());
+
+  // Response processing is skipped, so encodeHeaders(end_stream=false) keeps FC2 disabled.
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_FALSE(wm.sidestreamToUpstreamPushbackEnabled());
+
+  filter_->onDestroy();
+}
+
+TEST_F(HttpFilterTest, DirectionalSidestreamPushbackDisabledByRuntimeGuard) {
+  scoped_runtime_.mergeValues(
+      {{"envoy.reloadable_features.ext_proc_directional_sidestream_flow_control", "false"}});
+  initializeTestFullDuplexFlowControl(true);
+
+  auto& wm = FilterAccessor::watermarkCallbacks(*filter_);
+  EXPECT_TRUE(wm.sidestreamToDownstreamPushbackEnabled());
+  EXPECT_TRUE(wm.sidestreamToUpstreamPushbackEnabled());
+
+  EXPECT_EQ(FilterHeadersStatus::StopIteration, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_CALL(decoder_callbacks_, onDecoderFilterAboveWriteBufferHighWatermark()).Times(1);
+  EXPECT_CALL(encoder_callbacks_, onEncoderFilterAboveWriteBufferHighWatermark()).Times(1);
+  wm.onSidestreamAboveHighWatermark();
+
+  EXPECT_CALL(decoder_callbacks_, onDecoderFilterBelowWriteBufferLowWatermark()).Times(1);
+  EXPECT_CALL(encoder_callbacks_, onEncoderFilterBelowWriteBufferLowWatermark()).Times(1);
+  wm.onSidestreamBelowLowWatermark();
+
+  filter_->onDestroy();
+}
+
 } // namespace
 
 } // namespace ExternalProcessing

@@ -20,25 +20,79 @@ class StreamFilterSidestreamWatermarkCallbacks : public Http::SidestreamWatermar
                                                  public Http::DownstreamWatermarkCallbacks {
 public:
   void onSidestreamAboveHighWatermark() final {
-    // Sidestream push back downstream, if callback is configured.
-    if (decode_callback_ != nullptr) {
+    ++sidestream_high_watermark_count_;
+    // Sidestream push back downstream, if callback is configured and enabled.
+    if (decode_callback_ != nullptr && sidestream_to_downstream_pushback_enabled_) {
       decode_callback_->onDecoderFilterAboveWriteBufferHighWatermark();
     }
 
-    // Sidestream push back upstream, if callback is configured.
-    if (encode_callback_ != nullptr) {
+    // Sidestream push back upstream, if callback is configured and enabled.
+    if (encode_callback_ != nullptr && sidestream_to_upstream_pushback_enabled_) {
       encode_callback_->onEncoderFilterAboveWriteBufferHighWatermark();
     }
   }
 
   void onSidestreamBelowLowWatermark() final {
-    if (decode_callback_ != nullptr) {
+    ASSERT(sidestream_high_watermark_count_ > 0);
+    --sidestream_high_watermark_count_;
+    if (decode_callback_ != nullptr && sidestream_to_downstream_pushback_enabled_) {
       decode_callback_->onDecoderFilterBelowWriteBufferLowWatermark();
     }
 
-    if (encode_callback_ != nullptr) {
+    if (encode_callback_ != nullptr && sidestream_to_upstream_pushback_enabled_) {
       encode_callback_->onEncoderFilterBelowWriteBufferLowWatermark();
     }
+  }
+
+  /**
+   * Enable or disable side-stream watermark backpressure to downstream (FC1). Replays or unwinds
+   * any active side-stream high watermarks on `decode_callback_` when the state changes.
+   */
+  void setSidestreamToDownstreamPushbackEnabled(bool enabled) {
+    if (sidestream_to_downstream_pushback_enabled_ == enabled) {
+      return;
+    }
+    sidestream_to_downstream_pushback_enabled_ = enabled;
+    if (decode_callback_ == nullptr) {
+      return;
+    }
+    const uint32_t count = sidestream_high_watermark_count_;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (enabled) {
+        decode_callback_->onDecoderFilterAboveWriteBufferHighWatermark();
+      } else {
+        decode_callback_->onDecoderFilterBelowWriteBufferLowWatermark();
+      }
+    }
+  }
+
+  /**
+   * Enable or disable side-stream watermark backpressure to upstream (FC2). Replays or unwinds
+   * any active side-stream high watermarks on `encode_callback_` when the state changes.
+   */
+  void setSidestreamToUpstreamPushbackEnabled(bool enabled) {
+    if (sidestream_to_upstream_pushback_enabled_ == enabled) {
+      return;
+    }
+    sidestream_to_upstream_pushback_enabled_ = enabled;
+    if (encode_callback_ == nullptr) {
+      return;
+    }
+    const uint32_t count = sidestream_high_watermark_count_;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (enabled) {
+        encode_callback_->onEncoderFilterAboveWriteBufferHighWatermark();
+      } else {
+        encode_callback_->onEncoderFilterBelowWriteBufferLowWatermark();
+      }
+    }
+  }
+
+  bool sidestreamToDownstreamPushbackEnabled() const {
+    return sidestream_to_downstream_pushback_enabled_;
+  }
+  bool sidestreamToUpstreamPushbackEnabled() const {
+    return sidestream_to_upstream_pushback_enabled_;
   }
 
   // Http::DownstreamWatermarkCallbacks
@@ -153,7 +207,10 @@ private:
   Http::StreamDecoderFilterCallbacks* decode_callback_ = nullptr;
   Http::StreamEncoderFilterCallbacks* encode_callback_ = nullptr;
   absl::InlinedVector<Http::DownstreamWatermarkCallbacks*, 1> downstream_watermark_callbacks_;
+  uint32_t sidestream_high_watermark_count_{0};
   uint32_t downstream_high_watermark_count_{0};
+  bool sidestream_to_downstream_pushback_enabled_ = true;
+  bool sidestream_to_upstream_pushback_enabled_ = true;
   bool downstream_pushback_enabled_ = false;
 };
 

@@ -150,6 +150,56 @@ TEST(StreamFilterSidestreamWatermarkCallbacksTest, RuntimeFlagDisabledIsNoOp) {
   watermark_callbacks.removeDownstreamWatermarkCallbacks(sidestream_cb);
 }
 
+TEST(StreamFilterSidestreamWatermarkCallbacksTest, DirectionalSidestreamPushbackReplayAndUnwind) {
+  StrictMock<MockStreamDecoderFilterCallbacks> decoder_callbacks;
+  StrictMock<MockStreamEncoderFilterCallbacks> encoder_callbacks;
+
+  StreamFilterSidestreamWatermarkCallbacks watermark_callbacks;
+  // Toggling before callbacks are set is safe and preserves the configured state.
+  EXPECT_TRUE(watermark_callbacks.sidestreamToDownstreamPushbackEnabled());
+  EXPECT_TRUE(watermark_callbacks.sidestreamToUpstreamPushbackEnabled());
+  watermark_callbacks.setSidestreamToUpstreamPushbackEnabled(false);
+  watermark_callbacks.setSidestreamToUpstreamPushbackEnabled(false); // No-op on same value.
+  EXPECT_FALSE(watermark_callbacks.sidestreamToUpstreamPushbackEnabled());
+
+  watermark_callbacks.setDecoderFilterCallbacks(&decoder_callbacks);
+  watermark_callbacks.setEncoderFilterCallbacks(&encoder_callbacks);
+
+  // Side-stream hits high watermark twice while FC1 is enabled and FC2 is disabled:
+  // only downstream is pushed back.
+  EXPECT_CALL(decoder_callbacks, onDecoderFilterAboveWriteBufferHighWatermark()).Times(2);
+  EXPECT_CALL(encoder_callbacks, onEncoderFilterAboveWriteBufferHighWatermark()).Times(0);
+  watermark_callbacks.onSidestreamAboveHighWatermark();
+  watermark_callbacks.onSidestreamAboveHighWatermark();
+
+  // Enabling FC2 replays both active side-stream high watermarks to upstream.
+  EXPECT_CALL(encoder_callbacks, onEncoderFilterAboveWriteBufferHighWatermark()).Times(2);
+  watermark_callbacks.setSidestreamToUpstreamPushbackEnabled(true);
+  EXPECT_TRUE(watermark_callbacks.sidestreamToUpstreamPushbackEnabled());
+
+  // Disabling FC1 unwinds both active side-stream high watermarks on downstream.
+  EXPECT_CALL(decoder_callbacks, onDecoderFilterBelowWriteBufferLowWatermark()).Times(2);
+  watermark_callbacks.setSidestreamToDownstreamPushbackEnabled(false);
+  EXPECT_FALSE(watermark_callbacks.sidestreamToDownstreamPushbackEnabled());
+
+  // Side-stream drops below low watermark once: only upstream receives it (no double-unwind on
+  // downstream).
+  EXPECT_CALL(decoder_callbacks, onDecoderFilterBelowWriteBufferLowWatermark()).Times(0);
+  EXPECT_CALL(encoder_callbacks, onEncoderFilterBelowWriteBufferLowWatermark()).Times(1);
+  watermark_callbacks.onSidestreamBelowLowWatermark();
+
+  // Disabling FC2 unwinds the single remaining active high watermark on upstream.
+  EXPECT_CALL(encoder_callbacks, onEncoderFilterBelowWriteBufferLowWatermark()).Times(1);
+  watermark_callbacks.setSidestreamToUpstreamPushbackEnabled(false);
+
+  // Final low watermark decrements internal counter to 0 without notifying either disabled side.
+  watermark_callbacks.onSidestreamBelowLowWatermark();
+
+  // Re-enabling either side when count is 0 does not replay any high watermark.
+  watermark_callbacks.setSidestreamToDownstreamPushbackEnabled(true);
+  watermark_callbacks.setSidestreamToUpstreamPushbackEnabled(true);
+}
+
 } // namespace
 } // namespace Http
 } // namespace Envoy
