@@ -298,7 +298,8 @@ type HttpFilterHandle interface {
 	SetFilterStateTyped(key string, value []byte) bool
 
 	// GetAttributeString retrieves the string attribute value of the stream.
-	// Returns attribute value if found, otherwise an empty UnsafeEnvoyBuffer.
+	// Returns attribute value if found, otherwise an empty UnsafeEnvoyBuffer. An empty value, such
+	// as the peer certificate subject on a connection whose peer sent no certificate, is not found.
 	// NOTE: The memory of underlying data may not be managed by Go GC. So you should
 	// copy the data if you need to keep it and use it later.
 	GetAttributeString(attributeID AttributeID) (UnsafeEnvoyBuffer, bool)

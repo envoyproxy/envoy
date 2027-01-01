@@ -713,9 +713,10 @@ public:
                                    FilterStateStreamSharing stream_sharing) = 0;
 
   /**
-   * Retrieves a string attribute value.
+   * Retrieves a string attribute value. An empty value, such as the peer certificate subject on a
+   * connection whose peer sent no certificate, is not found.
    * @param id The attribute ID.
-   * @return Pair of string view and bool indicating if attribute was found.
+   * @return The value, or std::nullopt when the attribute is absent or empty.
    */
   virtual std::optional<std::string_view> getAttributeString(AttributeID id) = 0;
 

@@ -2039,7 +2039,9 @@ pub trait EnvoyHttpFilter {
 
   /// Get the value of the attribute with the given ID as a string.
   ///
-  /// If the attribute is not found, not supported or is the wrong type, this returns `None`.
+  /// If the attribute is not found, not supported or is the wrong type, this returns `None`. A TLS
+  /// connection attribute whose value is empty, such as the peer certificate subject on a
+  /// connection whose peer sent no certificate, is not found either.
   fn get_attribute_string<'a>(
     &'a self,
     attribute_id: abi::envoy_dynamic_module_type_attribute_id,

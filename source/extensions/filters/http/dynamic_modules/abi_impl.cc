@@ -125,6 +125,11 @@ bool skipEmptyBufferedAppend() {
       "envoy.reloadable_features.dynamic_modules_skip_empty_buffered_append");
 }
 
+bool emptySslAttributeIsAbsent() {
+  return ENVOY_RUNTIME_FEATURE_ENABLED(
+      "envoy.reloadable_features.dynamic_modules_http_empty_ssl_attribute_absent");
+}
+
 // Converts a module owned buffer to a string view, tolerating the null buffer that a module passes
 // to mean "absent" rather than constructing a string view from a null pointer.
 absl::string_view moduleBufferToStringView(envoy_dynamic_module_type_module_buffer buffer) {
@@ -308,6 +313,11 @@ bool getSslInfo(
     return false;
   }
   const std::string& attribute = ssl_attribute.value();
+  // An empty value, such as the peer certificate subject on a connection whose peer sent no
+  // certificate, reads as absent, as the shared context accessor reads it for other categories.
+  if (attribute.empty() && emptySslAttributeIsAbsent()) {
+    return false;
+  }
   *result = {attribute.data(), attribute.size()};
   return true;
 }

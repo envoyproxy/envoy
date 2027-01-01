@@ -157,6 +157,8 @@ type NetworkFilterHandle interface {
 	GetSSLDNSSANs() []UnsafeEnvoyBuffer
 
 	// GetSSLSubject returns the peer certificate subject.
+	// On a TLS connection whose peer sent no certificate, or before the TLS handshake completes, it
+	// returns an empty subject with ok true, so ok does not mean the peer presented a certificate.
 	GetSSLSubject() (UnsafeEnvoyBuffer, bool)
 
 	// SetFilterState stores a raw bytes filter state value under key.
