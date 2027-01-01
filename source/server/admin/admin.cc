@@ -37,6 +37,7 @@
 #include "source/common/protobuf/utility.h"
 #include "source/common/router/config_impl.h"
 #include "source/extensions/request_id/uuid/config.h"
+#include "source/server/admin/clusters_request.h"
 #include "source/server/admin/utils.h"
 
 #include "absl/strings/str_join.h"
@@ -132,10 +133,15 @@ AdminImpl::AdminImpl(const std::string& profile_path, Server::Instance& server,
           makeHandler("/", "Admin home page", MAKE_ADMIN_HANDLER(handlerAdminHome), false, false),
           makeHandler("/certs", "print certs on machine",
                       MAKE_ADMIN_HANDLER(server_info_handler_.handlerCerts), false, false),
-          makeHandler("/clusters", "upstream cluster status",
-                      MAKE_ADMIN_HANDLER(clusters_handler_.handlerClusters), false, false,
-                      {{Admin::ParamDescriptor::Type::String, "filter",
-                        "Regular expression (Google re2) for filtering clusters by name"}}),
+          {"/clusters",
+           "upstream cluster status",
+           [this](AdminStream& admin_stream) -> Admin::RequestPtr {
+             return makeClustersRequest(admin_stream);
+           },
+           false,
+           false,
+           {{ParamDescriptor::Type::String, "filter",
+             "Regular expression (Google re2) for filtering clusters by name"}}},
           makeHandler(
               "/config_dump", "dump current Envoy configs",
               MAKE_ADMIN_HANDLER(config_dump_handler_.handlerConfigDump), false, false,
@@ -410,6 +416,16 @@ Admin::RequestPtr Admin::makeStaticTextRequest(absl::string_view response, Http:
 
 Admin::RequestPtr Admin::makeStaticTextRequest(Buffer::Instance& response, Http::Code code) {
   return std::make_unique<StaticTextRequest>(response, code);
+}
+
+Admin::RequestPtr AdminImpl::makeClustersRequest(AdminStream& admin_stream) {
+  // TODO: stream the JSON output too.
+  if (Utility::formatParam(admin_stream.queryParams()) == "json") {
+    return RequestGasket::makeGen(MAKE_ADMIN_HANDLER(clusters_handler_.handlerClusters))(
+        admin_stream);
+  }
+  return std::make_unique<ClustersRequest>(server_.clusterManager(),
+                                           admin_stream.queryParams().getFirstValue("filter"));
 }
 
 Http::Code AdminImpl::runCallback(Http::ResponseHeaderMap& response_headers,
