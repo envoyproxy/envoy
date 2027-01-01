@@ -1,5 +1,6 @@
 #include <unordered_map>
 
+#include "envoy/admin/v3/server_info.pb.h"
 #include "envoy/config/bootstrap/v3/bootstrap.pb.h"
 #include "envoy/config/overload/v3/overload.pb.h"
 
@@ -11,6 +12,7 @@
 #include "test/integration/filters/block_filter.pb.h"
 #include "test/integration/http_protocol_integration.h"
 #include "test/integration/ssl_utility.h"
+#include "test/integration/utility.h"
 #include "test/test_common/simulated_time_system.h"
 #include "test/test_common/test_runtime.h"
 #ifdef ENVOY_ENABLE_QUIC
@@ -63,6 +65,27 @@ protected:
     initialize();
     updateResource(0);
   }
+
+#ifdef ENVOY_ADMIN_FUNCTIONALITY
+  void initializeReadinessOverloadManager() {
+    initializeOverloadManager(
+        TestUtility::parseYaml<envoy::config::overload::v3::OverloadAction>(R"EOF(
+      name: "envoy.overload_actions.fail_readiness"
+      triggers:
+        - name: "envoy.resource_monitors.testonly.fake_resource_monitor"
+          threshold:
+            value: 0.9
+    )EOF"));
+  }
+
+  void expectAdminStatus(const std::string& path, const std::string& expected_status,
+                         const std::string& method = "GET") {
+    auto response = IntegrationUtil::makeSingleRequest(lookupPort("admin"), method, path, "",
+                                                       Http::CodecType::HTTP1, version_);
+    ASSERT_TRUE(response->complete());
+    EXPECT_EQ(expected_status, response->headers().getStatusValue()) << method << " " << path;
+  }
+#endif
 };
 
 INSTANTIATE_TEST_SUITE_P(Protocols, OverloadIntegrationTest,
@@ -71,6 +94,110 @@ INSTANTIATE_TEST_SUITE_P(Protocols, OverloadIntegrationTest,
                               Http::CodecClient::Type::HTTP3},
                              {FakeHttpConnection::Type::HTTP1, FakeHttpConnection::Type::HTTP2})),
                          HttpProtocolIntegrationTest::protocolTestParamsToString);
+
+#ifdef ENVOY_ADMIN_FUNCTIONALITY
+TEST_P(OverloadIntegrationTest, ReadinessUnaffectedWithoutAction) {
+  initializeOverloadManager(
+      TestUtility::parseYaml<envoy::config::overload::v3::OverloadAction>(R"EOF(
+      name: "envoy.overload_actions.stop_accepting_requests"
+      triggers:
+        - name: "envoy.resource_monitors.testonly.fake_resource_monitor"
+          threshold:
+            value: 0.9
+    )EOF"));
+
+  updateResource(0.9);
+  test_server_->waitForGauge("overload.envoy.overload_actions.stop_accepting_requests.active",
+                             Eq(1));
+  expectAdminStatus("/ready", "200");
+}
+
+TEST_P(OverloadIntegrationTest, ReadinessFailsAndRecoversWhenOverloaded) {
+  initializeReadinessOverloadManager();
+  expectAdminStatus("/ready", "200");
+
+  updateResource(0.9);
+  test_server_->waitForGauge("overload.envoy.overload_actions.fail_readiness.active", Eq(1));
+  expectAdminStatus("/ready", "503");
+  auto server_info_response = IntegrationUtil::makeSingleRequest(
+      lookupPort("admin"), "GET", "/server_info", "", Http::CodecType::HTTP1, version_);
+  ASSERT_TRUE(server_info_response->complete());
+  EXPECT_EQ("200", server_info_response->headers().getStatusValue());
+  envoy::admin::v3::ServerInfo server_info;
+  TestUtility::loadFromJson(server_info_response->body(), server_info);
+  EXPECT_EQ(envoy::admin::v3::ServerInfo::LIVE, server_info.state());
+  EXPECT_EQ(1, test_server_->gauge("server.live")->value());
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto response =
+      sendRequestAndWaitForResponse(default_request_headers_, 0, default_response_headers_, 0);
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_TRUE(codec_client_->connected());
+
+  updateResource(0.8);
+  test_server_->waitForGauge("overload.envoy.overload_actions.fail_readiness.active", Eq(0));
+  expectAdminStatus("/ready", "200");
+}
+
+TEST_P(OverloadIntegrationTest, ReadinessRecoveryPreservesHealthcheckFailure) {
+  initializeReadinessOverloadManager();
+  expectAdminStatus("/healthcheck/fail", "200", "POST");
+  expectAdminStatus("/ready", "503");
+
+  updateResource(0.9);
+  test_server_->waitForGauge("overload.envoy.overload_actions.fail_readiness.active", Eq(1));
+  expectAdminStatus("/ready", "503");
+
+  updateResource(0.8);
+  test_server_->waitForGauge("overload.envoy.overload_actions.fail_readiness.active", Eq(0));
+  expectAdminStatus("/ready", "503");
+
+  expectAdminStatus("/healthcheck/ok", "200", "POST");
+  expectAdminStatus("/ready", "200");
+}
+
+TEST_P(OverloadIntegrationTest, ReadinessHealthcheckOkDoesNotOverrideOverload) {
+  initializeReadinessOverloadManager();
+
+  updateResource(0.9);
+  test_server_->waitForGauge("overload.envoy.overload_actions.fail_readiness.active", Eq(1));
+  expectAdminStatus("/ready", "503");
+
+  expectAdminStatus("/healthcheck/fail", "200", "POST");
+  expectAdminStatus("/healthcheck/ok", "200", "POST");
+  expectAdminStatus("/ready", "503");
+
+  updateResource(0.8);
+  test_server_->waitForGauge("overload.envoy.overload_actions.fail_readiness.active", Eq(0));
+  expectAdminStatus("/ready", "200");
+}
+
+TEST_P(OverloadIntegrationTest, ReadinessFailsOnlyWhenScaledActionIsSaturated) {
+  initializeOverloadManager(
+      TestUtility::parseYaml<envoy::config::overload::v3::OverloadAction>(R"EOF(
+      name: "envoy.overload_actions.fail_readiness"
+      triggers:
+        - name: "envoy.resource_monitors.testonly.fake_resource_monitor"
+          scaled:
+            scaling_threshold: 0.5
+            saturation_threshold: 1.0
+    )EOF"));
+
+  updateResource(0.75);
+  test_server_->waitForGauge("overload.envoy.overload_actions.fail_readiness.scale_percent",
+                             Eq(50));
+  expectAdminStatus("/ready", "200");
+
+  updateResource(1.0);
+  test_server_->waitForGauge("overload.envoy.overload_actions.fail_readiness.active", Eq(1));
+  expectAdminStatus("/ready", "503");
+
+  updateResource(0.75);
+  test_server_->waitForGauge("overload.envoy.overload_actions.fail_readiness.active", Eq(0));
+  expectAdminStatus("/ready", "200");
+}
+#endif
 
 TEST_P(OverloadIntegrationTest, CloseStreamsWhenOverloaded) {
   initializeOverloadManager(

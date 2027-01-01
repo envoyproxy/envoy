@@ -163,6 +163,7 @@ message OverloadAction {
   // ``envoy.overload_actions.`` prefix. No action name may duplicate a ``LoadShedPoint`` name.
   // Valid known overload actions include:
   // - envoy.overload_actions.stop_accepting_requests
+  // - envoy.overload_actions.fail_readiness
   // - envoy.overload_actions.disable_http_keepalive
   // - envoy.overload_actions.stop_accepting_connections
   // - envoy.overload_actions.reject_incoming_connections

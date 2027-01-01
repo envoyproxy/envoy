@@ -354,6 +354,8 @@ envoy_cc_test(
     },
     deps = [
         ":admin_instance_lib",
+        "//envoy/server/overload:overload_manager_interface",
+        "//source/common/common:interval_value",
         "//source/common/tls:context_config_lib",
         "//test/common/tls/test_data:cert_infos",
         "//test/test_common:logging_lib",
