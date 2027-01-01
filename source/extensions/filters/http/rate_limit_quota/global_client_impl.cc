@@ -105,8 +105,10 @@ void getUsageFromBucket(const CachedBucket& cached_bucket, TimeSource& time_sour
   while (!cached_last_report.compare_exchange_weak(last_report, now, std::memory_order_relaxed)) {
   }
 
-  usage.mutable_time_elapsed()->set_seconds(
-      std::chrono::duration_cast<std::chrono::seconds>(now - last_report).count());
+  // Preserve sub-second precision so that fractional reporting intervals are
+  // reported accurately (and never as a zero duration).
+  *usage.mutable_time_elapsed() =
+      Protobuf::util::TimeUtil::NanosecondsToDuration((now - last_report).count());
 }
 
 // Read a specific bucket's aggregated usage & build it into a UsageReports
