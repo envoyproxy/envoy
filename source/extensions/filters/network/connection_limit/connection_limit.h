@@ -91,6 +91,11 @@ private:
   Network::ReadFilterCallbacks* read_callbacks_{};
   Event::TimerPtr delay_timer_ = nullptr;
   bool is_rejected_{false};
+  // Whether this filter incremented the connection counter for this connection.
+  // Only counted connections may be decremented in onEvent(), guarding against
+  // underflow when onNewConnection() never ran (e.g. runtime-disabled or a
+  // preceding filter returned StopIteration).
+  bool counted_{false};
 };
 
 } // namespace ConnectionLimitFilter

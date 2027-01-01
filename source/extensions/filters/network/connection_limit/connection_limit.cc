@@ -72,6 +72,7 @@ Network::FilterStatus Filter::onNewConnection() {
   }
 
   config_->stats().active_connections_.inc();
+  counted_ = true;
 
   if (!config_->incrementConnectionWithinLimit()) {
     config_->stats().limited_connections_.inc();
@@ -105,8 +106,10 @@ void Filter::onEvent(Network::ConnectionEvent event) {
   if (event == Network::ConnectionEvent::RemoteClose ||
       event == Network::ConnectionEvent::LocalClose) {
     resetTimerState();
-    config_->decrementConnection();
-    config_->stats().active_connections_.dec();
+    if (counted_) {
+      config_->decrementConnection();
+      config_->stats().active_connections_.dec();
+    }
   }
 }
 

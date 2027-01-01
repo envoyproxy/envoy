@@ -86,6 +86,8 @@ areas:
     title: config
   contrib:
     title: contrib
+  connection_limit:
+    title: connection_limit
   cpu_utilization:
     title: cpu_utilization
   credential_injector:
