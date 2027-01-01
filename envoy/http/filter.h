@@ -9,6 +9,7 @@
 #include "envoy/access_log/access_log.h"
 #include "envoy/buffer/buffer.h"
 #include "envoy/common/scope_tracker.h"
+#include "envoy/config/on_demand_discovery.h"
 #include "envoy/event/dispatcher.h"
 #include "envoy/grpc/status.h"
 #include "envoy/http/codec.h"
@@ -323,7 +324,8 @@ public:
  * In RdsRouteConfigProviderImpl::onConfigUpdate(), before invoking the callback, a check is made to
  * verify if the callback is still available.
  */
-using RouteConfigUpdatedCallback = std::function<void(bool)>;
+// Route discovery never reports Timeout yet.
+using RouteConfigUpdatedCallback = std::function<void(Config::OnDemandDiscoveryStatus)>;
 using RouteConfigUpdatedCallbackSharedPtr = std::shared_ptr<RouteConfigUpdatedCallback>;
 
 // This class allows entities caching a route (e.g.) ActiveStream to delegate route clearing to xDS

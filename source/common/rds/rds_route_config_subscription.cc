@@ -164,6 +164,9 @@ absl::Status RdsRouteConfigSubscription::onConfigUpdate(
   // onConfigWarmed() to publish it. Note that this may happen before onRdsUpdate() returns, i.e.
   // synchronously, if there is nothing to warm up.
   RETURN_IF_NOT_OK(config_update_info_->onRdsUpdate(route_config, version_info));
+  // Only an accepted update withdraws a removal: a subscription that is still held sends no new
+  // request, so after a rejected one the removal still is the server's last answer.
+  removed_by_server_ = false;
 
   // If the update was applied and there was nothing to warm up, onConfigWarmed() has already
   // signalled readiness, so this is a no-op. Otherwise signal it here, unless an update is still
@@ -227,11 +230,11 @@ absl::Status RdsRouteConfigSubscription::onConfigUpdate(
     const Protobuf::RepeatedPtrField<std::string>& removed_resources, const std::string&) {
   if (!removed_resources.empty()) {
     // A removal never unpublishes the configuration a provider holds: a
-    // listener cannot run without a route table (see #6879). It is reported to
-    // the owners that registered for it, which lets a route table that was
-    // fetched on demand (an on-demand scoped-RDS scope) be dropped and fetched
-    // again when next needed; owners without such a callback keep the
-    // configuration as before.
+    // listener cannot run without a route table (see #6879). The removal is
+    // remembered and reported to the owners that registered for it. An on-demand
+    // scoped-RDS scope then drops the provider, to fetch the table again when
+    // next needed, or keeps it if the table never arrived and missing tables are
+    // cached. Owners without such a callback keep the configuration as before.
     bool removes_this = false;
     for (const std::string& name : removed_resources) {
       if (name == route_config_name_) {
@@ -240,6 +243,7 @@ absl::Status RdsRouteConfigSubscription::onConfigUpdate(
       }
     }
     if (removes_this) {
+      removed_by_server_ = true;
       ENVOY_LOG(debug, "Server sent a delta {} update removing route config '{}'", rds_type_,
                 route_config_name_);
       if (const absl::Status status = removal_callback_manager_.runCallbacks(); !status.ok()) {

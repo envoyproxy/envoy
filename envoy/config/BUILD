@@ -9,6 +9,11 @@ licenses(["notice"])  # Apache 2
 envoy_package()
 
 envoy_cc_library(
+    name = "on_demand_discovery_interface",
+    hdrs = ["on_demand_discovery.h"],
+)
+
+envoy_cc_library(
     name = "config_provider_interface",
     hdrs = ["config_provider.h"],
     deps = [

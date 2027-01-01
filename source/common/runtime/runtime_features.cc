@@ -540,6 +540,10 @@ FALSE_RUNTIME_GUARD(envoy_reloadable_features_tls_certificate_compression_brotli
 // TODO(wbpcode): flip to true after deployments have had a few releases to adopt the behavior
 // change.
 FALSE_RUNTIME_GUARD(envoy_reloadable_features_odcds_missing_cluster_cache);
+// When the server reports an on-demand scoped route's RouteConfiguration, never received, as
+// missing, keep the subscription and answer later requests for it immediately.
+// TODO(xuanmin-zhu): flip to true together with odcds_missing_cluster_cache.
+FALSE_RUNTIME_GUARD(envoy_reloadable_features_srds_missing_route_config_cache);
 
 // Selects TLS certificates by the type and size of their keys.
 // TODO(ggreenway): flip to true once the order of key preference is configurable and QUIC passes

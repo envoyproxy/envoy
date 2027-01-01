@@ -25,7 +25,7 @@ void RdsRouteConfigUpdateRequester::requestRouteConfigUpdate(
     }
   }
   // Continue the filter chain if no on demand update is requested.
-  (*route_config_updated_cb)(false);
+  (*route_config_updated_cb)(Config::OnDemandDiscoveryStatus::Missing);
 }
 
 void RdsRouteConfigUpdateRequester::requestVhdsUpdate(
@@ -46,14 +46,17 @@ void RdsRouteConfigUpdateRequester::requestSrdsUpdate(
       Http::RouteConfigUpdatedCallback(
           [weak_route_config_updated_cb =
                std::weak_ptr<Http::RouteConfigUpdatedCallback>(route_config_updated_cb),
-           &route_cache](bool scope_exist) {
+           &route_cache](Config::OnDemandDiscoveryStatus status) {
             // If the callback can be locked, this ActiveStream is still alive.
             if (auto cb = weak_route_config_updated_cb.lock()) {
               // Refresh the route before continue the filter chain.
-              if (scope_exist) {
+              const bool scope_exists = status == Config::OnDemandDiscoveryStatus::Available;
+              if (scope_exists) {
                 route_cache.refreshCachedRoute();
               }
-              (*cb)(scope_exist&& route_cache.hasCachedRoute());
+              (*cb)(scope_exists&& route_cache.hasCachedRoute()
+                        ? Config::OnDemandDiscoveryStatus::Available
+                        : Config::OnDemandDiscoveryStatus::Missing);
             }
           });
   scoped_route_config_provider_->onDemandRdsUpdate(std::move(scope_key), thread_local_dispatcher,

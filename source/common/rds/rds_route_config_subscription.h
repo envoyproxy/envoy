@@ -70,12 +70,17 @@ public:
    * cannot run without a route table. The callback lets an owner that can live
    * without one, such as a scoped-RDS scope whose route table was fetched on
    * demand, drop the provider and fetch the configuration again when it is next
-   * needed. Without a callback a removal is ignored, as before.
+   * needed, or keep it and wait for the server to send the configuration.
+   * Without a callback the owner ignores the removal, as before. In either case
+   * removedByServer() reports it.
    */
   ABSL_MUST_USE_RESULT Envoy::Common::CallbackHandlePtr
   addRemovalCallback(std::function<absl::Status()> callback) {
     return removal_callback_manager_.add(callback);
   }
+
+  // Whether the server removed this route configuration and no update has been accepted since.
+  bool removedByServer() const { return removed_by_server_; }
 
 protected:
   RdsRouteConfigSubscription(RouteConfigUpdatePtr&& config_update,
@@ -130,6 +135,7 @@ protected:
   Init::WatcherImpl local_init_watcher_;
   // Target which starts the RDS subscription.
   Init::TargetImpl local_init_target_;
+  bool removed_by_server_{false};
   Init::ManagerImpl local_init_manager_;
   const std::string stat_prefix_;
   const std::string rds_type_;

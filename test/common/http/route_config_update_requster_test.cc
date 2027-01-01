@@ -28,8 +28,11 @@ protected:
   }
 
   void requestUpdate(RequestHeaderMap& headers, bool& updated) {
-    auto callback =
-        std::make_shared<RouteConfigUpdatedCallback>([&updated](bool value) { updated = value; });
+    auto callback = std::make_shared<RouteConfigUpdatedCallback>(
+        [&updated](Envoy::Config::OnDemandDiscoveryStatus status) {
+          const bool value = status == Envoy::Config::OnDemandDiscoveryStatus::Available;
+          updated = value;
+        });
     requester_.requestRouteConfigUpdate(
         route_cache_, callback, std::make_optional<Router::ConfigConstSharedPtr>(route_config_),
         dispatcher_, headers);

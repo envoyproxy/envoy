@@ -65,7 +65,7 @@ void StaticRouteConfigProviderImpl::requestVirtualHostsUpdate(
   // virtual host doesn't exist, shielding the filter chain stack from recursive reentrant calls.
   thread_local_dispatcher.post([current_cb = route_config_updated_cb] {
     if (auto cb = current_cb.lock()) {
-      (*cb)(false);
+      (*cb)(Envoy::Config::OnDemandDiscoveryStatus::Missing);
     }
   });
 }

@@ -180,9 +180,10 @@ OptRef<const Router::Route> OnDemandRouteUpdate::handleMissingRoute() {
   decode_headers_active_ = true;
   route_update_completed_sync_ = false;
   const MonotonicTime start = now();
-  route_config_updated_callback_ =
-      std::make_shared<Http::RouteConfigUpdatedCallback>(Http::RouteConfigUpdatedCallback(
-          [this](bool route_exists) -> void { onRouteConfigUpdateCompletion(route_exists); }));
+  route_config_updated_callback_ = std::make_shared<Http::RouteConfigUpdatedCallback>(
+      Http::RouteConfigUpdatedCallback([this](Config::OnDemandDiscoveryStatus status) -> void {
+        onRouteConfigUpdateCompletion(status == Config::OnDemandDiscoveryStatus::Available);
+      }));
   filter_iteration_state_ = Http::FilterHeadersStatus::StopIteration;
   callbacks_->downstreamCallbacks()->requestRouteConfigUpdate(route_config_updated_callback_);
   // decodeHeaders() is completed.
