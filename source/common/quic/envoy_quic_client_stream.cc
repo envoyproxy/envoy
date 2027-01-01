@@ -100,6 +100,7 @@ Http::Status EnvoyQuicClientStream::encodeHeaders(const Http::RequestHeaderMap& 
     // Therefore, these need to be transformed into their HTTP/3 form, before
     // sending them.
     upgrade_protocol_ = std::string(headers.getUpgradeValue());
+    websocket_key_ = Http::Utility::websocketKeyForAccept(headers);
     Http::RequestHeaderMapPtr modified_headers =
         Http::createHeaderMap<Http::RequestHeaderMapImpl>(headers);
     Http::Utility::transformUpgradeRequestFromH1toH3(*modified_headers);
@@ -246,7 +247,7 @@ void EnvoyQuicClientStream::OnInitialHeadersComplete(bool fin, size_t frame_len,
   }
 
   if (!upgrade_protocol_.empty()) {
-    Http::Utility::transformUpgradeResponseFromH3toH1(*headers, upgrade_protocol_);
+    Http::Utility::transformUpgradeResponseFromH3toH1(*headers, upgrade_protocol_, websocket_key_);
   }
 #else
   // Extended CONNECT to H/1 upgrade transformation has moved to UHV

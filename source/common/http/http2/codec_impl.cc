@@ -394,6 +394,7 @@ Status ConnectionImpl::ClientStreamImpl::encodeHeaders(const RequestHeaderMap& h
   if (Http::Utility::isUpgrade(headers)) {
     modified_headers = createHeaderMap<RequestHeaderMapImpl>(headers);
     upgrade_type_ = std::string(headers.getUpgradeValue());
+    websocket_key_ = Http::Utility::websocketKeyForAccept(headers);
     Http::Utility::transformUpgradeRequestFromH1toH2(*modified_headers);
     encodeHeadersBase(*modified_headers, end_stream);
   } else if (headers.Method() && headers.Method()->value() == "CONNECT") {
@@ -637,7 +638,7 @@ void ConnectionImpl::ClientStreamImpl::decodeHeaders() {
 
   // Extended CONNECT to H/1 upgrade transformation has moved to UHV
   if (!upgrade_type_.empty() && headers->Status()) {
-    Http::Utility::transformUpgradeResponseFromH2toH1(*headers, upgrade_type_);
+    Http::Utility::transformUpgradeResponseFromH2toH1(*headers, upgrade_type_, websocket_key_);
   }
 #else
   // In UHV mode the :status header at this point can be malformed, as it is validated

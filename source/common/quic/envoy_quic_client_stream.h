@@ -140,6 +140,8 @@ private:
   // When an HTTP Upgrade is requested, this contains the protocol upgrade type, e.g. "websocket".
   // It will be empty, when no such request is active.
   std::string upgrade_protocol_;
+  // The Sec-WebSocket-Key of the upgrade, for the Sec-WebSocket-Accept of its 101 response.
+  std::string websocket_key_;
 
 #ifdef ENVOY_ENABLE_HTTP_DATAGRAMS
   // Set when a WebTransport CONNECT request is buffered in encodeHeaders() awaiting the peer's

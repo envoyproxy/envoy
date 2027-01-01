@@ -580,8 +580,11 @@ void transformUpgradeRequestFromH3toH1(RequestHeaderMap& headers);
  * The caller is responsible for ensuring this only happens on upgraded streams.
  * @param headers the headers to convert.
  * @param upgrade the HTTP Upgrade token.
+ * @param websocket_key the Sec-WebSocket-Key of the HTTP/1 request, see websocketKeyForAccept().
+ *        If not empty, the 101 response gets the Sec-WebSocket-Accept matching it.
  */
-void transformUpgradeResponseFromH2toH1(ResponseHeaderMap& headers, absl::string_view upgrade);
+void transformUpgradeResponseFromH2toH1(ResponseHeaderMap& headers, absl::string_view upgrade,
+                                        absl::string_view websocket_key = "");
 
 /**
  * Transforms the supplied headers from an H2 "CONNECT success" to an HTTP/1 style Upgrade response.
@@ -589,8 +592,20 @@ void transformUpgradeResponseFromH2toH1(ResponseHeaderMap& headers, absl::string
  * Same as H2 Upgrade response transform
  * @param headers the headers to convert.
  * @param upgrade the HTTP Upgrade token.
+ * @param websocket_key the Sec-WebSocket-Key of the HTTP/1 request, see websocketKeyForAccept().
  */
-void transformUpgradeResponseFromH3toH1(ResponseHeaderMap& headers, absl::string_view upgrade);
+void transformUpgradeResponseFromH3toH1(ResponseHeaderMap& headers, absl::string_view upgrade,
+                                        absl::string_view websocket_key = "");
+
+/**
+ * An extended CONNECT (RFC 8441, RFC 9220) has no Sec-WebSocket-Key and its 200 response has no
+ * Sec-WebSocket-Accept, which an HTTP/1.1 WebSocket client requires in the 101 made from it. The
+ * codec that turns an HTTP/1.1 WebSocket upgrade into an extended CONNECT keeps this key, to pass
+ * it to transformUpgradeResponseFromH2toH1() or transformUpgradeResponseFromH3toH1().
+ * @param headers the HTTP/1 upgrade request headers.
+ * @return the Sec-WebSocket-Key of a WebSocket upgrade, or an empty string.
+ */
+std::string websocketKeyForAccept(const RequestHeaderMap& headers);
 
 /**
  * Retrieves the route specific config. Route specific config can be in a few

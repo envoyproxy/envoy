@@ -529,6 +529,7 @@ ClientHttp2HeaderValidator::transformRequestHeaders(
     // Remember the fact that H/1 upgrade was transformed into H/2 extended CONNECT, so that
     // response can be transformed from extended CONNECT to H/1 upgrade.
     upgrade_type_ = std::string(header_map.getUpgradeValue());
+    websocket_key_ = ::Envoy::Http::Utility::websocketKeyForAccept(header_map);
     modified_headers =
         ::Envoy::Http::createHeaderMap<::Envoy::Http::RequestHeaderMapImpl>(header_map);
     ::Envoy::Http::Utility::transformUpgradeRequestFromH1toH2(*modified_headers);
@@ -553,7 +554,8 @@ ClientHttp2HeaderValidator::transformResponseHeaders(::Envoy::Http::ResponseHead
   // Check if the request was the extended CONNECT and transform response from extended CONNECT
   // to the H/1 upgrade response.
   if (!upgrade_type_.empty() && header_map.Status() != nullptr) {
-    ::Envoy::Http::Utility::transformUpgradeResponseFromH2toH1(header_map, upgrade_type_);
+    ::Envoy::Http::Utility::transformUpgradeResponseFromH2toH1(header_map, upgrade_type_,
+                                                               websocket_key_);
   }
 
   return TransformationResult::success();

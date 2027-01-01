@@ -157,6 +157,8 @@ public:
 
 private:
   std::string upgrade_type_;
+  // The Sec-WebSocket-Key of the upgrade, for the Sec-WebSocket-Accept of its 101 response.
+  std::string websocket_key_;
 };
 
 } // namespace EnvoyDefault
