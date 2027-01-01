@@ -195,6 +195,7 @@ REGISTER_HTTP_FILTER_CONFIG_FACTORY(ThrowOnNewConfigFactory, "throw_on_filter_ne
 struct ThrowInHookMetrics {
   MetricID after_throw = 0;
   MetricID destroyed = 0;
+  MetricID held = 0;
 };
 
 // Throws from the hook that the configuration names, so the tests can check how the SDK ends the
@@ -211,11 +212,18 @@ struct ThrowInHookMetrics {
 //   for a reset from that hook.
 // - http_stream_reset_in_request_headers starts a callout stream and resets it from the request
 //   headers hook, and the stream's reset hook throws.
-// - http_stream_headers starts a callout stream, stops the request headers and throws when the
-//   callout's response headers arrive.
+// - http_stream_headers, http_stream_data, http_stream_trailers and http_stream_complete start a
+//   callout stream, stop the request headers and throw from that hook of the callout stream.
 // - downstream_watermark throws from the high watermark hook.
 // - http_stream_reset_in_watermark starts a callout stream that the high watermark hook resets,
 //   and the stream's reset hook throws.
+// - http_stream_reset_in_watermark_then_continue does the same, and also holds the request body and
+//   the response headers, which each increment throw_in_hook_held_total. After the reset hook
+//   threw, the high watermark hook tries to release both, to send a response and to recreate the
+//   stream.
+// - continue_response_in_watermark never throws. It holds the response headers, which increments
+//   throw_in_hook_held_total, and continues them from the high watermark hook.
+// A request with the header throw-in-hook: off passes through.
 class ThrowInHookFilter : public HttpFilter,
                           public HttpCalloutCallback,
                           public HttpStreamCallback,
@@ -224,7 +232,11 @@ public:
   ThrowInHookFilter(HttpFilterHandle& handle, std::string hook, ThrowInHookMetrics metrics)
       : handle_(handle), hook_(std::move(hook)), metrics_(metrics) {}
 
-  HeadersStatus onRequestHeaders(HeaderMap&, bool) override {
+  HeadersStatus onRequestHeaders(HeaderMap& headers, bool) override {
+    if (headers.getOne("throw-in-hook") == "off") {
+      off_ = true;
+      return HeadersStatus::Continue;
+    }
     reached("request_headers");
     if (hook_ == "scheduled") {
       handle_.getScheduler()->schedule([this]() { reached("scheduled"); });
@@ -236,22 +248,25 @@ public:
       handle_.httpCallout("cluster_0", headers, "", 5000, *this);
       return HeadersStatus::Stop;
     }
+    const bool resets_stream = hook_.starts_with("http_stream_reset_in_");
     if (hook_.starts_with("http_stream_")) {
       const HeaderView headers[] = {
           {":method", "POST"}, {":path", "/stream"}, {":authority", "callout"}};
-      stream_id_ = handle_
-                       .startHttpStream(hook_ == "http_stream_reset_in_watermark" ? "cluster_1"
-                                                                                  : "cluster_0",
-                                        headers, "", hook_ == "http_stream_headers", 5000, *this)
-                       .second;
+      stream_id_ =
+          handle_
+              .startHttpStream(hook_.starts_with("http_stream_reset_in_watermark") ? "cluster_1"
+                                                                                   : "cluster_0",
+                               headers, "", !resets_stream, 5000, *this)
+              .second;
+      if (!resets_stream) {
+        return HeadersStatus::Stop;
+      }
     }
     if (hook_ == "http_stream_reset_in_request_headers") {
       resetCalloutStream();
     }
-    if (hook_ == "http_stream_headers") {
-      return HeadersStatus::Stop;
-    }
-    if (hook_ == "downstream_watermark" || hook_ == "http_stream_reset_in_watermark") {
+    if (hook_ == "downstream_watermark" || hook_.starts_with("http_stream_reset_in_watermark") ||
+        hook_ == "continue_response_in_watermark") {
       handle_.setDownstreamWatermarkCallbacks(*this);
     }
     if (hook_ == "request_headers_after_local_reply" || hook_ == "local_reply" ||
@@ -263,6 +278,10 @@ public:
   }
   BodyStatus onRequestBody(BodyBuffer&, bool) override {
     reached("request_body");
+    if (hook_ == "http_stream_reset_in_watermark_then_continue" && !off_) {
+      handle_.incrementCounterValue(metrics_.held, 1);
+      return BodyStatus::StopAndBuffer;
+    }
     return BodyStatus::Continue;
   }
   TrailersStatus onRequestTrailers(HeaderMap&) override {
@@ -271,6 +290,12 @@ public:
   }
   HeadersStatus onResponseHeaders(HeaderMap&, bool) override {
     reached("response_headers");
+    if ((hook_ == "http_stream_reset_in_watermark_then_continue" ||
+         hook_ == "continue_response_in_watermark") &&
+        !off_) {
+      handle_.incrementCounterValue(metrics_.held, 1);
+      return HeadersStatus::Stop;
+    }
     return HeadersStatus::Continue;
   }
   BodyStatus onResponseBody(BodyBuffer&, bool) override {
@@ -294,8 +319,22 @@ public:
   }
   void onAboveWriteBufferHighWatermark() override {
     reached("downstream_watermark");
-    if (hook_ == "http_stream_reset_in_watermark") {
+    if (hook_.starts_with("http_stream_reset_in_watermark")) {
       resetCalloutStream();
+    }
+    if (hook_ == "http_stream_reset_in_watermark_then_continue") {
+      const HeaderView headers[] = {{":status", "200"}};
+      const HeaderView trailers[] = {{"late", "true"}};
+      handle_.continueRequest();
+      handle_.continueResponse();
+      handle_.sendResponseHeaders(headers, false);
+      handle_.sendResponseData("late", false);
+      handle_.sendResponseTrailers(trailers);
+      handle_.sendLocalResponse(200, {}, "late", "late");
+      handle_.recreateStream();
+    }
+    if (hook_ == "continue_response_in_watermark") {
+      handle_.continueResponse();
     }
   }
   void onBelowWriteBufferLowWatermark() override {}
@@ -329,6 +368,9 @@ private:
   }
 
   void reached(std::string_view hook) {
+    if (off_) {
+      return;
+    }
     if (threw_) {
       handle_.incrementCounterValue(metrics_.after_throw, 1);
     }
@@ -342,6 +384,7 @@ private:
   const std::string hook_;
   const ThrowInHookMetrics metrics_;
   bool threw_ = false;
+  bool off_ = false;
   uint64_t stream_id_ = 0;
 };
 
@@ -369,6 +412,9 @@ public:
     res = handle.defineCounter("throw_in_hook_destroyed_total");
     assertEq((uint32_t)res.second, (uint32_t)MetricsResult::Success, "destroyed");
     metrics.destroyed = res.first;
+    res = handle.defineCounter("throw_in_hook_held_total");
+    assertEq((uint32_t)res.second, (uint32_t)MetricsResult::Success, "held");
+    metrics.held = res.first;
     return std::make_unique<ThrowInHookFilterFactory>(std::string(config), metrics);
   }
 };

@@ -81,6 +81,14 @@ const (
 
 // HttpFilter is the interface to implement your own plugin logic. This is a simplified version and could
 // not implement flexible stream control. But it should be enough for most of the use cases.
+//
+// When a request, response or asynchronous hook panics, the SDK logs the panic and ends the stream.
+// A request hook sends a 500, or resets the stream if the response headers have already gone out,
+// unless the filter sent its own local reply. A response or asynchronous hook resets the stream.
+// The SDK never calls the filter again apart from OnDestroy, so a resource that OnStreamComplete or
+// a callout callback releases must be released in OnDestroy. From then on, the methods of
+// HttpFilterHandle that continue the stream or send a response do nothing, and RecreateStream
+// returns false. A panic in a watermark hook, OnLocalReply or OnStreamComplete is only logged.
 type HttpFilter interface {
 	// OnRequestHeaders will be called when the request headers are received.
 	// Returns the status to control the plugin chain processing.
@@ -110,7 +118,8 @@ type HttpFilter interface {
 	// OnStreamComplete is called when the stream processing is complete and before access logs
 	// are flushed.
 	// This is a good place to do any final processing or cleanup before the request is fully
-	// completed.
+	// completed. It is not called after a request, response or asynchronous hook of the filter
+	// panicked.
 	OnStreamComplete()
 
 	// OnDestroy is called when the HTTP filter instance is being destroyed. This is called
