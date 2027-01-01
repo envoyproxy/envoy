@@ -107,6 +107,11 @@ fn metadata_path_to_abi(
 /// Implementations must also be `Sync` since they are accessed from worker threads.
 pub trait HttpFilterConfig<EHF: EnvoyHttpFilter>: Sync {
   /// This is called from a worker thread when a HTTP filter chain is created for a new stream.
+  ///
+  /// It is not called for a stream that the load shed point of the filter configuration sheds. A
+  /// filter in an upstream filter chain never sheds, so when the point decides to shed a stream
+  /// there, this is called at the first request or response headers, body or trailers hook of the
+  /// filter instead.
   fn new_http_filter(&self, _envoy: &mut EHF) -> Box<dyn HttpFilter<EHF>> {
     panic!("not implemented");
   }

@@ -15,6 +15,29 @@ namespace Configuration {
 
 namespace {
 
+// Returns the load shed point that the configuration names, or nullptr when it names none.
+absl::StatusOr<Server::LoadShedPoint*>
+resolveLoadShedPoint(const FilterConfig& proto_config,
+                     OptRef<Server::LoadShedPointProvider> load_shed_point_provider,
+                     bool is_upstream) {
+  const std::string& name = proto_config.load_shed_point();
+  if (name.empty()) {
+    return nullptr;
+  }
+  if (!load_shed_point_provider.has_value()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("load_shed_point '", name, "' is not supported ",
+                     is_upstream ? "on an upstream filter"
+                                 : "on a listener that bypasses the overload manager"));
+  }
+  Server::LoadShedPoint* load_shed_point = load_shed_point_provider->getLoadShedPoint(name);
+  if (load_shed_point == nullptr) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("the overload manager has no load shed point named '", name, "'"));
+  }
+  return load_shed_point;
+}
+
 // Builds a FilterFactoryCb from an already-loaded DynamicModule.
 // Extracted because both the synchronous path and the remote fetch callback need it.
 absl::StatusOr<Http::FilterFactoryCb>
@@ -22,7 +45,8 @@ buildFilterFactoryCallback(Extensions::DynamicModules::DynamicModulePtr dynamic_
                            const FilterConfig& proto_config,
                            Server::Configuration::ServerFactoryContext& context,
                            Stats::Scope& scope, OptRef<Init::Manager> init_manager,
-                           OptRef<Server::LoadShedPointProvider> load_shed_point_provider) {
+                           OptRef<Server::LoadShedPointProvider> load_shed_point_provider,
+                           Server::LoadShedPoint* load_shed_point) {
 
   std::string config;
   if (proto_config.has_filter_config()) {
@@ -46,7 +70,8 @@ buildFilterFactoryCallback(Extensions::DynamicModules::DynamicModulePtr dynamic_
       filter_config =
           Envoy::Extensions::DynamicModules::HttpFilters::newDynamicModuleHttpFilterConfig(
               proto_config.filter_name(), config, metrics_namespace, proto_config.terminal_filter(),
-              std::move(dynamic_module), scope, context, init_manager, load_shed_point_provider);
+              std::move(dynamic_module), scope, context, init_manager, load_shed_point_provider,
+              load_shed_point);
 
   if (!filter_config.ok()) {
     Extensions::DynamicModules::incrementLoadFailure(
@@ -84,7 +109,13 @@ absl::StatusOr<Http::FilterFactoryCb> DynamicModuleConfigFactory::createFilterFa
     const FilterConfig& proto_config, const std::string&,
     Server::Configuration::ServerFactoryContext& context, Stats::Scope& scope,
     OptRef<Init::Manager> init_manager,
-    OptRef<Server::LoadShedPointProvider> load_shed_point_provider) {
+    OptRef<Server::LoadShedPointProvider> load_shed_point_provider, bool is_upstream) {
+  // A filter that never sheds would let the module run into its hard limits under the pressure the
+  // point is meant to relieve, so a point that cannot be resolved fails the configuration.
+  absl::StatusOr<Server::LoadShedPoint*> load_shed_point_or_error =
+      resolveLoadShedPoint(proto_config, load_shed_point_provider, is_upstream);
+  RETURN_IF_NOT_OK_REF(load_shed_point_or_error.status());
+  Server::LoadShedPoint* load_shed_point = load_shed_point_or_error.value();
 
   const auto& module_config = proto_config.dynamic_module_config();
 
@@ -103,8 +134,8 @@ absl::StatusOr<Http::FilterFactoryCb> DynamicModuleConfigFactory::createFilterFa
   std::weak_ptr<AsyncState> weak_state = async_state;
 
   // Invoked on the main thread once an asynchronously fetched module finishes loading.
-  auto on_loaded = [weak_state, proto_config, &context, &scope, load_shed_point_provider](
-                       Extensions::DynamicModules::DynamicModulePtr dynamic_module) {
+  auto on_loaded = [weak_state, proto_config, &context, &scope, load_shed_point_provider,
+                    load_shed_point](Extensions::DynamicModules::DynamicModulePtr dynamic_module) {
     auto state = weak_state.lock();
     if (!state) {
       return;
@@ -113,8 +144,9 @@ absl::StatusOr<Http::FilterFactoryCb> DynamicModuleConfigFactory::createFilterFa
     // factory context's init manager is long gone. Any secret subscription the module creates
     // therefore starts immediately instead of gating initialization, which matches the fail-open
     // nature of the remote fetch path.
-    auto cb_or_error = buildFilterFactoryCallback(std::move(dynamic_module), proto_config, context,
-                                                  scope, std::nullopt, load_shed_point_provider);
+    auto cb_or_error =
+        buildFilterFactoryCallback(std::move(dynamic_module), proto_config, context, scope,
+                                   std::nullopt, load_shed_point_provider, load_shed_point);
     if (!cb_or_error.ok()) {
       ENVOY_LOG_TO_LOGGER(Envoy::Logger::Registry::getLog(Envoy::Logger::Id::dynamic_modules),
                           error, "Failed to create filter config from remote module: {}",
@@ -134,7 +166,7 @@ absl::StatusOr<Http::FilterFactoryCb> DynamicModuleConfigFactory::createFilterFa
   // Synchronous load (local file, by name, or remote cache hit): build the factory now.
   if (load_result->loaded != nullptr) {
     return buildFilterFactoryCallback(std::move(load_result->loaded), proto_config, context, scope,
-                                      init_manager, load_shed_point_provider);
+                                      init_manager, load_shed_point_provider, load_shed_point);
   }
 
   ASSERT(load_result->async != nullptr, "Async loading state must be populated for async loads");
@@ -156,14 +188,18 @@ DynamicModuleConfigFactory::createHttpFilterFactoryFromProtoTyped(
     const FilterConfig& proto_config, Server::Configuration::ServerFactoryContext& context,
     Server::Configuration::ExtraFactoryContext& extra_context) {
   // The hooks of upstream filters can run after the overload manager is destroyed, so they get no
-  // load shed point.
+  // load shed point. The per-route actions of an upstream composite filter are created as
+  // downstream filters, so they still get the points, the one that the configuration names
+  // included. That one is read only when a filter is created for a stream, while the workers run,
+  // and such a filter never sheds, since it finds at its first hook that it runs upstream.
   const bool has_load_shed_points =
       !extra_context.is_upstream && !extra_context.bypass_overload_manager;
   return createFilterFactory(
       proto_config, extra_context.stats_prefix, context, extra_context.scopeOr(context),
       extra_context.init_manager,
       has_load_shed_points ? makeOptRef<Server::LoadShedPointProvider>(context.overloadManager())
-                           : OptRef<Server::LoadShedPointProvider>());
+                           : OptRef<Server::LoadShedPointProvider>(),
+      extra_context.is_upstream);
 }
 
 absl::StatusOr<Router::RouteSpecificFilterConfigConstSharedPtr>

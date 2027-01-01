@@ -46,6 +46,19 @@ uint64_t failureCounter(Stats::Scope& scope, absl::string_view leaf, absl::strin
       .value();
 }
 
+// Returns a configuration of the no_op module that names the given load shed point.
+envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilter
+noOpConfigWithLoadShedPoint(const std::string& load_shed_point) {
+  envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilter proto_config;
+  auto* module_config = proto_config.mutable_dynamic_module_config();
+  module_config->mutable_module()->mutable_local()->set_filename(
+      Extensions::DynamicModules::testSharedObjectPath("no_op", "c"));
+  module_config->set_do_not_close(true);
+  proto_config.set_filter_name("test_filter");
+  proto_config.set_load_shed_point(load_shed_point);
+  return proto_config;
+}
+
 } // namespace
 
 class DynamicModuleFilterConfigTest : public Event::TestUsingSimulatedTime, public testing::Test {
@@ -294,10 +307,17 @@ TEST_F(DynamicModuleFilterConfigTest, RemoteSourceFetchSuccess) {
                                                                     sha256, R"EOF("
     do_not_close: true
   filter_name: "test_filter"
+  load_shed_point: "my_module.memory"
   )EOF"));
 
   envoy::extensions::filters::http::dynamic_modules::v3::DynamicModuleFilter proto_config;
   TestUtility::loadFromYamlAndValidate(yaml, proto_config);
+
+  // The point is resolved when the configuration is created, before the module is fetched.
+  NiceMock<Server::MockLoadShedPoint> load_shed_point;
+  EXPECT_CALL(context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(absl::string_view("my_module.memory")))
+      .WillOnce(testing::Return(&load_shed_point));
 
   // Set up cluster and HTTP client to return the module bytes on fetch.
   auto& cm = context_.server_factory_context_.cluster_manager_;
@@ -341,6 +361,7 @@ TEST_F(DynamicModuleFilterConfigTest, RemoteSourceFetchSuccess) {
   EXPECT_EQ(static_cast<Server::LoadShedPointProvider*>(
                 &context_.server_factory_context_.overload_manager_),
             dynamic_module_filter->getFilterConfig().load_shed_point_provider_.ptr());
+  EXPECT_EQ(&load_shed_point, dynamic_module_filter->getFilterConfig().load_shed_point_);
 }
 
 // Remote fetch returns data that is not a valid shared object (invalid ELF).
@@ -1011,6 +1032,135 @@ TEST_F(DynamicModuleFilterConfigTest, ModulePrecedenceOverName) {
   // exist. Since module takes precedence, it should succeed with the local file.
   auto cb_or_error = factory.createFilterFactoryFromProto(proto_config, "stats", context_);
   EXPECT_OK(cb_or_error);
+}
+
+// The configuration resolves its load shed point once, and each new stream checks it.
+TEST_F(DynamicModuleFilterConfigTest, LoadShedPointIsResolvedOnceAndCheckedPerStream) {
+  testing::StrictMock<Server::MockLoadShedPoint> load_shed_point;
+  EXPECT_CALL(context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(absl::string_view("my_module.memory")))
+      .WillOnce(testing::Return(&load_shed_point));
+
+  DynamicModuleConfigFactory factory;
+  auto cb_or_error = factory.createFilterFactoryFromProto(
+      noOpConfigWithLoadShedPoint("my_module.memory"), "stats", context_);
+  ASSERT_TRUE(cb_or_error.ok()) << cb_or_error.status();
+
+  NiceMock<Http::MockFilterChainFactoryCallbacks> filter_callbacks;
+  NiceMock<Event::MockDispatcher> worker_dispatcher{"worker_0"};
+  ON_CALL(filter_callbacks, dispatcher()).WillByDefault(ReturnRef(worker_dispatcher));
+  std::vector<Http::StreamFilterSharedPtr> filters;
+  EXPECT_CALL(filter_callbacks, addStreamFilter(testing::_))
+      .Times(2)
+      .WillRepeatedly(
+          [&filters](Http::StreamFilterSharedPtr filter) { filters.push_back(filter); });
+  EXPECT_CALL(load_shed_point, shouldShedLoad()).Times(2).WillRepeatedly(testing::Return(false));
+  cb_or_error.value()(filter_callbacks);
+  cb_or_error.value()(filter_callbacks);
+
+  auto* dynamic_module_filter =
+      dynamic_cast<Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilter*>(
+          filters[0].get());
+  ASSERT_NE(nullptr, dynamic_module_filter);
+  EXPECT_EQ(&load_shed_point, dynamic_module_filter->getFilterConfig().load_shed_point_);
+}
+
+TEST_F(DynamicModuleFilterConfigTest, NoLoadShedPointResolvesNone) {
+  EXPECT_CALL(context_.server_factory_context_.overload_manager_, getLoadShedPoint(testing::_))
+      .Times(0);
+
+  DynamicModuleConfigFactory factory;
+  auto cb_or_error =
+      factory.createFilterFactoryFromProto(noOpConfigWithLoadShedPoint(""), "stats", context_);
+  ASSERT_TRUE(cb_or_error.ok()) << cb_or_error.status();
+
+  NiceMock<Http::MockFilterChainFactoryCallbacks> filter_callbacks;
+  NiceMock<Event::MockDispatcher> worker_dispatcher{"worker_0"};
+  ON_CALL(filter_callbacks, dispatcher()).WillByDefault(ReturnRef(worker_dispatcher));
+  Http::StreamFilterSharedPtr filter;
+  EXPECT_CALL(filter_callbacks, addStreamFilter(testing::_)).WillOnce(testing::SaveArg<0>(&filter));
+  cb_or_error.value()(filter_callbacks);
+
+  auto* dynamic_module_filter =
+      dynamic_cast<Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilter*>(filter.get());
+  ASSERT_NE(nullptr, dynamic_module_filter);
+  EXPECT_EQ(nullptr, dynamic_module_filter->getFilterConfig().load_shed_point_);
+}
+
+TEST_F(DynamicModuleFilterConfigTest, UnknownLoadShedPointIsRejected) {
+  EXPECT_CALL(context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(absl::string_view("missing")))
+      .WillOnce(testing::Return(nullptr));
+
+  DynamicModuleConfigFactory factory;
+  EXPECT_THAT(
+      factory.createFilterFactoryFromProto(noOpConfigWithLoadShedPoint("missing"), "stats",
+                                           context_),
+      HasStatus(absl::StatusCode::kInvalidArgument,
+                testing::HasSubstr("the overload manager has no load shed point named 'missing'")));
+  EXPECT_EQ(0U, failureCounter(context_.server_factory_context_.scope(), "config_init_error",
+                               "test_filter"));
+}
+
+TEST_F(DynamicModuleFilterConfigTest, LoadShedPointOnUpstreamFilterIsRejected) {
+  NiceMock<Server::Configuration::MockUpstreamFactoryContext> upstream_context;
+  EXPECT_CALL(upstream_context.server_factory_context_.overload_manager_,
+              getLoadShedPoint(testing::_))
+      .Times(0);
+
+  DynamicModuleConfigFactory factory;
+  EXPECT_THAT(factory.createFilterFactoryFromProto(noOpConfigWithLoadShedPoint("my_module.memory"),
+                                                   "stats", upstream_context),
+              HasStatus(absl::StatusCode::kInvalidArgument,
+                        testing::HasSubstr("load_shed_point 'my_module.memory' is not supported on "
+                                           "an upstream filter")));
+  EXPECT_EQ(0U, failureCounter(upstream_context.server_factory_context_.scope(),
+                               "config_init_error", "test_filter"));
+}
+
+TEST_F(DynamicModuleFilterConfigTest, LoadShedPointOnListenerBypassingOverloadManagerIsRejected) {
+  ON_CALL(context_, shouldBypassOverloadManager()).WillByDefault(testing::Return(true));
+  EXPECT_CALL(context_.server_factory_context_.overload_manager_, getLoadShedPoint(testing::_))
+      .Times(0);
+
+  DynamicModuleConfigFactory factory;
+  EXPECT_THAT(factory.createFilterFactoryFromProto(noOpConfigWithLoadShedPoint("my_module.memory"),
+                                                   "stats", context_),
+              HasStatus(absl::StatusCode::kInvalidArgument,
+                        testing::HasSubstr("load_shed_point 'my_module.memory' is not supported on "
+                                           "a listener that bypasses the overload manager")));
+  EXPECT_EQ(0U, failureCounter(context_.server_factory_context_.scope(), "config_init_error",
+                               "test_filter"));
+}
+
+// A filter that the route configuration creates, such as through the per-route actions of a
+// composite filter, is built from the server factory context with an extra factory context that
+// carries no listener, so it gets the point even when its listener bypasses the overload manager.
+TEST_F(DynamicModuleFilterConfigTest, RouteCreatedFilterGetsLoadShedPoint) {
+  NiceMock<Server::MockLoadShedPoint> load_shed_point;
+  EXPECT_CALL(context_.server_factory_context_.overload_manager_,
+              getLoadShedPoint(absl::string_view("my_module.memory")))
+      .WillOnce(testing::Return(&load_shed_point));
+
+  DynamicModuleConfigFactory factory;
+  Server::Configuration::ExtraFactoryContext extra_context{
+      context_.serverFactoryContext().messageValidationVisitor(), "stats"};
+  auto cb_or_error =
+      factory.createHttpFilterFactoryFromProto(noOpConfigWithLoadShedPoint("my_module.memory"),
+                                               context_.serverFactoryContext(), extra_context);
+  ASSERT_TRUE(cb_or_error.ok()) << cb_or_error.status();
+
+  NiceMock<Http::MockFilterChainFactoryCallbacks> filter_callbacks;
+  NiceMock<Event::MockDispatcher> worker_dispatcher{"worker_0"};
+  ON_CALL(filter_callbacks, dispatcher()).WillByDefault(ReturnRef(worker_dispatcher));
+  Http::StreamFilterSharedPtr filter;
+  EXPECT_CALL(filter_callbacks, addStreamFilter(testing::_)).WillOnce(testing::SaveArg<0>(&filter));
+  cb_or_error.value()(filter_callbacks);
+
+  auto* dynamic_module_filter =
+      dynamic_cast<Extensions::DynamicModules::HttpFilters::DynamicModuleHttpFilter*>(filter.get());
+  ASSERT_NE(nullptr, dynamic_module_filter);
+  EXPECT_EQ(&load_shed_point, dynamic_module_filter->getFilterConfig().load_shed_point_);
 }
 
 } // namespace Configuration
