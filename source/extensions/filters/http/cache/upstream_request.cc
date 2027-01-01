@@ -240,13 +240,14 @@ void UpstreamRequest::onData(Buffer::Instance& body, bool end_stream) {
   }
   if (filter_) {
     ENVOY_STREAM_LOG(debug, "UpstreamRequest::onData inserted body", *filter_->decoder_callbacks_);
-    filter_->decoder_callbacks_->encodeData(body, end_stream);
     if (end_stream) {
       // We don't actually know at this point if the insert succeeded, but as far as the
       // filter is concerned it has been fully handed off to the cache
-      // implementation.
+      // implementation. This must be recorded before encodeData(): encodeData() can end the
+      // stream, which destroys the CacheFilter and deletes this UpstreamRequest.
       setInsertStatus(InsertStatus::InsertSucceeded);
     }
+    filter_->decoder_callbacks_->encodeData(body, end_stream);
   } else {
     ENVOY_LOG(debug, "UpstreamRequest::onData inserted body");
   }
@@ -259,8 +260,10 @@ void UpstreamRequest::onTrailers(Http::ResponseTrailerMapPtr&& trailers) {
   if (filter_ != nullptr) {
     ENVOY_STREAM_LOG(debug, "UpstreamRequest::onTrailers inserting trailers",
                      *filter_->decoder_callbacks_);
-    filter_->decoder_callbacks_->encodeTrailers(std::move(trailers));
+    // Record the insert status before encoding: encodeTrailers() can end the stream, which
+    // destroys the CacheFilter and deletes this UpstreamRequest.
     setInsertStatus(InsertStatus::InsertSucceeded);
+    filter_->decoder_callbacks_->encodeTrailers(std::move(trailers));
   } else {
     ENVOY_LOG(debug, "UpstreamRequest::onTrailers inserting trailers");
   }
