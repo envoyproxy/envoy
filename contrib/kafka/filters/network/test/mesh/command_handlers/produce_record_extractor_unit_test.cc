@@ -165,6 +165,13 @@ const std::vector<TopicProduceData> makeTopicProduceData(const unsigned int stag
     // Last header value is going to be shorter, so there will be one unconsumed byte.
     bytes[92] = 8;
   }
+  if (12 == stage) {
+    // Header count is the maximum value (5 bytes instead of 1), but only 2 headers are present.
+    const Bytes headers_count = {0xfe, 0xff, 0xff, 0xff, 0x0f};
+    bytes[61] = (36 + 4) << 1;
+    bytes.erase(bytes.begin() + 77);
+    bytes.insert(bytes.begin() + 77, headers_count.begin(), headers_count.end());
+  }
   const PartitionProduceData ppd = {0, bytes};
   const TopicProduceData tpd = {"topic", {ppd}};
   return {tpd};
@@ -194,6 +201,8 @@ TEST(RecordExtractorImpl, shouldHandleInvalidRecordBytes) {
                           "invalid header count");
   EXPECT_THROW_WITH_REGEX(testee.extractRecords(makeTopicProduceData(11)), EnvoyException,
                           "data left after consuming record");
+  EXPECT_THROW_WITH_REGEX(testee.extractRecords(makeTopicProduceData(12)), EnvoyException,
+                          "byte array length not present");
 }
 
 // Minor helper function.
