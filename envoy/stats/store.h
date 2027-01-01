@@ -117,6 +117,18 @@ public:
   virtual void evictUnused() PURE;
 
   /**
+   * Makes evictUnused() a no-op until a matching resumeEviction() call. Calls may be nested. While
+   * eviction is paused, holding a scope keeps all of its metrics alive, so a main-thread caller can
+   * hold raw metric pointers of the scopes it holds across event loop iterations.
+   */
+  virtual void pauseEviction() PURE;
+
+  /**
+   * Undoes one pauseEviction() call.
+   */
+  virtual void resumeEviction() PURE;
+
+  /**
    * Returns the calling thread's eviction generation. It advances after that thread's scope
    * caches have been cleared by an eviction pass, before the pass releases its metrics on the
    * main thread. Passes that evict no metrics do not advance the generation.

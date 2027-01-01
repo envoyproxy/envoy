@@ -412,6 +412,9 @@ public:
     eviction_count_++;
   }
 
+  void pauseEviction() override { store_.pauseEviction(); }
+  void resumeEviction() override { store_.resumeEviction(); }
+
   uint32_t evictionCount() const {
     Thread::LockGuard lock(lock_);
     return eviction_count_;

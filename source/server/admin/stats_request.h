@@ -13,10 +13,14 @@ namespace Envoy {
 namespace Server {
 
 // Captures context for a streaming request, implementing the AdminHandler interface.
+//
+// The request holds every scope in scopes_ and pauses eviction until it is destroyed, so all the
+// metrics of the held scopes stay alive. That lets stat_map_ hold raw pointers rather than taking
+// a reference on every metric.
 class StatsRequest : public Admin::Request {
-  using ScopeVec = std::vector<Stats::ConstScopeSharedPtr>;
-  using StatOrScopes = absl::variant<ScopeVec, Stats::TextReadoutSharedPtr, Stats::CounterSharedPtr,
-                                     Stats::GaugeSharedPtr, Stats::HistogramSharedPtr>;
+  using ScopeVec = std::vector<const Stats::Scope*>;
+  using StatOrScopes = absl::variant<ScopeVec, const Stats::TextReadout*, const Stats::Counter*,
+                                     const Stats::Gauge*, const Stats::ParentHistogram*>;
 
   // Ordered to match the StatsOrScopes variant.
   enum class StatOrScopesIndex { Scopes, TextReadout, Counter, Gauge, Histogram };
@@ -42,6 +46,7 @@ public:
   StatsRequest(Stats::Store& stats, const StatsParams& params,
                const Upstream::ClusterManager& cluster_manager,
                UrlHandlerFn url_handler_fn = nullptr);
+  ~StatsRequest() override;
 
   // Admin::Request
   Http::Code start(Http::ResponseHeaderMap& response_headers) override;
@@ -90,14 +95,16 @@ public:
 
   // Populates all the metrics of the templatized type from scope_vec. Here we
   // exploit that Scope::iterate is a generic templatized function to avoid code
-  // duplication.
-  template <class StatType> void populateStatsFromScopes(const ScopeVec& scope_vec);
+  // duplication. Scopes hand out metrics as ScopeStatType, and only the ones that
+  // are also a StatType are kept.
+  template <class StatType, class ScopeStatType = StatType>
+  void populateStatsFromScopes(const ScopeVec& scope_vec);
 
   void renderPerHostMetrics(Buffer::Instance& response);
 
   // Renders the templatized type, exploiting the fact that Render::generate is
   // generic to avoid code duplication.
-  template <class SharedStatType>
+  template <class StatType>
   void renderStat(const std::string& name, Buffer::Instance& response, StatOrScopes& variant);
 
   // Sets the chunk size.
@@ -107,7 +114,9 @@ private:
   StatsParams params_;
   std::unique_ptr<StatsRender> render_;
   Stats::Store& stats_;
-  ScopeVec scopes_;
+  bool eviction_paused_{false};
+  // Owns the scopes for the whole request. Declared before stat_map_, which points into them.
+  std::vector<Stats::ConstScopeSharedPtr> scopes_;
   absl::btree_map<std::string, StatOrScopes> stat_map_;
   Phase phase_{Phase::TextReadouts};
   uint64_t phase_stat_count_{0};

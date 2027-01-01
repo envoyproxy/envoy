@@ -239,24 +239,38 @@ public:
     max_chunk_ = std::chrono::nanoseconds::zero();
 
     MonotonicTime start = time_system_.monotonicTime();
-    std::vector<Stats::CounterSharedPtr> counters = store_->counters();
-    std::vector<Stats::GaugeSharedPtr> gauges = store_->gauges();
-    std::vector<Stats::ParentHistogramSharedPtr> histograms = store_->histograms();
+    std::vector<Stats::CounterSharedPtr> counters;
+    std::vector<Stats::GaugeSharedPtr> gauges;
+    std::vector<Stats::ParentHistogramSharedPtr> histograms;
     std::vector<Stats::TextReadoutSharedPtr> text_readouts;
-    if (params.prometheus_text_readouts_) {
-      text_readouts = store_->textReadouts();
-    }
+    std::vector<Stats::ConstScopeSharedPtr> scopes;
     std::unique_ptr<PrometheusStatsFormatter::OutputFormat> output_format =
         PrometheusStatsFormatter::makeOutputFormat(params, request_headers, response_headers);
-    PrometheusStatsFormatter::ChunkedRenderer renderer(counters, gauges, histograms, text_readouts,
-                                                       cm_, params, custom_namespaces_,
-                                                       *output_format, store_->fixedTags());
+    std::unique_ptr<PrometheusStatsFormatter::ChunkedRenderer> renderer;
+    if (prometheus_scopes_) {
+      // Eviction never runs here, so it needs no pause.
+      store_->forEachScope(
+          [&scopes](size_t size) { scopes.reserve(size); },
+          [&scopes](const Stats::Scope& scope) { scopes.emplace_back(scope.getConstShared()); });
+      renderer = std::make_unique<PrometheusStatsFormatter::ChunkedRenderer>(
+          scopes, cm_, params, custom_namespaces_, *output_format, store_->fixedTags());
+    } else {
+      counters = store_->counters();
+      gauges = store_->gauges();
+      histograms = store_->histograms();
+      if (params.prometheus_text_readouts_) {
+        text_readouts = store_->textReadouts();
+      }
+      renderer = std::make_unique<PrometheusStatsFormatter::ChunkedRenderer>(
+          counters, gauges, histograms, text_readouts, cm_, params, custom_namespaces_,
+          *output_format, store_->fixedTags());
+    }
 
     Buffer::OwnedImpl data;
     uint64_t count = 0;
     bool more = true;
     do {
-      more = renderer.nextChunk(data, StatsRequest::DefaultChunkSize);
+      more = renderer->nextChunk(data, StatsRequest::DefaultChunkSize);
       const MonotonicTime end = time_system_.monotonicTime();
       // The first chunk includes the snapshot and grouping done above.
       const auto elapsed = end - start;
@@ -272,6 +286,9 @@ public:
     return count;
   }
 
+  // Whether Prometheus is rendered from scopes instead of from snapshots of all stats.
+  void setPrometheusScopes(bool scopes) { prometheus_scopes_ = scopes; }
+
   void reportChunks(::benchmark::State& state) const {
     state.counters["chunks"] = num_chunks_;
     state.counters["first_chunk_ms"] = first_chunk_.count() / 1e6;
@@ -281,6 +298,7 @@ public:
   std::vector<Stats::ScopeSharedPtr> scopes_;
   Envoy::Stats::CustomStatNamespacesImpl custom_namespaces_;
   Event::TestRealTimeSystem time_system_;
+  bool prometheus_scopes_{false};
   uint64_t num_chunks_{0};
   std::chrono::nanoseconds first_chunk_{0};
   std::chrono::nanoseconds max_chunk_{0};
@@ -433,8 +451,10 @@ BENCHMARK_CAPTURE(BM_FilteredCountersJson, per_endpoint_stats_enabled, true)
     ->Unit(benchmark::kMillisecond);
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-static void BM_AllCountersPrometheus(benchmark::State& state, bool per_endpoint_stats) {
+static void BM_AllCountersPrometheus(benchmark::State& state, bool per_endpoint_stats,
+                                     bool scopes) {
   Envoy::Server::StatsHandlerTest& test_context = testContext(per_endpoint_stats);
+  test_context.setPrometheusScopes(scopes);
   Envoy::Server::StatsParams params;
   Envoy::Buffer::OwnedImpl response;
   params.parse("?format=prometheus&type=Counters", response);
@@ -449,14 +469,20 @@ static void BM_AllCountersPrometheus(benchmark::State& state, bool per_endpoint_
   state.SetLabel(label);
   test_context.reportChunks(state);
 }
-BENCHMARK_CAPTURE(BM_AllCountersPrometheus, per_endpoint_stats_disabled, false)
+BENCHMARK_CAPTURE(BM_AllCountersPrometheus, per_endpoint_stats_disabled, false, false)
     ->Unit(benchmark::kMillisecond);
-BENCHMARK_CAPTURE(BM_AllCountersPrometheus, per_endpoint_stats_enabled, true)
+BENCHMARK_CAPTURE(BM_AllCountersPrometheus, per_endpoint_stats_disabled_scopes, false, true)
+    ->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(BM_AllCountersPrometheus, per_endpoint_stats_enabled, true, false)
+    ->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(BM_AllCountersPrometheus, per_endpoint_stats_enabled_scopes, true, true)
     ->Unit(benchmark::kMillisecond);
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-static void BM_UsedCountersPrometheus(benchmark::State& state, bool per_endpoint_stats) {
+static void BM_UsedCountersPrometheus(benchmark::State& state, bool per_endpoint_stats,
+                                      bool scopes) {
   Envoy::Server::StatsHandlerTest& test_context = testContext(per_endpoint_stats);
+  test_context.setPrometheusScopes(scopes);
   Envoy::Server::StatsParams params;
   Envoy::Buffer::OwnedImpl response;
   params.parse("?format=prometheus&usedonly&type=Counters", response);
@@ -473,14 +499,20 @@ static void BM_UsedCountersPrometheus(benchmark::State& state, bool per_endpoint
   state.SetLabel(label);
   test_context.reportChunks(state);
 }
-BENCHMARK_CAPTURE(BM_UsedCountersPrometheus, per_endpoint_stats_disabled, false)
+BENCHMARK_CAPTURE(BM_UsedCountersPrometheus, per_endpoint_stats_disabled, false, false)
     ->Unit(benchmark::kMillisecond);
-BENCHMARK_CAPTURE(BM_UsedCountersPrometheus, per_endpoint_stats_enabled, true)
+BENCHMARK_CAPTURE(BM_UsedCountersPrometheus, per_endpoint_stats_disabled_scopes, false, true)
+    ->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(BM_UsedCountersPrometheus, per_endpoint_stats_enabled, true, false)
+    ->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(BM_UsedCountersPrometheus, per_endpoint_stats_enabled_scopes, true, true)
     ->Unit(benchmark::kMillisecond);
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-static void BM_FilteredCountersPrometheus(benchmark::State& state, bool per_endpoint_stats) {
+static void BM_FilteredCountersPrometheus(benchmark::State& state, bool per_endpoint_stats,
+                                          bool scopes) {
   Envoy::Server::StatsHandlerTest& test_context = testContext(per_endpoint_stats);
+  test_context.setPrometheusScopes(scopes);
   Envoy::Server::StatsParams params;
   Envoy::Buffer::OwnedImpl response;
   params.parse("?format=prometheus&filter=no-match&type=Counters", response);
@@ -495,14 +527,19 @@ static void BM_FilteredCountersPrometheus(benchmark::State& state, bool per_endp
   state.SetLabel(label);
   test_context.reportChunks(state);
 }
-BENCHMARK_CAPTURE(BM_FilteredCountersPrometheus, per_endpoint_stats_disabled, false)
+BENCHMARK_CAPTURE(BM_FilteredCountersPrometheus, per_endpoint_stats_disabled, false, false)
     ->Unit(benchmark::kMillisecond);
-BENCHMARK_CAPTURE(BM_FilteredCountersPrometheus, per_endpoint_stats_enabled, true)
+BENCHMARK_CAPTURE(BM_FilteredCountersPrometheus, per_endpoint_stats_disabled_scopes, false, true)
+    ->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(BM_FilteredCountersPrometheus, per_endpoint_stats_enabled, true, false)
+    ->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(BM_FilteredCountersPrometheus, per_endpoint_stats_enabled_scopes, true, true)
     ->Unit(benchmark::kMillisecond);
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-static void BM_PrometheusFull(benchmark::State& state, bool per_endpoint_stats) {
+static void BM_PrometheusFull(benchmark::State& state, bool per_endpoint_stats, bool scopes) {
   Envoy::Server::StatsHandlerTest& test_context = testContext(per_endpoint_stats);
+  test_context.setPrometheusScopes(scopes);
   Envoy::Server::StatsParams params;
   Envoy::Buffer::OwnedImpl response;
   params.parse("?format=prometheus", response);
@@ -521,9 +558,13 @@ static void BM_PrometheusFull(benchmark::State& state, bool per_endpoint_stats) 
   state.SetLabel(label);
   test_context.reportChunks(state);
 }
-BENCHMARK_CAPTURE(BM_PrometheusFull, per_endpoint_stats_disabled, false)
+BENCHMARK_CAPTURE(BM_PrometheusFull, per_endpoint_stats_disabled, false, false)
     ->Unit(benchmark::kMillisecond);
-BENCHMARK_CAPTURE(BM_PrometheusFull, per_endpoint_stats_enabled, true)
+BENCHMARK_CAPTURE(BM_PrometheusFull, per_endpoint_stats_disabled_scopes, false, true)
+    ->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(BM_PrometheusFull, per_endpoint_stats_enabled, true, false)
+    ->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(BM_PrometheusFull, per_endpoint_stats_enabled_scopes, true, true)
     ->Unit(benchmark::kMillisecond);
 
 // NOLINTNEXTLINE(readability-identifier-naming)
@@ -549,8 +590,9 @@ BENCHMARK_CAPTURE(BM_HistogramsJson, per_endpoint_stats_enabled, true)
     ->Unit(benchmark::kMillisecond);
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-static void BM_TraditionalHistogramsPrometheusProtobuf(benchmark::State& state) {
+static void BM_TraditionalHistogramsPrometheusProtobuf(benchmark::State& state, bool scopes) {
   Envoy::Server::StatsHandlerTest& test_context = testContext(false);
+  test_context.setPrometheusScopes(scopes);
   Envoy::Server::StatsParams params;
   Envoy::Buffer::OwnedImpl response;
   // Traditional histogram protobuf output (no native_histogram_max_buckets)
@@ -565,10 +607,14 @@ static void BM_TraditionalHistogramsPrometheusProtobuf(benchmark::State& state) 
   state.SetLabel(label);
   test_context.reportChunks(state);
 }
-BENCHMARK(BM_TraditionalHistogramsPrometheusProtobuf)->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(BM_TraditionalHistogramsPrometheusProtobuf, snapshot, false)
+    ->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(BM_TraditionalHistogramsPrometheusProtobuf, scopes, true)
+    ->Unit(benchmark::kMillisecond);
 
-static void bmTraditionalHistogramsPrometheusText(benchmark::State& state) {
+static void bmTraditionalHistogramsPrometheusText(benchmark::State& state, bool scopes) {
   Envoy::Server::StatsHandlerTest& test_context = testContext(false);
+  test_context.setPrometheusScopes(scopes);
   Envoy::Server::StatsParams params;
   Envoy::Buffer::OwnedImpl response;
   // Traditional histogram protobuf output (no native_histogram_max_buckets)
@@ -583,11 +629,15 @@ static void bmTraditionalHistogramsPrometheusText(benchmark::State& state) {
   state.SetLabel(label);
   test_context.reportChunks(state);
 }
-BENCHMARK(bmTraditionalHistogramsPrometheusText)->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(bmTraditionalHistogramsPrometheusText, snapshot, false)
+    ->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(bmTraditionalHistogramsPrometheusText, scopes, true)
+    ->Unit(benchmark::kMillisecond);
 
 // NOLINTNEXTLINE(readability-identifier-naming)
-static void BM_NativeHistogramsPrometheusProtobuf(benchmark::State& state) {
+static void BM_NativeHistogramsPrometheusProtobuf(benchmark::State& state, bool scopes) {
   Envoy::Server::StatsHandlerTest& test_context = testContext(false);
+  test_context.setPrometheusScopes(scopes);
   Envoy::Server::StatsParams params;
   Envoy::Buffer::OwnedImpl response;
   params.parse("?format=prometheus&type=Histograms&prom_protobuf=1&histogram_buckets="
@@ -603,4 +653,7 @@ static void BM_NativeHistogramsPrometheusProtobuf(benchmark::State& state) {
   state.SetLabel(label);
   test_context.reportChunks(state);
 }
-BENCHMARK(BM_NativeHistogramsPrometheusProtobuf)->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(BM_NativeHistogramsPrometheusProtobuf, snapshot, false)
+    ->Unit(benchmark::kMillisecond);
+BENCHMARK_CAPTURE(BM_NativeHistogramsPrometheusProtobuf, scopes, true)
+    ->Unit(benchmark::kMillisecond);
