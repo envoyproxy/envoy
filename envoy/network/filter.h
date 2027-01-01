@@ -689,6 +689,14 @@ public:
    * @return the filter chain info for this filter chain.
    */
   virtual const FilterChainInfoSharedPtr& filterChainInfo() const PURE;
+
+  /**
+   * @return an owner of this filter chain that the connections of a worker hold while they use the
+   * filter chain, for a filter chain that can be replaced while its connections remain open, or
+   * nullptr for a filter chain that outlives its connections. It is called on the worker thread
+   * with the filter chain that findFilterChain() returned.
+   */
+  virtual std::shared_ptr<const void> ownerForConnections() const { return nullptr; }
 };
 
 using FilterChainSharedPtr = std::shared_ptr<FilterChain>;

@@ -156,6 +156,25 @@ message Listener {
   // Configuration for filter chains discovery.
   // [#not-implemented-hide:]
   message FcdsConfig {
+    // What the listener does with the connections of a filter chain when the filter chain is
+    // updated.
+    enum UpdateMode {
+      // The connections that use the previous version of the filter chain are drained, and the
+      // ones that remain are closed once the drain time elapses. This is the default.
+      DRAIN_CONNECTIONS = 0;
+
+      // The connections that use the previous version of the filter chain remain open and keep
+      // using it, and only new connections use the new version. This is for long lived connections
+      // that an update of their filter chain must not interrupt.
+      //
+      // The connections remain on the previous version for as long as they are open, so an update
+      // that must apply to them, such as one that revokes access, has to remove the filter chain.
+      // The connections that use any version of a filter chain are drained as in
+      // ``DRAIN_CONNECTIONS`` when the filter chain is removed, when the listener stops referencing
+      // it, or when the listener is removed or replaced.
+      KEEP_CONNECTIONS = 1;
+    }
+
     // Optional name to present to the filter chain discovery service. This may be an arbitrary name with arbitrary
     // length. If a name is not provided, the listener's name is used. Refer to :ref:`filter_chains <envoy_v3_api_field_config.listener.v3.Listener.name>`.
     // for details on how listener name is determined if unspecified. In addition, this may be a xdstp:// URL.
@@ -175,6 +194,11 @@ message Listener {
     // .. note::
     //   This discovery service only supports ``AGGREGATED_GRPC`` API type.
     core.v3.ConfigSource config_source = 2;
+
+    // What the listener does with the connections of a filter chain when the filter chain is
+    // updated, either through FCDS or by the extension that adds it. A change of this field
+    // replaces the listener, which drains all of its connections.
+    UpdateMode update_mode = 3 [(validate.rules).enum = {defined_only: true}];
   }
 
   reserved 14, 23;

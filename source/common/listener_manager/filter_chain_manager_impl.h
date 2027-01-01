@@ -490,6 +490,10 @@ public:
   // through one of them, in no defined order, and every callback without a key is called. A
   // listener returns its tag, which each version of a listener updated in place keeps.
   virtual std::optional<uint64_t> fcdsDrainKey() const { return std::nullopt; }
+  // Whether the connections that use a filter chain remain open, on the version of the filter chain
+  // that they use, when the filter chain is updated. Otherwise the update drains them. A removed
+  // filter chain drains the connections of all of its versions either way.
+  virtual bool keepsConnectionsOnFilterChainUpdate() const { return false; }
 };
 
 // The listener manager that the FcdsSharedFilterChainManager reports its filter chains to.
@@ -513,6 +517,9 @@ public:
   virtual bool isActive() const PURE;
   // The committed chain that this handle subscribes to, or nullptr.
   virtual Network::DrainableFilterChainSharedPtr activeFilterChain() const PURE;
+  // The previous versions of the chain that updates replaced without draining them, and that
+  // connections still use.
+  virtual std::vector<Network::DrainableFilterChainSharedPtr> retiredFilterChains() const PURE;
 };
 using FcdsSubscriptionHandleSharedPtr = std::shared_ptr<FcdsSubscriptionHandle>;
 
@@ -584,6 +591,11 @@ public:
   Network::DrainableFilterChainSharedPtr
   activeFilterChain(const std::string& filter_chain_name) const;
 
+  // The previous versions of the named filter chain that updates replaced without draining them,
+  // and that connections still use. Main-thread only.
+  std::vector<Network::DrainableFilterChainSharedPtr>
+  retiredFilterChains(const std::string& filter_chain_name) const;
+
   // FilterChainUpdateCallbacks
   absl::Status onFilterChainUpdated(const FilterChainProto& proto) override;
   void onFilterChainRemoved(Network::DrainableFilterChainSharedPtr&& draining) override;
@@ -611,12 +623,28 @@ private:
     std::unique_ptr<FcdsApiImpl> api_;
     absl::flat_hash_set<FcdsSubscriptionHandle*> handles_;
     Network::DrainableFilterChainSharedPtr warming_filter_chain_;
+    // The previous versions that an update replaced while a listener kept their connections. The
+    // connections own a version, so it expires once they are closed.
+    std::vector<std::weak_ptr<Network::DrainableFilterChain>> retired_filter_chains_;
   };
   absl::flat_hash_map<std::string, std::unique_ptr<SubscriptionState>> subscriptions_;
 
   void onFilterChainWarmed(Network::DrainableFilterChainSharedPtr filter_chain);
-  void drainOncePerListener(SubscriptionState& state,
-                            const Network::DrainableFilterChainSharedPtr& draining);
+  // The listeners that drain their connections on a filter chain.
+  enum class DrainingListeners {
+    // Every listener, for a removed filter chain.
+    All,
+    // The listeners that drain their connections on an update, for a replaced filter chain.
+    DrainOnUpdate,
+    // The listeners that keep their connections on an update, for a version that an earlier update
+    // replaced and that is removed now. The other listeners drained it when it was replaced.
+    KeepOnUpdate,
+  };
+  // Drains the connections that use the filter chain, once per listener, and returns whether a
+  // listener was left out.
+  bool drainOncePerListener(SubscriptionState& state,
+                            const Network::DrainableFilterChainSharedPtr& draining,
+                            DrainingListeners listeners);
   void updateTlsState();
   void scheduleTlsUpdate();
   // Called by the handle of a local caller, whose subscription keeps the state of the name.

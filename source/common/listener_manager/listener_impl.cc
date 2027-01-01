@@ -1514,6 +1514,13 @@ void ListenerImpl::diffFcdsFilterChain(
       if (auto filter_chain = handle->activeFilterChain(); filter_chain != nullptr) {
         callback(std::move(filter_chain));
       }
+      // A listener that drains its connections on an update has already drained the previous
+      // versions.
+      if (keepsConnectionsOnFilterChainUpdate()) {
+        for (auto& filter_chain : handle->retiredFilterChains()) {
+          callback(std::move(filter_chain));
+        }
+      }
     }
   }
 }
