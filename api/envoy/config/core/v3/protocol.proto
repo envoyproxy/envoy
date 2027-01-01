@@ -593,7 +593,7 @@ message KeepaliveSettings {
       [(validate.rules).duration = {gte {nanos: 1000000}}];
 }
 
-// [#next-free-field: 23]
+// [#next-free-field: 24]
 message Http2ProtocolOptions {
   option (udpa.annotations.versioning).previous_message_type =
       "envoy.api.v2.core.Http2ProtocolOptions";
@@ -852,6 +852,23 @@ message Http2ProtocolOptions {
   // This option only applies when using ``nghttp2`` as a server. It has no effect on ``oghttp2``
   // or on client-side connections.
   google.protobuf.UInt64Value stream_reset_rate = 22;
+
+  // The threshold of the glitch score of a downstream connection. The score sums the anomalies a
+  // client causes that reset one of its streams but leave the connection open, such as a refused
+  // stream, an invalid message or headers over a limit, and adds weight for a header block split
+  // into many small ``CONTINUATION`` frames, so a client that keeps each kind under its own limit
+  // is still caught. The score never decays. When it first reaches about three quarters of the
+  // threshold, the connection is drained gracefully, unless the same anomaly also takes it to the
+  // threshold. When it reaches the threshold, the connection is closed after a ``GOAWAY`` frame
+  // with the ``ENHANCE_YOUR_CALM`` error code. A connection that carries the streams of many
+  // clients, such as one from another proxy, sums the anomalies of all of them, so leave this
+  // unset or set it high there. See :ref:`HTTP/2 glitch score <arch_overview_http2_glitch_score>`
+  // for what is counted and how the drain and the close proceed.
+  //
+  // This option only applies to downstream connections, and a connection reads it when it is
+  // created, so a change reaches new connections only. The value must be at least ``1``. If not
+  // set, no glitch score is kept.
+  google.protobuf.UInt32Value glitch_threshold = 23 [(validate.rules).uint32 = {gte: 1}];
 }
 
 // [#not-implemented-hide:]

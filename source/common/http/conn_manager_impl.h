@@ -110,6 +110,7 @@ public:
   // Http::ServerConnectionCallbacks
   RequestDecoder& newStream(ResponseEncoder& response_encoder,
                             bool is_internally_created = false) override;
+  bool onDrainRequested() override;
 
   RequestDecoderHandlePtr newStreamHandle(ResponseEncoder& response_encoder,
                                           bool is_internally_created = false) override;
