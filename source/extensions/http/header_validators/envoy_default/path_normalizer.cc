@@ -7,6 +7,7 @@
 #include "source/common/runtime/runtime_features.h"
 #include "source/extensions/http/header_validators/envoy_default/character_tables.h"
 
+#include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 
 namespace Envoy {
@@ -67,7 +68,7 @@ PathNormalizer::normalizeAndDecodeOctet(std::string::iterator iter,
     }
 
     char nibble = *iter;
-    if (!isxdigit(*iter)) {
+    if (!absl::ascii_isxdigit(*iter)) {
       return {PercentDecodeResult::Invalid};
     }
 

@@ -96,6 +96,14 @@ TEST_F(PathNormalizerTest, NormalizeAndDecodeOctetInvalid) {
             PathNormalizer::PercentDecodeResult::Invalid);
   EXPECT_EQ(normalizer->normalizeAndDecodeOctet(invalid_hex.begin(), invalid_hex.end()).result(),
             PathNormalizer::PercentDecodeResult::Invalid);
+
+  // A high byte in the escape position is not a hex digit on any platform, even when the
+  // platform's ctype tables classify negative char values differently.
+  std::string invalid_hex_high_byte = "%\xe9x";
+  EXPECT_EQ(normalizer->normalizeAndDecodeOctet(invalid_hex_high_byte.begin(),
+                                                invalid_hex_high_byte.end())
+                .result(),
+            PathNormalizer::PercentDecodeResult::Invalid);
 }
 
 TEST_F(PathNormalizerTest, NormalizeAndDecodeOctetKeepPathSepNotSet) {

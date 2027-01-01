@@ -650,6 +650,14 @@ TEST_F(RedisEncoderDecoderImplTest, InlineCommandSingleWord) {
   EXPECT_EQ(ping, decoded_values_[0]->asArray()[0]);
 }
 
+// A byte >= 0x80 is neither alphanumeric nor whitespace, so the parser must not treat the
+// command as an inline command, regardless of the platform's ctype tables for negative
+// char values.
+TEST_F(RedisEncoderDecoderImplTest, InlineCommandHighByteIsNotInline) {
+  buffer_.add("\x85ping\r\n");
+  EXPECT_THROW_WITH_MESSAGE(decoder_.decode(buffer_), ProtocolError, "invalid value type");
+}
+
 TEST_F(RedisEncoderDecoderImplTest, InlineCommandMultipleWords) {
   RespValue echo;
   echo.type(RespType::BulkString);
