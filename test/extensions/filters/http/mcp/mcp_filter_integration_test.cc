@@ -2069,6 +2069,120 @@ TEST_P(McpFilterIntegrationTest, TrailingWhitespaceChunkSucceeds) {
   EXPECT_EQ("200", response->headers().getStatusValue());
 }
 
+// Sends `body` without end_stream and ends the request with trailers.
+IntegrationStreamDecoderPtr sendBodyThenTrailers(IntegrationCodecClient& client,
+                                                 const Http::TestRequestHeaderMapImpl& headers,
+                                                 const std::string& body) {
+  auto encoder_decoder = client.startRequest(headers);
+  client.sendData(encoder_decoder.first, body, false);
+  client.sendTrailers(encoder_decoder.first, Http::TestRequestTrailerMapImpl{{"x-trailer", "1"}});
+  return std::move(encoder_decoder.second);
+}
+
+Http::TestRequestHeaderMapImpl mcpPostHeaders() {
+  return Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                        {":path", "/"},
+                                        {":scheme", "http"},
+                                        {":authority", "host"},
+                                        {"accept", "application/json"},
+                                        {"accept", "text/event-stream"},
+                                        {"content-type", "application/json"}};
+}
+
+// A body that ends with trailers gets the same REJECT_NO_MCP checks as one that ends with a data
+// frame.
+TEST_P(McpFilterIntegrationTest, RejectNoMcpRejectsInvalidJsonRpcEndingWithTrailers) {
+  initializeFilter(R"EOF(
+    name: envoy.filters.http.mcp
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.mcp.v3.Mcp
+      traffic_mode: REJECT_NO_MCP
+  )EOF");
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  auto response = sendBodyThenTrailers(*codec_client_, mcpPostHeaders(),
+                                       R"({"jsonrpc":"1.0","method":"test","id":1})");
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ(nullptr, upstream_request_);
+  EXPECT_EQ("400", response->headers().getStatusValue());
+  EXPECT_THAT(response->body(), testing::HasSubstr("JSON-RPC 2.0"));
+}
+
+TEST_P(McpFilterIntegrationTest, RejectsDuplicateKeysEndingWithTrailers) {
+  initializeFilter(R"EOF(
+    name: envoy.filters.http.mcp
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.mcp.v3.Mcp
+      traffic_mode: REJECT_NO_MCP
+      reject_duplicate_keys: true
+  )EOF");
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  auto response = sendBodyThenTrailers(
+      *codec_client_, mcpPostHeaders(),
+      R"({"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call","params":{"name":"x"}})");
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ(nullptr, upstream_request_);
+  EXPECT_EQ("400", response->headers().getStatusValue());
+  EXPECT_EQ("duplicate JSON keys detected", response->body());
+}
+
+TEST_P(McpFilterIntegrationTest, VerifyRejectsHeaderBodyMismatchEndingWithTrailers) {
+  initializeFilter(R"EOF(
+    name: envoy.filters.http.mcp
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.mcp.v3.Mcp
+      traffic_mode: REJECT_NO_MCP
+      attribute_source: VERIFY
+  )EOF");
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  auto headers = mcpPostHeaders();
+  headers.addCopy("mcp-protocol-version", "2026-07-28");
+  headers.addCopy("mcp-method", "tasks/get");
+  headers.addCopy("mcp-name", "header-task");
+  auto response = sendBodyThenTrailers(
+      *codec_client_, headers,
+      R"({"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"taskId":"body-task"}})");
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ(nullptr, upstream_request_);
+  EXPECT_EQ("400", response->headers().getStatusValue());
+  EXPECT_THAT(response->body(), testing::HasSubstr("\"code\":-32020"));
+}
+
+// A valid body that ends with trailers reaches the upstream with its body and trailers intact.
+TEST_P(McpFilterIntegrationTest, ValidBodyEndingWithTrailersReachesUpstream) {
+  // An HTTP/2 upstream, so the trailers are forwarded.
+  setUpstreamProtocol(Http::CodecType::HTTP2);
+  initializeFilter(R"EOF(
+    name: envoy.filters.http.mcp
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.mcp.v3.Mcp
+      traffic_mode: REJECT_NO_MCP
+      reject_duplicate_keys: true
+  )EOF");
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  const std::string body =
+      R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_weather"}})";
+  auto response = sendBodyThenTrailers(*codec_client_, mcpPostHeaders(), body);
+
+  waitForNextUpstreamRequest();
+  EXPECT_EQ(body, upstream_request_->body().toString());
+  ASSERT_NE(nullptr, upstream_request_->trailers());
+  EXPECT_EQ("1", upstream_request_->trailers()
+                     ->get(Http::LowerCaseString("x-trailer"))[0]
+                     ->value()
+                     .getStringView());
+  upstream_request_->encodeHeaders(Http::TestResponseHeaderMapImpl{{":status", "200"}}, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+}
+
 } // namespace
 } // namespace Mcp
 } // namespace HttpFilters

@@ -5673,6 +5673,174 @@ TEST_F(McpFilterTest, HeadersMatchDoesNotIncrementMismatchWhenBodyIsParsed) {
   EXPECT_EQ(0u, config_->stats().header_mismatch_.value());
 }
 
+// A body can end with request trailers instead of a data frame with end_stream. These tests check
+// that the end-of-body checks still run then, the same as when a data frame ends the body.
+class McpFilterTrailersTest : public McpFilterTest {
+public:
+  void setup(envoy::extensions::filters::http::mcp::v3::Mcp::TrafficMode mode,
+             bool reject_duplicate_keys = false,
+             envoy::extensions::filters::http::mcp::v3::Mcp::AttributeSource attribute_source =
+                 envoy::extensions::filters::http::mcp::v3::Mcp::BODY) {
+    envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+    proto_config.set_traffic_mode(mode);
+    proto_config.mutable_reject_duplicate_keys()->set_value(reject_duplicate_keys);
+    proto_config.set_attribute_source(attribute_source);
+    config_ = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+    filter_ = std::make_unique<McpFilter>(config_);
+    filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+    filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+  }
+
+  Http::TestRequestHeaderMapImpl postHeaders() {
+    return Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                          {"content-type", "application/json"},
+                                          {"accept", "application/json"},
+                                          {"accept", "text/event-stream"}};
+  }
+
+  // Sends `body` without end_stream and returns what decodeTrailers returns.
+  Http::FilterTrailersStatus sendBodyThenTrailers(Http::TestRequestHeaderMapImpl headers,
+                                                  const std::string& body) {
+    EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+    Buffer::OwnedImpl data(body);
+    EXPECT_EQ(Http::FilterDataStatus::StopIterationAndWatermark, filter_->decodeData(data, false));
+    return filter_->decodeTrailers(trailers_);
+  }
+
+  Http::TestRequestTrailerMapImpl trailers_{{"x-trailer", "1"}};
+};
+
+TEST_F(McpFilterTrailersTest, RejectsInvalidJsonRpcEndingWithTrailers) {
+  setup(envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP);
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest,
+                             "request must be a valid JSON-RPC 2.0 message for MCP", _, _, _));
+  EXPECT_EQ(Http::FilterTrailersStatus::StopIteration,
+            sendBodyThenTrailers(postHeaders(), R"({"jsonrpc":"1.0","method":"test","id":1})"));
+}
+
+TEST_F(McpFilterTrailersTest, RejectsUnfinishedJsonEndingWithTrailers) {
+  setup(envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP);
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest,
+                             "reached end_stream or configured body size, don't get enough data.",
+                             _, _, _));
+  EXPECT_EQ(Http::FilterTrailersStatus::StopIteration,
+            sendBodyThenTrailers(postHeaders(), R"({"jsonrpc":"2.0","method":"tools/call",)"));
+}
+
+TEST_F(McpFilterTrailersTest, RejectsDuplicateKeysEndingWithTrailers) {
+  setup(envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP,
+        /*reject_duplicate_keys=*/true);
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest, "duplicate JSON keys detected", _, _, _));
+  EXPECT_EQ(
+      Http::FilterTrailersStatus::StopIteration,
+      sendBodyThenTrailers(
+          postHeaders(),
+          R"({"jsonrpc":"2.0","id":1,"method":"tools/list","method":"tools/call","params":{"name":"x"}})"));
+  EXPECT_EQ(1u, config_->stats().duplicate_keys_rejected_.value());
+}
+
+TEST_F(McpFilterTrailersTest, VerifyRejectsMismatchEndingWithTrailers) {
+  setup(envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP,
+        /*reject_duplicate_keys=*/false, envoy::extensions::filters::http::mcp::v3::Mcp::VERIFY);
+  auto headers = postHeaders();
+  headers.addCopy("mcp-protocol-version", "2026-07-28");
+  headers.addCopy("mcp-method", "tasks/get");
+  headers.addCopy("mcp-name", "task-123");
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest,
+                             testing::AllOf(testing::HasSubstr("\"code\":-32020"),
+                                            testing::HasSubstr(
+                                                "MCP header attributes do not match request body")),
+                             _, _, _));
+  EXPECT_EQ(Http::FilterTrailersStatus::StopIteration,
+            sendBodyThenTrailers(
+                headers,
+                R"({"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"taskId":"task-999"}})"));
+  EXPECT_EQ(1u, config_->stats().header_mismatch_.value());
+}
+
+TEST_F(McpFilterTrailersTest, ValidBodyEndingWithTrailersSetsMetadata) {
+  for (const auto mode : {envoy::extensions::filters::http::mcp::v3::Mcp::PASS_THROUGH,
+                          envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP}) {
+    SCOPED_TRACE(mode);
+    setup(mode, /*reject_duplicate_keys=*/true);
+    EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+    Protobuf::Struct captured;
+    EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+        .WillOnce([&captured](const std::string&, const Protobuf::Struct& metadata) {
+          captured = metadata;
+        });
+    EXPECT_EQ(
+        Http::FilterTrailersStatus::Continue,
+        sendBodyThenTrailers(
+            postHeaders(),
+            R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_weather"}})"));
+    ASSERT_TRUE(captured.fields().contains("method"));
+    EXPECT_EQ("tools/call", captured.fields().at("method").string_value());
+    EXPECT_EQ("get_weather",
+              captured.fields().at("params").struct_value().fields().at("name").string_value());
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_.stream_info_);
+  }
+}
+
+TEST_F(McpFilterTrailersTest, PassThroughKeepsParseErrorReasonEndingWithTrailers) {
+  setup(envoy::extensions::filters::http::mcp::v3::Mcp::PASS_THROUGH);
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  Protobuf::Struct captured;
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _))
+      .WillOnce([&captured](const std::string&, const Protobuf::Struct& metadata) {
+        captured = metadata;
+      });
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue,
+            sendBodyThenTrailers(postHeaders(), R"({"jsonrpc":"2.0","method":"tools/call",)"));
+  ASSERT_TRUE(captured.fields().contains("passthrough_reason"));
+  EXPECT_EQ("mcp_parse_error", captured.fields().at("passthrough_reason").string_value());
+}
+
+// Headers followed by trailers with no data frame: the same as an empty body ending with
+// end_stream.
+TEST_F(McpFilterTrailersTest, NoBodyEndingWithTrailers) {
+  setup(envoy::extensions::filters::http::mcp::v3::Mcp::REJECT_NO_MCP);
+  auto headers = postHeaders();
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+  EXPECT_CALL(decoder_callbacks_,
+              sendLocalReply(Http::Code::BadRequest,
+                             "reached end_stream or configured body size, don't get enough data.",
+                             _, _, _));
+  EXPECT_EQ(Http::FilterTrailersStatus::StopIteration, filter_->decodeTrailers(trailers_));
+}
+
+// Once parsing is complete, trailers pass through and the body is not checked again.
+TEST_F(McpFilterTrailersTest, TrailersAfterEarlyTerminationPassThrough) {
+  envoy::extensions::filters::http::mcp::v3::Mcp proto_config;
+  proto_config.set_traffic_mode(envoy::extensions::filters::http::mcp::v3::Mcp::PASS_THROUGH);
+  proto_config.set_early_terminate_when_routable(true);
+  config_ = std::make_shared<McpFilterConfig>(proto_config, "test.", factory_context_.scope());
+  filter_ = std::make_unique<McpFilter>(config_);
+  filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+
+  auto headers = postHeaders();
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter_->decodeHeaders(headers, false));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_CALL(decoder_callbacks_.stream_info_, setDynamicMetadata("envoy.filters.http.mcp", _));
+  Buffer::OwnedImpl data(R"({"jsonrpc":"2.0","method":"tools/call","id":1,"params":{"name":"t", )");
+  EXPECT_EQ(Http::FilterDataStatus::Continue, filter_->decodeData(data, false));
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(trailers_));
+}
+
+// Requests the filter does not parse pass trailers through.
+TEST_F(McpFilterTrailersTest, TrailersOnRequestsThatAreNotParsedPassThrough) {
+  setup(envoy::extensions::filters::http::mcp::v3::Mcp::PASS_THROUGH);
+  Http::TestRequestHeaderMapImpl headers{{":method", "POST"}, {"content-type", "text/plain"}};
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(headers, false));
+  EXPECT_CALL(decoder_callbacks_, sendLocalReply(_, _, _, _, _)).Times(0);
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_->decodeTrailers(trailers_));
+}
+
 } // namespace
 } // namespace Mcp
 } // namespace HttpFilters

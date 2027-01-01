@@ -181,6 +181,7 @@ public:
   Http::FilterHeadersStatus decodeHeaders(Http::RequestHeaderMap& headers,
                                           bool end_stream) override;
   Http::FilterDataStatus decodeData(Buffer::Instance& data, bool end_stream) override;
+  Http::FilterTrailersStatus decodeTrailers(Http::RequestTrailerMap& trailers) override;
 
   void setDecoderFilterCallbacks(Http::StreamDecoderFilterCallbacks& callbacks) override {
     decoder_callbacks_ = &callbacks;
@@ -227,6 +228,10 @@ private:
   };
   ProtocolVersionValidationResult validateProtocolVersion() const;
   Http::FilterDataStatus completeParsing(Buffer::Instance& data, bool end_stream);
+  // Runs the end-of-body checks and completes parsing. Called when the body ends with a data
+  // frame, when the body size limit is reached, or when the body ends with trailers.
+  Http::FilterDataStatus finishBody(Buffer::Instance& data, bool end_stream,
+                                    bool truncated_by_limit);
   void setDynamicMetadataStatus(Protobuf::Struct metadata);
   void populateMetadataFromHeaders();
   bool shouldUseNewSpecSemantics() const;

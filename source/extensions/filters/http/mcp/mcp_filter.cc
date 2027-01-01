@@ -20,6 +20,7 @@
 #include "envoy/stream_info/filter_state.h"
 #include "envoy/tracing/trace_driver.h"
 
+#include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/assert.h"
 #include "source/common/common/base64.h"
 #include "source/common/common/logger.h"
@@ -656,43 +657,68 @@ Http::FilterDataStatus McpFilter::decodeData(Buffer::Instance& data, bool end_st
       size_limit_hit && (has_unparsed_bytes || (!end_stream && !parser_->isParsingComplete()));
 
   if (end_stream || truncated_by_limit) {
-    if (truncated_by_limit) {
-      is_exceeding_limit_ = true;
-    }
-    const bool root_object_closed = parser_->isParsingComplete();
-    auto final_status = parser_->finishParse();
-    if (!final_status.ok() && root_object_closed) {
-      config_->stats().invalid_json_.inc();
-      if (shouldRejectRequest()) {
-        sendErrorReply("not a valid JSON", Filters::Common::Mcp::Status::NotJsonRpc);
-        return Http::FilterDataStatus::StopIterationNoBuffer;
-      }
-      passthrough_reason_ = Filters::Common::Mcp::Status::NotJsonRpc;
-      return completeParsing(data, end_stream);
-    }
-    if (!final_status.ok() || truncated_by_limit) {
-      if (!shouldRejectRequest()) {
-        if (truncated_by_limit) {
-          ENVOY_LOG(debug, "size limit hit in PASS_THROUGH mode; proceeding with partial parse");
-          passthrough_reason_ = Filters::Common::Mcp::Status::BodyTooLarge;
-        } else {
-          ENVOY_LOG(debug, "parse error in PASS_THROUGH mode; proceeding");
-          passthrough_reason_ = Filters::Common::Mcp::Status::ParseError;
-        }
-        return completeParsing(data, end_stream);
-      }
-      Filters::Common::Mcp::Status status = Filters::Common::Mcp::Status::ParseError;
-      if (truncated_by_limit) {
-        config_->stats().body_too_large_.inc();
-        status = Filters::Common::Mcp::Status::BodyTooLarge;
-      }
-      sendErrorReply("reached end_stream or configured body size, don't get enough data.", status);
-      return Http::FilterDataStatus::StopIterationNoBuffer;
-    }
-    return completeParsing(data, end_stream);
+    return finishBody(data, end_stream, truncated_by_limit);
   }
 
   return Http::FilterDataStatus::StopIterationAndWatermark;
+}
+
+Http::FilterTrailersStatus McpFilter::decodeTrailers(Http::RequestTrailerMap&) {
+  if (skip_body_parsing_ || !is_json_post_request_ || !is_mcp_request_ || parsing_complete_) {
+    return Http::FilterTrailersStatus::Continue;
+  }
+
+  // No data frame carried end_stream, so the body ends with these trailers. Finish it here the
+  // same way, or every check that waits for the end of the body is skipped.
+  if (!parser_) {
+    parser_ = std::make_unique<JsonPathParser>(parserConfig());
+  }
+  absl::Cleanup release_parser = [this] { parser_.reset(); };
+
+  // The body is already buffered, so there is no new data to add.
+  Buffer::OwnedImpl no_new_data;
+  return finishBody(no_new_data, /*end_stream=*/false, /*truncated_by_limit=*/false) ==
+                 Http::FilterDataStatus::Continue
+             ? Http::FilterTrailersStatus::Continue
+             : Http::FilterTrailersStatus::StopIteration;
+}
+
+Http::FilterDataStatus McpFilter::finishBody(Buffer::Instance& data, bool end_stream,
+                                             bool truncated_by_limit) {
+  if (truncated_by_limit) {
+    is_exceeding_limit_ = true;
+  }
+  const bool root_object_closed = parser_->isParsingComplete();
+  auto final_status = parser_->finishParse();
+  if (!final_status.ok() && root_object_closed) {
+    config_->stats().invalid_json_.inc();
+    if (shouldRejectRequest()) {
+      sendErrorReply("not a valid JSON", Filters::Common::Mcp::Status::NotJsonRpc);
+      return Http::FilterDataStatus::StopIterationNoBuffer;
+    }
+    passthrough_reason_ = Filters::Common::Mcp::Status::NotJsonRpc;
+    return completeParsing(data, end_stream);
+  }
+  if (!final_status.ok() || truncated_by_limit) {
+    if (!shouldRejectRequest()) {
+      if (truncated_by_limit) {
+        ENVOY_LOG(debug, "size limit hit in PASS_THROUGH mode; proceeding with partial parse");
+        passthrough_reason_ = Filters::Common::Mcp::Status::BodyTooLarge;
+      } else {
+        ENVOY_LOG(debug, "parse error in PASS_THROUGH mode; proceeding");
+        passthrough_reason_ = Filters::Common::Mcp::Status::ParseError;
+      }
+      return completeParsing(data, end_stream);
+    }
+    Filters::Common::Mcp::Status status = Filters::Common::Mcp::Status::ParseError;
+    if (truncated_by_limit) {
+      config_->stats().body_too_large_.inc();
+      status = Filters::Common::Mcp::Status::BodyTooLarge;
+    }
+    sendErrorReply("reached end_stream or configured body size, don't get enough data.", status);
+    return Http::FilterDataStatus::StopIterationNoBuffer;
+  }
+  return completeParsing(data, end_stream);
 }
 
 void McpFilter::recordErrorState(absl::string_view error_msg, Filters::Common::Mcp::Status status) {
