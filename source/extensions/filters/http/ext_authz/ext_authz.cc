@@ -1246,6 +1246,21 @@ void Filter::rejectResponse() {
     config_->incCounter(cluster_->statsScope(), config_->ext_authz_invalid_);
   }
   stats_.invalid_.inc();
+  if (config_->failureModeAllow()) {
+    if (cluster_) {
+      config_->incCounter(cluster_->statsScope(), config_->ext_authz_failure_mode_allowed_);
+    }
+    stats_.failure_mode_allowed_.inc();
+    if (logging_info_) {
+      logging_info_->setFailedOpen();
+    }
+    if (config_->failureModeAllowHeaderAdd()) {
+      request_headers_->addCopy(
+          Filters::Common::ExtAuthz::Headers::get().EnvoyAuthFailureModeAllowed, "true");
+    }
+    continueDecoding();
+    return;
+  }
   decoder_callbacks_->streamInfo().setResponseFlag(
       StreamInfo::CoreResponseFlag::UnauthorizedExternalService);
   decoder_callbacks_->sendLocalReply(
