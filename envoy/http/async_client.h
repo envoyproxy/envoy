@@ -95,6 +95,15 @@ public:
      * @return the context set in the options of the request, if any.
      */
     virtual OptRef<RequestContext> context() const { return {}; }
+
+    /**
+     * @return the stream info of the request, if the implementation keeps one. It lives as long as
+     *         the request, so it may be read inside the request's callbacks. By the time
+     *         Callbacks::onSuccess() runs, a response that the upstream sent has the response code
+     *         details ``via_upstream``, while a local reply, such as the router's reply to a
+     *         timeout or a connection failure, has its own.
+     */
+    virtual OptRef<const StreamInfo::StreamInfo> asyncStreamInfo() const { return {}; }
   };
 
   /**

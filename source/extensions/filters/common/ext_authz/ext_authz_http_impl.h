@@ -49,6 +49,12 @@ public:
   const std::string& pathOverride() { return path_override_; }
 
   /**
+   * Returns whether a 5xx authorization response is sent to the client with its status code, body
+   * and allowed client headers instead of the filter's status_on_error.
+   */
+  bool propagateErrorResponse() const { return propagate_error_response_; }
+
+  /**
    * Returns authorization request timeout.
    */
   const std::chrono::milliseconds& timeout() const { return timeout_; }
@@ -135,6 +141,7 @@ private:
   const std::chrono::milliseconds timeout_;
   const std::string path_prefix_;
   const std::string path_override_;
+  const bool propagate_error_response_;
   const std::string tracing_name_;
   Router::HeaderParserPtr request_headers_parser_;
   const bool encode_raw_headers_;
@@ -171,7 +178,9 @@ public:
                                     const Http::ResponseHeaderMap* response_headers) override;
 
 private:
-  ResponsePtr toResponse(Http::ResponseMessagePtr message);
+  ResponsePtr toResponse(Http::ResponseMessagePtr message,
+                         const Http::AsyncClient::Request& request);
+  bool propagateErrorResponse(const Http::AsyncClient::Request& request) const;
 
   Upstream::ClusterManager& cm_;
   ClientConfigSharedPtr config_;

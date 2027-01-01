@@ -609,6 +609,7 @@ public:
 
   MOCK_METHOD(void, cancel, ());
   MOCK_METHOD(OptRef<AsyncClient::RequestContext>, context, (), (const));
+  MOCK_METHOD(OptRef<const StreamInfo::StreamInfo>, asyncStreamInfo, (), (const));
 
   MockAsyncClient* client_;
 };

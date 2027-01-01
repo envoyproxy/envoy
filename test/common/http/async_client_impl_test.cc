@@ -2246,6 +2246,64 @@ TEST_F(AsyncClientImplTest, RequestTimeout) {
       cm_.thread_local_cluster_.cluster_.info_->stats_store_.counter("upstream_rq_504").value());
 }
 
+// Verify that the stream info of a request tells an upstream response from a local reply.
+TEST_F(AsyncClientImplTest, AsyncStreamInfoOfUpstreamResponse) {
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](ResponseDecoder& decoder, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            response_decoder_ = &decoder;
+            return nullptr;
+          });
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, true));
+
+  auto* request = client_.send(std::move(message_), callbacks_, AsyncClient::RequestOptions());
+  ASSERT_NE(request, nullptr);
+
+  EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _));
+  EXPECT_CALL(callbacks_, onSuccess_(_, _))
+      .WillOnce([](const AsyncClient::Request& request, ResponseMessage* response) -> void {
+        EXPECT_EQ(503, Utility::getResponseStatus(response->headers()));
+        ASSERT_TRUE(request.asyncStreamInfo().has_value());
+        EXPECT_EQ(StreamInfo::ResponseCodeDetails::get().ViaUpstream,
+                  request.asyncStreamInfo()->responseCodeDetails());
+      });
+  response_decoder_->decodeHeaders(
+      ResponseHeaderMapPtr(new TestResponseHeaderMapImpl{{":status", "503"}}), true);
+}
+
+TEST_F(AsyncClientImplTest, AsyncStreamInfoOfLocalReply) {
+  EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
+      .WillOnce(
+          [&](StreamDecoder&, ConnectionPool::Callbacks& callbacks,
+              const ConnectionPool::Instance::StreamOptions&) -> ConnectionPool::Cancellable* {
+            callbacks.onPoolReady(stream_encoder_, cm_.thread_local_cluster_.conn_pool_.host_,
+                                  stream_info_, {});
+            return nullptr;
+          });
+  EXPECT_CALL(stream_encoder_, encodeHeaders(_, true));
+  timer_ = new NiceMock<Event::MockTimer>(&dispatcher_);
+  EXPECT_CALL(*timer_, enableTimer(std::chrono::milliseconds(40), _));
+  EXPECT_CALL(stream_encoder_.stream_, resetStream(_));
+
+  auto* request =
+      client_.send(std::move(message_), callbacks_,
+                   AsyncClient::RequestOptions().setTimeout(std::chrono::milliseconds(40)));
+  ASSERT_NE(request, nullptr);
+
+  EXPECT_CALL(callbacks_, onBeforeFinalizeUpstreamSpan(_, _));
+  EXPECT_CALL(callbacks_, onSuccess_(_, _))
+      .WillOnce([](const AsyncClient::Request& request, ResponseMessage* response) -> void {
+        EXPECT_EQ(504, Utility::getResponseStatus(response->headers()));
+        ASSERT_TRUE(request.asyncStreamInfo().has_value());
+        EXPECT_EQ(StreamInfo::ResponseCodeDetails::get().ResponseTimeout,
+                  request.asyncStreamInfo()->responseCodeDetails());
+      });
+  timer_->invokeCallback();
+}
+
 TEST_F(AsyncClientImplTracingTest, RequestTimeout) {
   Tracing::MockSpan* child_span{new Tracing::MockSpan()};
   EXPECT_CALL(cm_.thread_local_cluster_.conn_pool_, newStream(_, _, _))
