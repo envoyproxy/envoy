@@ -18,9 +18,11 @@ envoy_cc_library(
     hdrs = ["local_ratelimit.h"],
     deps = [
         "//envoy/http:codes_interface",
+        "//envoy/ratelimit:ratelimit_interface",
         "//envoy/server:filter_config_interface",
         "//envoy/stats:stats_macros",
         "//source/common/common:utility_lib",
+        "//source/common/config:utility_lib",
         "//source/common/config:well_known_names",
         "//source/common/http:header_utility_lib",
         "//source/common/http:headers_lib",
