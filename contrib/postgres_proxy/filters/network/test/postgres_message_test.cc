@@ -1101,6 +1101,23 @@ TEST(PostgresMessage, NotEnoughData) {
   ASSERT_THAT(msg->validate(data, 0, 2), Message::ValidationFailed);
 }
 
+// The message can be split at any position.
+TEST(PostgresMessage, ZeroTCodesNotEnoughData) {
+  std::unique_ptr<Message> msg = createMsgBodyReader<ZeroTCodes<String>>();
+  const std::string body("SERROR\0Mtest\0\0", 14);
+
+  for (size_t length = 0; length < body.size(); length++) {
+    SCOPED_TRACE(length);
+    Buffer::OwnedImpl data(body.substr(0, length));
+    EXPECT_THAT(msg->validate(data, 0, body.size()), Message::ValidationNeedMoreData);
+  }
+
+  Buffer::OwnedImpl data(body);
+  ASSERT_THAT(msg->validate(data, 0, body.size()), Message::ValidationOK);
+  ASSERT_TRUE(msg->read(data, body.size()));
+  EXPECT_EQ("[[S]:[ERROR]][[M]:[test]]", msg->toString());
+}
+
 // Test checks validating a properly formatted message
 // which starts at some offset in data buffer.
 TEST(PostgresMessage, ValidateFromOffset) {

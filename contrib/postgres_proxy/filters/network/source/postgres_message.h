@@ -328,6 +328,13 @@ public:
     uint64_t orig_left = left;
     // Check if one byte of code can be read.
     while (left >= sizeof(Byte1)) {
+      if ((data.length() - pos) < sizeof(Byte1)) {
+        pos = orig_pos;
+        left = orig_left;
+        values_.clear();
+        return Message::ValidationNeedMoreData;
+      }
+
       // Read 1 byte code and exit when terminating zero is found.
       Byte1 code;
       code = data.peekBEInt<char>(pos);
