@@ -175,6 +175,7 @@ filter_config:
   void expectCppHookExceptionResetsTheStream(const std::string& hook);
   void expectNoCppHookAfterThrow(uint64_t after_throw);
   IntegrationStreamDecoderPtr sendRequestAboveTheWatermark(const std::string& hook);
+  Http::ResponseHeaderMapPtr injectPacedBody(const std::string& filter_config);
 
   // Whether initializeFilter adds cluster_1, a copy of cluster_0 on a second upstream.
   bool add_cluster_1_ = false;
@@ -1479,6 +1480,149 @@ TEST_P(DynamicModulesIntegrationTest, ContinueAfterAReplayedBodyStopsAgain) {
   ASSERT_TRUE(response->waitForEndStream());
   EXPECT_TRUE(response->complete());
   EXPECT_EQ("200", response->headers().Status()->value().getStringView());
+}
+
+// A module gives a header-only request and a header-only response a body. Each headers hook returns
+// `ContinueAndDontEndStream`, and a scheduled event injects the body with the end of the stream, so
+// the upstream and the client see the headers without the end of the stream and then the body.
+// Without the injection the upstream never sees the end of the request, and the wait for it fails.
+TEST_P(DynamicModulesIntegrationTest, InjectBodyAfterContinueAndDontEndStream) {
+  if (GetParam() != "rust" && GetParam() != "rust_static") {
+    GTEST_SKIP() << "the inject_body_after_headers filter is only in the rust test module";
+  }
+  initializeFilter("inject_body_after_headers");
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_, true);
+  auto response = std::move(encoder_decoder.second);
+  // Keep the decoder alive while closing a stalled stream after an assertion failure.
+  Cleanup cleanup([this]() { cleanupUpstreamAndDownstream(); });
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ("injected request body", upstream_request_->body().toString());
+
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+  EXPECT_EQ("injected response body", response->body());
+}
+
+// A module gives a header-only request a 1 MiB body that it injects in 16 KiB chunks, starting
+// 300 ms after the headers, behind a 1 KiB buffer limit and an upstream that stops reading before
+// the first chunk, so each chunk takes the upstream request over its high watermark. A
+// `filter_config` of `enable_upstream_watermark` has its configuration enable the upstream
+// watermark hooks. Returns the response headers.
+Http::ResponseHeaderMapPtr
+DynamicModulesIntegrationTest::injectPacedBody(const std::string& filter_config) {
+  config_helper_.setBufferLimits(1024, 1024);
+  initializeFilter("paced_inject", filter_config);
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_, true);
+  auto response = std::move(encoder_decoder.second);
+  // Keep the decoder alive while closing a stalled stream after an assertion failure.
+  Cleanup cleanup([this]() { cleanupUpstreamAndDownstream(); });
+
+  EXPECT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  EXPECT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  upstream_request_->readDisable(true);
+  // The upstream backs up either way, so the configuration alone decides whether the module hears.
+  test_server_->waitForCounter("cluster.cluster_0.upstream_flow_control_backed_up_total",
+                               testing::Ge(1));
+  upstream_request_->readDisable(false);
+  EXPECT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  std::string expected_body;
+  for (size_t i = 0; i < 64; ++i) {
+    expected_body.append(16 * 1024, static_cast<char>('a' + i % 26));
+  }
+  EXPECT_EQ(expected_body.size(), upstream_request_->bodyLength());
+  EXPECT_TRUE(upstream_request_->body().toString() == expected_body);
+
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  EXPECT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  return Http::createHeaderMap<Http::ResponseHeaderMapImpl>(response->headers());
+}
+
+// The module stops injecting on the upstream high watermark, before the body ends, resumes after
+// the low watermark, and the upstream gets the whole body.
+TEST_P(DynamicModulesIntegrationTest, UpstreamWatermarkPacesInjectedRequestData) {
+  if (GetParam() != "rust" && GetParam() != "rust_static") {
+    GTEST_SKIP() << "only the Rust SDK exposes the upstream watermark hooks";
+  }
+  auto headers = injectPacedBody("enable_upstream_watermark");
+  EXPECT_EQ("true", headers->get(Http::LowerCaseString("x-upstream-watermark-enabled"))[0]
+                        ->value()
+                        .getStringView());
+  uint32_t high_calls = 0;
+  uint32_t low_calls = 0;
+  uint32_t injected_at_first_high = 0;
+  ASSERT_TRUE(absl::SimpleAtoi(
+      headers->get(Http::LowerCaseString("x-upstream-high-calls"))[0]->value().getStringView(),
+      &high_calls));
+  ASSERT_TRUE(absl::SimpleAtoi(
+      headers->get(Http::LowerCaseString("x-upstream-low-calls"))[0]->value().getStringView(),
+      &low_calls));
+  ASSERT_TRUE(absl::SimpleAtoi(
+      headers->get(Http::LowerCaseString("x-injected-at-first-high"))[0]->value().getStringView(),
+      &injected_at_first_high));
+  EXPECT_GE(high_calls, 1);
+  EXPECT_EQ(high_calls, low_calls);
+  EXPECT_LT(injected_at_first_high, 64);
+  // The module injected nothing between the first high and the first low watermark. One that
+  // does not pause keeps injecting in the same event, before any low watermark can arrive.
+  EXPECT_EQ(
+      headers->get(Http::LowerCaseString("x-injected-at-first-high"))[0]->value().getStringView(),
+      headers->get(Http::LowerCaseString("x-injected-at-first-low"))[0]->value().getStringView());
+}
+
+// A configuration that does not enable the hooks never hears from the upstream, which backs up all
+// the same, and its injection is as it was before the hooks existed.
+TEST_P(DynamicModulesIntegrationTest, UpstreamWatermarkHooksAreOffByDefault) {
+  if (GetParam() != "rust" && GetParam() != "rust_static") {
+    GTEST_SKIP() << "only the Rust SDK exposes the upstream watermark hooks";
+  }
+  auto headers = injectPacedBody("");
+  EXPECT_EQ("false", headers->get(Http::LowerCaseString("x-upstream-watermark-enabled"))[0]
+                         ->value()
+                         .getStringView());
+  EXPECT_EQ(
+      "0",
+      headers->get(Http::LowerCaseString("x-upstream-high-calls"))[0]->value().getStringView());
+  EXPECT_EQ(
+      "0", headers->get(Http::LowerCaseString("x-upstream-low-calls"))[0]->value().getStringView());
+  EXPECT_EQ(
+      "none",
+      headers->get(Http::LowerCaseString("x-injected-at-first-high"))[0]->value().getStringView());
+}
+
+// A module holds the request body with `StopIterationNoBuffer` and injects it upper-cased from a
+// scheduled event once the body ends, as a filter that transforms a body off its hooks does. Every
+// SDK's test module carries the filter, so this covers each SDK's inject call.
+TEST_P(DynamicModulesIntegrationTest, InjectHeldRequestBody) {
+  initializeFilter("inject_held_body");
+  codec_client_ = makeHttpConnection(makeClientConnection((lookupPort("http"))));
+
+  auto encoder_decoder = codec_client_->startRequest(default_request_headers_);
+  auto response = std::move(encoder_decoder.second);
+  // Keep the decoder alive while closing a stalled stream after an assertion failure.
+  Cleanup cleanup([this]() { cleanupUpstreamAndDownstream(); });
+  Buffer::OwnedImpl first_chunk("held ");
+  codec_client_->sendData(encoder_decoder.first, first_chunk, false);
+  Buffer::OwnedImpl last_chunk("body");
+  codec_client_->sendData(encoder_decoder.first, last_chunk, true);
+
+  ASSERT_TRUE(fake_upstreams_[0]->waitForHttpConnection(*dispatcher_, fake_upstream_connection_));
+  ASSERT_TRUE(fake_upstream_connection_->waitForNewStream(*dispatcher_, upstream_request_));
+  ASSERT_TRUE(upstream_request_->waitForEndStream(*dispatcher_));
+  EXPECT_EQ("HELD BODY", upstream_request_->body().toString());
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+
+  ASSERT_TRUE(response->waitForEndStream());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
 }
 
 // A module spawns a child span in on_request_headers, does off-thread work, and finishes the span

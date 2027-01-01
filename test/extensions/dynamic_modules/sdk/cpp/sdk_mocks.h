@@ -171,6 +171,8 @@ public:
   MOCK_METHOD(void, addCustomFlag, (std::string_view flag), (override));
   MOCK_METHOD(void, continueRequest, (), (override));
   MOCK_METHOD(void, continueResponse, (), (override));
+  MOCK_METHOD(bool, injectRequestData, (std::string_view data, bool end_stream), (override));
+  MOCK_METHOD(bool, injectResponseData, (std::string_view data, bool end_stream), (override));
   MOCK_METHOD(void, clearRouteCache, (), (override));
   MOCK_METHOD(void, refreshRouteCluster, (), (override));
   MOCK_METHOD(uint64_t, getBufferLimit, (), (override));

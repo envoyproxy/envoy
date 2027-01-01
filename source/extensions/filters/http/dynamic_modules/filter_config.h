@@ -67,6 +67,10 @@ using OnHttpFilterDownstreamAboveWriteBufferHighWatermark =
     decltype(&envoy_dynamic_module_on_http_filter_downstream_above_write_buffer_high_watermark);
 using OnHttpFilterDownstreamBelowWriteBufferLowWatermark =
     decltype(&envoy_dynamic_module_on_http_filter_downstream_below_write_buffer_low_watermark);
+using OnHttpFilterUpstreamAboveWriteBufferHighWatermark =
+    decltype(&envoy_dynamic_module_on_http_filter_upstream_above_write_buffer_high_watermark);
+using OnHttpFilterUpstreamBelowWriteBufferLowWatermark =
+    decltype(&envoy_dynamic_module_on_http_filter_upstream_below_write_buffer_low_watermark);
 using OnHttpFilterLocalReplyType = decltype(&envoy_dynamic_module_on_http_filter_local_reply);
 using OnHttpFilterConfigScheduled = decltype(&envoy_dynamic_module_on_http_filter_config_scheduled);
 using OnHttpFilterConfigHttpCalloutDoneType =
@@ -222,6 +226,13 @@ public:
       on_http_filter_downstream_above_write_buffer_high_watermark_ = nullptr;
   OnHttpFilterDownstreamBelowWriteBufferLowWatermark
       on_http_filter_downstream_below_write_buffer_low_watermark_ = nullptr;
+  // Optional. Both are set only when the configuration enabled them with
+  // envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark, and both are
+  // nullptr otherwise, in which case the filter does not subscribe to upstream watermarks.
+  OnHttpFilterUpstreamAboveWriteBufferHighWatermark
+      on_http_filter_upstream_above_write_buffer_high_watermark_ = nullptr;
+  OnHttpFilterUpstreamBelowWriteBufferLowWatermark
+      on_http_filter_upstream_below_write_buffer_low_watermark_ = nullptr;
   OnHttpFilterLocalReplyType on_http_filter_local_reply_ = nullptr;
   OnHttpFilterConfigScheduled on_http_filter_config_scheduled_ = nullptr;
   OnHttpFilterConfigHttpCalloutDoneType on_http_filter_config_http_callout_done_ = nullptr;
@@ -271,6 +282,14 @@ public:
   // ``envoy_dynamic_module_type_http_filter_skippable_hook`` bits. Written only before
   // ``hook_disabling_frozen_`` is set, and then read once by the factory.
   uint64_t disabled_hooks_ = 0;
+
+  // Whether the module exports both upstream watermark hooks, set by the factory before
+  // ``envoy_dynamic_module_on_http_filter_config_new`` runs.
+  bool upstream_watermark_hooks_exported_ = false;
+
+  // Whether ``enableUpstreamWatermark`` enabled the upstream watermark hooks. Written only before
+  // ``hook_disabling_frozen_`` is set, and then read once by the factory.
+  bool upstream_watermark_enabled_ = false;
 
   // Set by the factory once ``envoy_dynamic_module_on_http_filter_config_new`` has returned a
   // configuration, after which ``setRejectionMessage`` refuses to record a message. Uses the same
@@ -350,6 +369,18 @@ public:
    * configuration was created or when the set holds a bit this Envoy does not define.
    */
   bool disableHooks(uint64_t hooks);
+
+  /**
+   * Has the factory set the upstream watermark hooks for every filter of this configuration. See
+   * envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark.
+   *
+   * This is only callable during ``envoy_dynamic_module_on_http_filter_config_new``, since the
+   * factory reads it once that hook returns, before any worker can create a filter.
+   *
+   * @return true if the hooks are enabled, false when called after the configuration was created
+   * or when the module does not export both hooks.
+   */
+  bool enableUpstreamWatermark();
 
   /**
    * Records the message that the factory appends to its error if the module refuses this

@@ -866,6 +866,14 @@ impl<EHF: EnvoyHttpFilter> HttpFilter<EHF> for ProbeHttpFilter {
     probe_hit("on_downstream_above_write_buffer_high_watermark");
   }
 
+  fn on_upstream_above_write_buffer_high_watermark(&self, _envoy_filter: &mut EHF) {
+    probe_hit("on_upstream_above_write_buffer_high_watermark");
+  }
+
+  fn on_upstream_below_write_buffer_low_watermark(&self, _envoy_filter: &mut EHF) {
+    probe_hit("on_upstream_below_write_buffer_low_watermark");
+  }
+
   fn on_local_reply(
     &self,
     _envoy_filter: &mut EHF,
@@ -1141,6 +1149,45 @@ fn test_http_notification_panic_only_logs() {
   );
   assert!(send_response_calls().is_empty());
   assert_eq!(reset_stream_calls(), 0);
+}
+
+#[test]
+// The upstream watermark exports reach the filter's hooks, and a panic in either only logs, as for
+// the downstream ones.
+fn test_http_upstream_watermark_hooks_reach_the_filter() {
+  for panic_on in [
+    "",
+    "on_upstream_above_write_buffer_high_watermark",
+    "on_upstream_below_write_buffer_low_watermark",
+  ] {
+    let filter = new_probe_filter(panic_on);
+    unsafe {
+      envoy_dynamic_module_on_http_filter_upstream_above_write_buffer_high_watermark(
+        std::ptr::null_mut(),
+        filter,
+      );
+      envoy_dynamic_module_on_http_filter_upstream_below_write_buffer_low_watermark(
+        std::ptr::null_mut(),
+        filter,
+      );
+      assert_eq!(
+        envoy_dynamic_module_on_http_filter_request_headers(std::ptr::null_mut(), filter, false),
+        abi::envoy_dynamic_module_type_on_http_filter_request_headers_status::Continue
+      );
+      envoy_dynamic_module_on_http_filter_destroy(filter);
+    }
+    assert_eq!(
+      probe_log(),
+      vec![
+        "on_upstream_above_write_buffer_high_watermark",
+        "on_upstream_below_write_buffer_low_watermark",
+        "on_request_headers"
+      ],
+      "panic in {panic_on:?}"
+    );
+    assert!(send_response_calls().is_empty());
+    assert_eq!(reset_stream_calls(), 0);
+  }
 }
 
 #[test]
@@ -8257,6 +8304,50 @@ fn test_http_filter_state_fields() {
   assert_eq!(filter.get_filter_state_field_int(b"other", b"delta"), None);
 }
 
+// What the inject FFI stubs below last received, as the data and the end of stream flag.
+static INJECTED_REQUEST_DATA: std::sync::Mutex<Option<(String, bool)>> =
+  std::sync::Mutex::new(None);
+static INJECTED_RESPONSE_DATA: std::sync::Mutex<Option<(String, bool)>> =
+  std::sync::Mutex::new(None);
+
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_inject_request_data(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
+  data: abi::envoy_dynamic_module_type_module_buffer,
+  end_stream: bool,
+) -> bool {
+  *INJECTED_REQUEST_DATA.lock().unwrap() = Some((module_buffer_to_string(data), end_stream));
+  true
+}
+
+// Drops every call, as Envoy does from inside the filter chain, so the test sees false come back.
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_inject_response_data(
+  _filter_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
+  data: abi::envoy_dynamic_module_type_module_buffer,
+  end_stream: bool,
+) -> bool {
+  *INJECTED_RESPONSE_DATA.lock().unwrap() = Some((module_buffer_to_string(data), end_stream));
+  false
+}
+
+#[test]
+fn test_http_inject_data() {
+  let mut filter = http::EnvoyHttpFilterImpl {
+    raw_ptr: std::ptr::null_mut(),
+  };
+  assert!(filter.inject_request_data(b"request", true));
+  assert_eq!(
+    *INJECTED_REQUEST_DATA.lock().unwrap(),
+    Some(("request".to_string(), true))
+  );
+  assert!(!filter.inject_response_data(b"response", false));
+  assert_eq!(
+    *INJECTED_RESPONSE_DATA.lock().unwrap(),
+    Some(("response".to_string(), false))
+  );
+}
+
 // Single-slot store backing the has_filter_state FFI stub below.
 static HAS_FILTER_STATE_RESULT: std::sync::atomic::AtomicBool =
   std::sync::atomic::AtomicBool::new(false);
@@ -9415,7 +9506,7 @@ fn test_catch_unwind_http_scheduled_after_poison_is_skipped() {
   );
 }
 
-// A panic in a callout stream end hook or a downstream watermark hook schedules a stream reset,
+// A panic in a callout stream end hook or a watermark hook schedules a stream reset,
 // since those hooks can run inside the stream's own teardown or write, so the stream fails closed
 // even when no later hook runs to fail it. The scheduled event resets the stream once.
 #[test]
@@ -9439,10 +9530,16 @@ fn test_catch_unwind_http_event_hook_panic_schedules_the_reset() {
     fn on_downstream_below_write_buffer_low_watermark(&self, _envoy_filter: &mut EHF) {
       panic!("intentional panic in on_downstream_below_write_buffer_low_watermark");
     }
+    fn on_upstream_above_write_buffer_high_watermark(&self, _envoy_filter: &mut EHF) {
+      panic!("intentional panic in on_upstream_above_write_buffer_high_watermark");
+    }
+    fn on_upstream_below_write_buffer_low_watermark(&self, _envoy_filter: &mut EHF) {
+      panic!("intentional panic in on_upstream_below_write_buffer_low_watermark");
+    }
   }
 
   type Hook = fn(&CatchUnwind<PanicFilter>, &mut MockEnvoyHttpFilter);
-  let hooks: [Hook; 4] = [
+  let hooks: [Hook; 6] = [
     |w, e| HttpFilter::on_http_stream_complete(w, e, 1),
     |w, e| {
       HttpFilter::on_http_stream_reset(
@@ -9454,6 +9551,8 @@ fn test_catch_unwind_http_event_hook_panic_schedules_the_reset() {
     },
     |w, e| HttpFilter::on_downstream_above_write_buffer_high_watermark(w, e),
     |w, e| HttpFilter::on_downstream_below_write_buffer_low_watermark(w, e),
+    |w, e| HttpFilter::on_upstream_above_write_buffer_high_watermark(w, e),
+    |w, e| HttpFilter::on_upstream_below_write_buffer_low_watermark(w, e),
   ];
   for hook in hooks {
     let wrapper = CatchUnwind::new(PanicFilter);
@@ -19651,6 +19750,41 @@ fn test_http_filter_config_disable_hooks() {
   assert_eq!(
     *HTTP_FILTER_CONFIG_DISABLE_HOOKS_CALLS.lock().unwrap(),
     vec![(0x5eed, 0x3f), (0x5eed, u64::MAX)]
+  );
+}
+
+// The configurations the HTTP filter config enable upstream watermark stub received.
+static HTTP_FILTER_CONFIG_ENABLE_UPSTREAM_WATERMARK_CALLS: std::sync::Mutex<Vec<usize>> =
+  std::sync::Mutex::new(Vec::new());
+
+// Accepts every configuration but one, so the test sees both results pass through.
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark(
+  filter_config_envoy_ptr: abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+) -> bool {
+  HTTP_FILTER_CONFIG_ENABLE_UPSTREAM_WATERMARK_CALLS
+    .lock()
+    .unwrap()
+    .push(filter_config_envoy_ptr as usize);
+  filter_config_envoy_ptr as usize != 0xbad
+}
+
+// The SDK passes the configuration and the result through as they are.
+#[test]
+fn test_http_filter_config_enable_upstream_watermark() {
+  let mut accepted = EnvoyHttpFilterConfigImpl {
+    raw_ptr: 0x5eed as abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+  };
+  let mut refused = EnvoyHttpFilterConfigImpl {
+    raw_ptr: 0xbad as abi::envoy_dynamic_module_type_http_filter_config_envoy_ptr,
+  };
+  assert!(accepted.enable_upstream_watermark());
+  assert!(!refused.enable_upstream_watermark());
+  assert_eq!(
+    *HTTP_FILTER_CONFIG_ENABLE_UPSTREAM_WATERMARK_CALLS
+      .lock()
+      .unwrap(),
+    vec![0x5eed, 0xbad]
   );
 }
 

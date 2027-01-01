@@ -101,6 +101,8 @@ envoy_extension_cc_dyn_module_test(
     data = [
         "//test/extensions/dynamic_modules/test_data/c:http_disabled_hooks",
         "//test/extensions/dynamic_modules/test_data/c:http_per_route_config_destroy_callback",
+        "//test/extensions/dynamic_modules/test_data/c:http_upstream_watermark",
+        "//test/extensions/dynamic_modules/test_data/c:http_upstream_watermark_high_only",
         "//test/extensions/dynamic_modules/test_data/c:no_op",
         "//test/extensions/dynamic_modules/test_data/c:no_op_no_optional_abi",
         "//test/extensions/dynamic_modules/test_data/go:http",

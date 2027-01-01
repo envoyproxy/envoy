@@ -1394,6 +1394,34 @@ func (mr *MockHttpFilterHandleMockRecorder) IncrementGaugeValue(id, value any, t
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IncrementGaugeValue", reflect.TypeOf((*MockHttpFilterHandle)(nil).IncrementGaugeValue), varargs...)
 }
 
+// InjectRequestData mocks base method.
+func (m *MockHttpFilterHandle) InjectRequestData(data []byte, endOfStream bool) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "InjectRequestData", data, endOfStream)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// InjectRequestData indicates an expected call of InjectRequestData.
+func (mr *MockHttpFilterHandleMockRecorder) InjectRequestData(data, endOfStream any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InjectRequestData", reflect.TypeOf((*MockHttpFilterHandle)(nil).InjectRequestData), data, endOfStream)
+}
+
+// InjectResponseData mocks base method.
+func (m *MockHttpFilterHandle) InjectResponseData(data []byte, endOfStream bool) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "InjectResponseData", data, endOfStream)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// InjectResponseData indicates an expected call of InjectResponseData.
+func (mr *MockHttpFilterHandleMockRecorder) InjectResponseData(data, endOfStream any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InjectResponseData", reflect.TypeOf((*MockHttpFilterHandle)(nil).InjectResponseData), data, endOfStream)
+}
+
 // IsLogLevelEnabled mocks base method.
 func (m *MockHttpFilterHandle) IsLogLevelEnabled(level shared.LogLevel) bool {
 	m.ctrl.T.Helper()

@@ -336,8 +336,8 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   /// case the filter learns that the stream ended only when it is dropped.
   ///
   /// The stream is already complete, so Envoy drops a call to send a response, reset or recreate
-  /// the stream, send an immediate go away, continue the filter chain or append to a buffered body
-  /// made from here on.
+  /// the stream, send an immediate go away, continue the filter chain, append to a buffered body or
+  /// inject body data made from here on.
   fn on_stream_complete(&self, _envoy_filter: &mut EHF) {}
 
   /// This is called when the HTTP callout is done. Envoy reports a failure of a callout in flight
@@ -443,6 +443,29 @@ pub trait HttpFilter<EHF: EnvoyHttpFilter> {
   ///
   /// * `envoy_filter` can be used to interact with the underlying Envoy filter object.
   fn on_downstream_below_write_buffer_low_watermark(&self, _envoy_filter: &mut EHF) {}
+
+  /// This is called when the upstream request path goes over its high watermark, only for the
+  /// filters of a configuration that called
+  /// [`EnvoyHttpFilterConfig::enable_upstream_watermark`]. A filter that injects request data with
+  /// [`EnvoyHttpFilter::inject_request_data`] stops injecting until
+  /// [`HttpFilter::on_upstream_below_write_buffer_low_watermark`] has been called as many times as
+  /// this. Envoy calls it once for each high watermark already outstanding when the filter is
+  /// created, and it can run inside the filter's own [`EnvoyHttpFilter::inject_request_data`] call,
+  /// so a filter checks for it after each injection. Envoy drops an injection from inside this
+  /// hook, and a filter that ends the stream in response does so from a scheduled event.
+  ///
+  /// * `envoy_filter` can be used to interact with the underlying Envoy filter object.
+  fn on_upstream_above_write_buffer_high_watermark(&self, _envoy_filter: &mut EHF) {}
+
+  /// This is called when the upstream request path goes from over its high watermark to under its
+  /// low watermark, only for the filters of a configuration that called
+  /// [`EnvoyHttpFilterConfig::enable_upstream_watermark`]. Envoy drops an injection from inside
+  /// this hook, so a filter resumes its injection from a scheduled event. A panic in either
+  /// upstream watermark hook only logs, as in the downstream ones, so a filter that must not stay
+  /// paused wraps itself in [`crate::CatchUnwind`], which resets the stream after such a panic.
+  ///
+  /// * `envoy_filter` can be used to interact with the underlying Envoy filter object.
+  fn on_upstream_below_write_buffer_low_watermark(&self, _envoy_filter: &mut EHF) {}
 
   /// This is called when a local reply (error response) is being sent to the downstream.
   ///
@@ -643,6 +666,17 @@ pub trait EnvoyHttpFilterConfig {
   /// module does not define, and `true` otherwise, including for `0`. Envoy also reports a call off
   /// that thread as a bug. A module that calls this needs an Envoy that defines the callback.
   fn disable_hooks(&mut self, hooks: u64) -> bool;
+
+  /// Has Envoy call [`HttpFilter::on_upstream_above_write_buffer_high_watermark`] and
+  /// [`HttpFilter::on_upstream_below_write_buffer_low_watermark`] for every [`HttpFilter`] this
+  /// configuration creates, so a filter that injects request data can stop while the upstream is
+  /// backed up. Envoy calls neither for a configuration that does not call this.
+  ///
+  /// This can only be called while the filter config is being created, i.e. from
+  /// [`HttpFilterConfig`]'s constructor, and only on that thread. Returns `false` and enables
+  /// nothing when called at any other time, and `true` otherwise. Envoy also reports a call off
+  /// that thread as a bug. A module that calls this needs an Envoy that defines the callback.
+  fn enable_upstream_watermark(&mut self) -> bool;
 
   /// Sets the rejection message of this configuration. If [`HttpFilterConfig`]'s constructor then
   /// returns `None`, Envoy includes the message in the error with which it rejects the
@@ -960,6 +994,12 @@ impl EnvoyHttpFilterConfig for EnvoyHttpFilterConfigImpl {
     // than the bits this SDK defines.
     unsafe {
       abi::envoy_dynamic_module_callback_http_filter_config_disable_hooks(self.raw_ptr, hooks)
+    }
+  }
+
+  fn enable_upstream_watermark(&mut self) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark(self.raw_ptr)
     }
   }
 
@@ -2194,6 +2234,37 @@ pub trait EnvoyHttpFilter {
   /// This is exactly the same as [`EnvoyHttpFilter::continue_decoding`], but it is
   /// used to continue the encoding of the HTTP response.
   fn continue_encoding(&mut self);
+
+  /// Send the given data to the filters after this one as request body, without Envoy's
+  /// buffering. `end_stream` is true for the data that ends the request.
+  ///
+  /// This ends a request whose [`HttpFilter::on_request_headers`] returned
+  /// `ContinueAndDontEndStream`, or passes on body data that [`HttpFilter::on_request_body`] held
+  /// by returning `StopIterationNoBuffer`. Trailers cannot follow injected data, so a filter that
+  /// injects the end of the request stops any body or trailers the request still carries.
+  ///
+  /// Call it from outside the filter chain, such as from [`HttpFilter::on_scheduled`] or
+  /// [`HttpFilter::on_http_callout_done`]. Envoy drops a call from inside a request or response
+  /// headers, body, trailers or watermark hook of this filter, a call before the request headers
+  /// reached this filter, a call after the end of the request passed this filter, a call that ends
+  /// the request before this filter held its end through `ContinueAndDontEndStream` or a held last
+  /// chunk, a call after this filter sent a local reply or its own response, and a call from
+  /// [`HttpFilter::on_local_reply`] or from or after [`HttpFilter::on_stream_complete`].
+  ///
+  /// A filter whose trailers hook held the trailers may inject data without the end ahead of them,
+  /// then continue the request. Envoy does not slow injected request data down when the upstream
+  /// backs up, so a filter bounds the request data it holds and injects. While the runtime guard
+  /// `filter_manager_per_filter_buffer` is off, a later filter that stopped the request headers and
+  /// resumes first sends the request on without the data, so a filter that injects runs after any
+  /// filter that stops the request headers.
+  ///
+  /// Returns false when Envoy dropped the call.
+  fn inject_request_data(&mut self, data: &[u8], end_stream: bool) -> bool;
+
+  /// This is exactly the same as [`EnvoyHttpFilter::inject_request_data`], but it is used to
+  /// send response body data to the filters after this one. A filter that sends its own response
+  /// uses [`EnvoyHttpFilter::send_response_data`] instead.
+  fn inject_response_data(&mut self, data: &[u8], end_stream: bool) -> bool;
 
   /// Create a new implementation of the [`EnvoyHttpFilterScheduler`] trait.
   ///
@@ -4391,6 +4462,26 @@ impl EnvoyHttpFilter for EnvoyHttpFilterImpl {
     }
   }
 
+  fn inject_request_data(&mut self, data: &[u8], end_stream: bool) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_inject_request_data(
+        self.raw_ptr,
+        bytes_to_module_buffer(data),
+        end_stream,
+      )
+    }
+  }
+
+  fn inject_response_data(&mut self, data: &[u8], end_stream: bool) -> bool {
+    unsafe {
+      abi::envoy_dynamic_module_callback_http_inject_response_data(
+        self.raw_ptr,
+        bytes_to_module_buffer(data),
+        end_stream,
+      )
+    }
+  }
+
   fn new_scheduler(&self) -> impl EnvoyHttpFilterScheduler + 'static {
     unsafe {
       let scheduler_ptr =
@@ -5740,6 +5831,51 @@ pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_downstream_below_wr
     |filter| {
       filter
         .on_downstream_below_write_buffer_low_watermark(&mut EnvoyHttpFilterImpl::new(envoy_ptr));
+    },
+  );
+}
+
+/// # Safety
+///
+/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+/// by the Envoy dynamic module ABI.
+#[export_name = crate::__export_name!(
+  "envoy_dynamic_module_on_http_filter_upstream_above_write_buffer_high_watermark"
+)]
+pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_upstream_above_write_buffer_high_watermark(
+  envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
+  filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
+) {
+  let _ = with_in_module_filter(
+    "envoy_dynamic_module_on_http_filter_upstream_above_write_buffer_high_watermark",
+    envoy_ptr,
+    filter_ptr,
+    PanicAction::LogOnly,
+    |filter| {
+      filter
+        .on_upstream_above_write_buffer_high_watermark(&mut EnvoyHttpFilterImpl::new(envoy_ptr));
+    },
+  );
+}
+
+/// # Safety
+///
+/// This is an FFI function called by Envoy. All pointer arguments must be valid as guaranteed
+/// by the Envoy dynamic module ABI.
+#[export_name = crate::__export_name!(
+  "envoy_dynamic_module_on_http_filter_upstream_below_write_buffer_low_watermark"
+)]
+pub unsafe extern "C" fn envoy_dynamic_module_on_http_filter_upstream_below_write_buffer_low_watermark(
+  envoy_ptr: abi::envoy_dynamic_module_type_http_filter_envoy_ptr,
+  filter_ptr: abi::envoy_dynamic_module_type_http_filter_module_ptr,
+) {
+  let _ = with_in_module_filter(
+    "envoy_dynamic_module_on_http_filter_upstream_below_write_buffer_low_watermark",
+    envoy_ptr,
+    filter_ptr,
+    PanicAction::LogOnly,
+    |filter| {
+      filter.on_upstream_below_write_buffer_low_watermark(&mut EnvoyHttpFilterImpl::new(envoy_ptr));
     },
   );
 }

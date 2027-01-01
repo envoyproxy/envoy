@@ -92,6 +92,14 @@ test_program(name = "no_http_filter_response_trailers")
 
 test_program(name = "http_disabled_hooks")
 
+test_program(name = "http_upstream_watermark")
+
+test_program(
+    name = "http_upstream_watermark_high_only",
+    src = "http_upstream_watermark.c",
+    copts = ["-DUPSTREAM_WATERMARK_HIGH_ONLY"],
+)
+
 test_program(name = "program_global")
 
 test_program(name = "program_child")

@@ -2324,6 +2324,8 @@ WEAK_STUB(HttpFilterConfigGetLoadShedPoint,
                                                                                {nullptr, 0}))
 WEAK_STUB(HttpFilterConfigDisableHooks,
           envoy_dynamic_module_callback_http_filter_config_disable_hooks(nullptr, 0))
+WEAK_STUB(HttpFilterConfigEnableUpstreamWatermark,
+          envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark(nullptr))
 WEAK_STUB(HttpFilterConfigSetRejectionMessage,
           envoy_dynamic_module_callback_http_filter_config_set_rejection_message(nullptr,
                                                                                  {nullptr, 0}))
@@ -2374,6 +2376,10 @@ WEAK_STUB(HttpReceivedBufferedRequestBody,
           envoy_dynamic_module_callback_http_received_buffered_request_body(nullptr))
 WEAK_STUB(HttpReceivedBufferedResponseBody,
           envoy_dynamic_module_callback_http_received_buffered_response_body(nullptr))
+WEAK_STUB(HttpInjectRequestData,
+          envoy_dynamic_module_callback_http_inject_request_data(nullptr, {nullptr, 0}, false))
+WEAK_STUB(HttpInjectResponseData,
+          envoy_dynamic_module_callback_http_inject_response_data(nullptr, {nullptr, 0}, false))
 WEAK_STUB(HttpSetDynamicMetadataNumber,
           envoy_dynamic_module_callback_http_set_dynamic_metadata_number(nullptr, {nullptr, 0},
                                                                          {nullptr, 0}, 0))

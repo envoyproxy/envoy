@@ -5,6 +5,7 @@
 
 #include "envoy/event/dispatcher.h"
 
+#include "source/common/buffer/buffer_impl.h"
 #include "source/common/event/deferred_task.h"
 
 #include "absl/container/inlined_vector.h"
@@ -48,8 +49,19 @@ void DynamicModuleHttpFilter::maybeRegisterDownstreamWatermarkCallbacks() {
       in_module_filter_ == nullptr) {
     return;
   }
-  decoder_callbacks_->addDownstreamWatermarkCallbacks(*this);
+  // Each add replays an outstanding high watermark into the module, which can end the stream from
+  // the hook and so destroy this filter inside the add. Each flag is set before its add, so the
+  // destroy removes what the add registered, and the destroy clears decoder_callbacks_.
   downstream_watermark_callbacks_registered_ = true;
+  decoder_callbacks_->addDownstreamWatermarkCallbacks(*this);
+  if (decoder_callbacks_ == nullptr || destroyed_) {
+    return;
+  }
+  // Both upstream hooks are set together, and only for a configuration that enabled them.
+  if (config_->on_http_filter_upstream_above_write_buffer_high_watermark_ != nullptr) {
+    upstream_watermark_callbacks_registered_ = true;
+    decoder_callbacks_->addUpstreamWatermarkCallbacks(upstream_watermark_callbacks_);
+  }
 }
 
 bool DynamicModuleHttpFilter::streamControlBlocked(absl::string_view operation) {
@@ -90,6 +102,10 @@ void DynamicModuleHttpFilter::onDestroy() {
     decoder_callbacks_->removeDownstreamWatermarkCallbacks(*this);
     downstream_watermark_callbacks_registered_ = false;
   }
+  if (decoder_callbacks_ != nullptr && upstream_watermark_callbacks_registered_) {
+    decoder_callbacks_->removeUpstreamWatermarkCallbacks(upstream_watermark_callbacks_);
+    upstream_watermark_callbacks_registered_ = false;
+  }
   destroy(worker_dispatcher);
 };
 
@@ -127,6 +143,7 @@ void DynamicModuleHttpFilter::destroy(OptRef<Event::Dispatcher> dispatcher) {
   decoder_callbacks_ = nullptr;
   encoder_callbacks_ = nullptr;
   downstream_watermark_callbacks_registered_ = false;
+  upstream_watermark_callbacks_registered_ = false;
 
   if (in_module_filter == nullptr) {
     return;
@@ -148,6 +165,9 @@ void DynamicModuleHttpFilter::destroy(OptRef<Event::Dispatcher> dispatcher) {
 }
 
 FilterHeadersStatus DynamicModuleHttpFilter::decodeHeaders(RequestHeaderMap&, bool end_of_stream) {
+  request_headers_received_ = true;
+  request_end_passed_ |= end_of_stream;
+  FilterChainCallbackScope filter_chain_scope(*this);
   HookScope hook_scope(*this);
   if (in_module_filter_ == nullptr) {
     // The module failed to create the filter, so fail the request closed instead of calling a null
@@ -158,6 +178,13 @@ FilterHeadersStatus DynamicModuleHttpFilter::decodeHeaders(RequestHeaderMap&, bo
   }
   const envoy_dynamic_module_type_on_http_filter_request_headers_status status =
       config_->on_http_filter_request_headers_(thisAsVoidPtr(), in_module_filter_, end_of_stream);
+  if (end_of_stream &&
+      status ==
+          envoy_dynamic_module_type_on_http_filter_request_headers_status_ContinueAndDontEndStream) {
+    // The module ends the request itself, by injecting data.
+    request_end_passed_ = false;
+    request_end_held_ = true;
+  }
   decode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_request_headers_status_Continue ||
       status ==
@@ -166,6 +193,11 @@ FilterHeadersStatus DynamicModuleHttpFilter::decodeHeaders(RequestHeaderMap&, bo
 };
 
 FilterDataStatus DynamicModuleHttpFilter::decodeData(Buffer::Instance& chunk, bool end_of_stream) {
+  // Only the body hook that the end reaches first may hold it for the module, since an end chunk
+  // after the module's own injection ended the request is past the end already.
+  const bool end_already_passed = request_end_passed_;
+  request_end_passed_ |= end_of_stream;
+  FilterChainCallbackScope filter_chain_scope(*this);
   if (in_module_filter_ == nullptr) {
     return FilterDataStatus::StopIterationNoBuffer;
   }
@@ -180,12 +212,23 @@ FilterDataStatus DynamicModuleHttpFilter::decodeData(Buffer::Instance& chunk, bo
   const envoy_dynamic_module_type_on_http_filter_request_body_status status =
       on_request_body(thisAsVoidPtr(), in_module_filter_, end_of_stream);
   current_request_body_ = nullptr;
+  if (end_of_stream && !end_already_passed &&
+      status ==
+          envoy_dynamic_module_type_on_http_filter_request_body_status_StopIterationNoBuffer) {
+    // The module holds the end of the request, and ends it by injecting data.
+    request_end_passed_ = false;
+    request_end_held_ = true;
+  }
   decode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_request_body_status_Continue;
   return static_cast<FilterDataStatus>(status);
 };
 
 FilterTrailersStatus DynamicModuleHttpFilter::decodeTrailers(RequestTrailerMap&) {
+  // As for a held end chunk, only trailers that the end reaches first may be held for the module.
+  const bool end_already_passed = request_end_passed_;
+  request_end_passed_ = true;
+  FilterChainCallbackScope filter_chain_scope(*this);
   if (in_module_filter_ == nullptr) {
     return FilterTrailersStatus::StopIteration;
   }
@@ -198,6 +241,13 @@ FilterTrailersStatus DynamicModuleHttpFilter::decodeTrailers(RequestTrailerMap&)
   HookScope hook_scope(*this);
   const envoy_dynamic_module_type_on_http_filter_request_trailers_status status =
       on_request_trailers(thisAsVoidPtr(), in_module_filter_);
+  if (!end_already_passed &&
+      status == envoy_dynamic_module_type_on_http_filter_request_trailers_status_StopIteration) {
+    // The trailers wait here, so the end of the request has not passed this filter yet, and the
+    // module may still inject data ahead of them.
+    request_end_passed_ = false;
+    request_trailers_held_ = true;
+  }
   decode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_request_trailers_status_Continue;
   return static_cast<FilterTrailersStatus>(status);
@@ -214,6 +264,9 @@ Filter1xxHeadersStatus DynamicModuleHttpFilter::encode1xxHeaders(ResponseHeaderM
 }
 
 FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, bool end_of_stream) {
+  response_headers_received_ = true;
+  response_end_passed_ |= end_of_stream;
+  FilterChainCallbackScope filter_chain_scope(*this);
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
     return FilterHeadersStatus::Continue;
   }
@@ -226,6 +279,12 @@ FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, b
   HookScope hook_scope(*this);
   const envoy_dynamic_module_type_on_http_filter_response_headers_status status =
       on_response_headers(thisAsVoidPtr(), in_module_filter_, end_of_stream);
+  if (end_of_stream &&
+      status ==
+          envoy_dynamic_module_type_on_http_filter_response_headers_status_ContinueAndDontEndStream) {
+    response_end_passed_ = false;
+    response_end_held_ = true;
+  }
   encode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_response_headers_status_Continue ||
       status ==
@@ -234,6 +293,10 @@ FilterHeadersStatus DynamicModuleHttpFilter::encodeHeaders(ResponseHeaderMap&, b
 };
 
 FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bool end_of_stream) {
+  // As in decodeData().
+  const bool end_already_passed = response_end_passed_;
+  response_end_passed_ |= end_of_stream;
+  FilterChainCallbackScope filter_chain_scope(*this);
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
     // A data Continue resumes a filter that stopped on headers, so the direction is continued.
     encode_in_continue_ = true;
@@ -250,12 +313,22 @@ FilterDataStatus DynamicModuleHttpFilter::encodeData(Buffer::Instance& chunk, bo
   const envoy_dynamic_module_type_on_http_filter_response_body_status status =
       on_response_body(thisAsVoidPtr(), in_module_filter_, end_of_stream);
   current_response_body_ = nullptr;
+  if (end_of_stream && !end_already_passed &&
+      status ==
+          envoy_dynamic_module_type_on_http_filter_response_body_status_StopIterationNoBuffer) {
+    response_end_passed_ = false;
+    response_end_held_ = true;
+  }
   encode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_response_body_status_Continue;
   return static_cast<FilterDataStatus>(status);
 };
 
 FilterTrailersStatus DynamicModuleHttpFilter::encodeTrailers(ResponseTrailerMap&) {
+  // As for a held end chunk, only trailers that the end reaches first may be held for the module.
+  const bool end_already_passed = response_end_passed_;
+  response_end_passed_ = true;
+  FilterChainCallbackScope filter_chain_scope(*this);
   if (sent_local_reply_ || in_module_filter_ == nullptr) { // See the comment on the flag.
     // As in encodeData(), a trailers Continue resumes the filter.
     encode_in_continue_ = true;
@@ -270,6 +343,13 @@ FilterTrailersStatus DynamicModuleHttpFilter::encodeTrailers(ResponseTrailerMap&
   HookScope hook_scope(*this);
   const envoy_dynamic_module_type_on_http_filter_response_trailers_status status =
       on_response_trailers(thisAsVoidPtr(), in_module_filter_);
+  if (!end_already_passed &&
+      status == envoy_dynamic_module_type_on_http_filter_response_trailers_status_StopIteration) {
+    // The trailers wait here, so the end of the response has not passed this filter yet, and the
+    // module may still inject data ahead of them.
+    response_end_passed_ = false;
+    response_trailers_held_ = true;
+  }
   encode_in_continue_ =
       status == envoy_dynamic_module_type_on_http_filter_response_trailers_status_Continue;
   return static_cast<FilterTrailersStatus>(status);
@@ -461,6 +541,11 @@ void DynamicModuleHttpFilter::continueDecoding() {
   // Set before the call, since the filter manager can replay the buffered body and trailers into
   // this filter before it returns, and a hook that stops again has to keep its stop.
   decode_in_continue_ = true;
+  if (request_trailers_held_) {
+    // The continue sends the held trailers on, and with them the end of the request.
+    request_trailers_held_ = false;
+    request_end_passed_ = true;
+  }
   decoder_callbacks_->continueDecoding();
 }
 
@@ -477,11 +562,67 @@ void DynamicModuleHttpFilter::continueEncoding() {
   }
   // Set before the call for the same reason as in continueDecoding().
   encode_in_continue_ = true;
+  if (response_trailers_held_) {
+    response_trailers_held_ = false;
+    response_end_passed_ = true;
+  }
   encoder_callbacks_->continueEncoding();
+}
+
+bool DynamicModuleHttpFilter::injectBlocked(absl::string_view operation,
+                                            Http::StreamFilterCallbacks& callbacks,
+                                            bool headers_received, bool end_passed,
+                                            bool ends_without_the_end) {
+  if (streamControlBlocked(operation)) {
+    return true;
+  }
+  absl::string_view reason;
+  if (sent_local_reply_) {
+    reason = "the filter sent its own response";
+  } else if (!headers_received) {
+    reason = "the headers have not reached the filter";
+  } else if (filter_chain_callback_depth_ > 0) {
+    reason = "the filter chain is iterating";
+  } else if (end_passed) {
+    reason = "the end of the stream already passed the filter";
+  } else if (ends_without_the_end) {
+    reason = "the end of the stream has not reached the filter";
+  } else {
+    return false;
+  }
+  ENVOY_STREAM_LOG(debug, "dynamic module {} dropped, since {}, filter_name={}", callbacks,
+                   operation, reason, getFilterConfig().filterName());
+  return true;
+}
+
+bool DynamicModuleHttpFilter::injectRequestData(absl::string_view data, bool end_stream) {
+  if (decoder_callbacks_ == nullptr ||
+      injectBlocked("inject_request_data", *decoder_callbacks_, request_headers_received_,
+                    request_end_passed_, end_stream && !request_end_held_)) {
+    return false;
+  }
+  request_end_passed_ = end_stream;
+  // Copied only once the injection is allowed, so a dropped call costs no copy of the body.
+  Buffer::OwnedImpl buffer(data);
+  decoder_callbacks_->injectDecodedDataToFilterChain(buffer, end_stream);
+  return true;
+}
+
+bool DynamicModuleHttpFilter::injectResponseData(absl::string_view data, bool end_stream) {
+  if (encoder_callbacks_ == nullptr ||
+      injectBlocked("inject_response_data", *encoder_callbacks_, response_headers_received_,
+                    response_end_passed_, end_stream && !response_end_held_)) {
+    return false;
+  }
+  response_end_passed_ = end_stream;
+  Buffer::OwnedImpl buffer(data);
+  encoder_callbacks_->injectEncodedDataToFilterChain(buffer, end_stream);
+  return true;
 }
 
 void DynamicModuleHttpFilter::onAboveWriteBufferHighWatermark() {
   ASSERT(in_module_filter_ != nullptr);
+  FilterChainCallbackScope filter_chain_scope(*this);
   HookScope hook_scope(*this);
   config_->on_http_filter_downstream_above_write_buffer_high_watermark_(thisAsVoidPtr(),
                                                                         in_module_filter_);
@@ -489,9 +630,32 @@ void DynamicModuleHttpFilter::onAboveWriteBufferHighWatermark() {
 
 void DynamicModuleHttpFilter::onBelowWriteBufferLowWatermark() {
   ASSERT(in_module_filter_ != nullptr);
+  FilterChainCallbackScope filter_chain_scope(*this);
   HookScope hook_scope(*this);
   config_->on_http_filter_downstream_below_write_buffer_low_watermark_(thisAsVoidPtr(),
                                                                        in_module_filter_);
+}
+
+void DynamicModuleHttpFilter::onUpstreamAboveWriteBufferHighWatermark() {
+  // The filter unsubscribes when it is destroyed, even inside its own add, so this guard is
+  // defensive. The downstream handlers above assert instead, as they did before this hook existed.
+  if (in_module_filter_ == nullptr) {
+    return;
+  }
+  FilterChainCallbackScope filter_chain_scope(*this);
+  HookScope hook_scope(*this);
+  config_->on_http_filter_upstream_above_write_buffer_high_watermark_(thisAsVoidPtr(),
+                                                                      in_module_filter_);
+}
+
+void DynamicModuleHttpFilter::onUpstreamBelowWriteBufferLowWatermark() {
+  if (in_module_filter_ == nullptr) {
+    return;
+  }
+  FilterChainCallbackScope filter_chain_scope(*this);
+  HookScope hook_scope(*this);
+  config_->on_http_filter_upstream_below_write_buffer_low_watermark_(thisAsVoidPtr(),
+                                                                     in_module_filter_);
 }
 
 envoy_dynamic_module_type_http_callout_init_result

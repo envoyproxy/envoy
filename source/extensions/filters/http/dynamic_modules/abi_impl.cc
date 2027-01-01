@@ -1115,6 +1115,12 @@ bool envoy_dynamic_module_callback_http_filter_config_disable_hooks(
   return static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr)->disableHooks(hooks);
 }
 
+bool envoy_dynamic_module_callback_http_filter_config_enable_upstream_watermark(
+    envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr) {
+  return static_cast<DynamicModuleHttpFilterConfig*>(filter_config_envoy_ptr)
+      ->enableUpstreamWatermark();
+}
+
 bool envoy_dynamic_module_callback_http_filter_config_set_rejection_message(
     envoy_dynamic_module_type_http_filter_config_envoy_ptr filter_config_envoy_ptr,
     envoy_dynamic_module_type_module_buffer rejection_message) {
@@ -1452,6 +1458,20 @@ bool envoy_dynamic_module_callback_http_received_buffered_response_body(
     return false;
   }
   return filter->current_response_body_ == filter->encoder_callbacks_->encodingBuffer();
+}
+
+bool envoy_dynamic_module_callback_http_inject_request_data(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer data, bool end_stream) {
+  auto filter = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr);
+  return filter->injectRequestData(absl::string_view{data.ptr, data.length}, end_stream);
+}
+
+bool envoy_dynamic_module_callback_http_inject_response_data(
+    envoy_dynamic_module_type_http_filter_envoy_ptr filter_envoy_ptr,
+    envoy_dynamic_module_type_module_buffer data, bool end_stream) {
+  auto filter = static_cast<DynamicModuleHttpFilter*>(filter_envoy_ptr);
+  return filter->injectResponseData(absl::string_view{data.ptr, data.length}, end_stream);
 }
 
 void envoy_dynamic_module_callback_http_set_dynamic_metadata_number(

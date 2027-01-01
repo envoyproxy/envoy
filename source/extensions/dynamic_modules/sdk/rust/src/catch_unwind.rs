@@ -15,9 +15,9 @@
 /// closed even when no later hook that returns a status runs to fail it, such as when the filter
 /// waits for a callout stream after the whole request arrived. A panic in `on_http_callout_done`,
 /// `on_scheduled` or a callout stream headers, data or trailers hook resets the stream from that
-/// hook. A panic in a callout stream complete or reset hook, or in a downstream watermark hook,
-/// schedules the reset instead, which the next scheduled event of the poisoned wrapper carries out,
-/// since a watermark hook runs inside the codec's write of the stream, and a callout stream
+/// hook. A panic in a callout stream complete or reset hook, or in a downstream or upstream
+/// watermark hook, schedules the reset instead, which the next scheduled event of the poisoned
+/// wrapper carries out, since a watermark hook runs inside a write, and a callout stream
 /// complete or reset hook runs before the module's send or reset of the callout returns, which a
 /// watermark hook can make. A hook that returns a status and runs a nested hook that resets the
 /// stream or schedules a reset ends the stream itself, as a panic in its own call does, and
@@ -448,6 +448,30 @@ impl<EHF: EnvoyHttpFilter, F: HttpFilter<EHF>> HttpFilter<EHF> for CatchUnwind<F
     if matches!(
       self.catch_or_skip_ref("on_downstream_below_write_buffer_low_watermark", |f| {
         f.on_downstream_below_write_buffer_low_watermark(envoy_filter)
+      }),
+      Err(CatchError::Panicked)
+    ) {
+      self.schedule_reset(envoy_filter);
+    }
+  }
+
+  // The upstream watermark hooks run inside the router's write of the upstream request, which can
+  // be inside the filter chain, so a panic there schedules the reset as the downstream ones do.
+  fn on_upstream_above_write_buffer_high_watermark(&self, envoy_filter: &mut EHF) {
+    if matches!(
+      self.catch_or_skip_ref("on_upstream_above_write_buffer_high_watermark", |f| {
+        f.on_upstream_above_write_buffer_high_watermark(envoy_filter)
+      }),
+      Err(CatchError::Panicked)
+    ) {
+      self.schedule_reset(envoy_filter);
+    }
+  }
+
+  fn on_upstream_below_write_buffer_low_watermark(&self, envoy_filter: &mut EHF) {
+    if matches!(
+      self.catch_or_skip_ref("on_upstream_below_write_buffer_low_watermark", |f| {
+        f.on_upstream_below_write_buffer_low_watermark(envoy_filter)
       }),
       Err(CatchError::Panicked)
     ) {
