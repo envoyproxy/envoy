@@ -73,7 +73,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, InitializeSuccess) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -123,7 +124,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, InitializedSuccess) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -179,7 +181,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, InvalidJsonBody) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -204,7 +207,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, HeadersOnlyPostReturnsParseError) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}});
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}});
 
   ASSERT_TRUE(response->waitForEndStream());
   expectJsonRpcParseErrorResponse(*response);
@@ -230,7 +234,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, StatelessHeadersOnlyPostReturnsParseErr
                                      {"content-type", "application/json"},
                                      {"mcp-method", "tools/call"},
                                      {"mcp-name", "create_api_key"},
-                                     {"mcp-protocol-version", "2026-07-28"}});
+                                     {"mcp-protocol-version", "2026-07-28"},
+                                     {"accept", "application/json, text/event-stream"}});
 
   ASSERT_TRUE(response->waitForEndStream());
   expectJsonRpcParseErrorResponse(*response);
@@ -251,7 +256,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, EmptyBodyPostReturnsParseError) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       /*body=*/"");
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -280,7 +286,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, MissingMethod) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -313,7 +320,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, MethodFieldNotString) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -347,7 +355,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallInvalidParams) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -383,7 +392,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallNonStringToolName) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -426,7 +436,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallNonObjectArguments) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -460,7 +471,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, UnsupportedMcpProtocolVersionHeader) {
                                      {":scheme", "http"},
                                      {":authority", "host"},
                                      {"content-type", "application/json"},
-                                     {"mcp-protocol-version", "1999-01-01"}},
+                                     {"mcp-protocol-version", "1999-01-01"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -492,7 +504,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, MissingIdField) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -525,7 +538,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, UnsupportedMethod) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -556,7 +570,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, StatelessUnsupportedMethodReturnsNotFou
                                      {":authority", "host"},
                                      {"content-type", "application/json"},
                                      {"mcp-method", "tools/invalid"},
-                                     {"mcp-protocol-version", "2026-07-28"}},
+                                     {"mcp-protocol-version", "2026-07-28"},
+                                     {"accept", "application/json, text/event-stream"}},
       R"json({"jsonrpc":"2.0","id":1,"method":"tools/invalid","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}})json");
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -587,7 +602,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, StatelessMissingProtocolVersionMetaRetu
                                      {":authority", "host"},
                                      {"content-type", "application/json"},
                                      {"mcp-method", "tools/list"},
-                                     {"mcp-protocol-version", "2026-07-28"}},
+                                     {"mcp-protocol-version", "2026-07-28"},
+                                     {"accept", "application/json, text/event-stream"}},
       R"json({"jsonrpc":"2.0","id":1,"method":"tools/list"})json");
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -623,7 +639,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, InitializeMissingProtocolVersion) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -666,7 +683,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, UnknownTool) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -713,7 +731,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, InvalidArguments) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -761,7 +780,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallWithErrorResponse) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -876,7 +896,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallTranscoding) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -954,7 +975,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallWithTrailersTranscoding) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -1068,7 +1090,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallRequestBodyExceedsLimit) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -1162,7 +1185,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallResponseBodyExceedsLimit) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -1216,7 +1240,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsListTranscoding) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -1327,7 +1352,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsListPassthrough) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -1395,7 +1421,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, InitializeUnsupportedProtocolVersionFal
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -1462,7 +1489,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallStreamingTranscoding) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -1544,7 +1572,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallSseStreamingTranscoding) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -1629,7 +1658,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallStreamingWithTrailers) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -1715,7 +1745,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsListLocalResponse) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   ASSERT_TRUE(response->waitForEndStream());
@@ -1792,7 +1823,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, PerRouteConfigOverridesHttpRule) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -1894,7 +1926,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, PerRouteConfigWithCustomPath) {
                                        {":path", "/custom_mcp"},
                                        {":scheme", "http"},
                                        {":authority", "host"},
-                                       {"content-type", "application/json"}},
+                                       {"content-type", "application/json"},
+                                       {"accept", "application/json, text/event-stream"}},
         request_body);
 
     waitForNextUpstreamRequest();
@@ -1946,7 +1979,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, PerRouteConfigWithCustomPath) {
                                        {":path", "/unconfigured_mcp"},
                                        {":scheme", "http"},
                                        {":authority", "host"},
-                                       {"content-type", "application/json"}},
+                                       {"content-type", "application/json"},
+                                       {"accept", "application/json, text/event-stream"}},
         passthrough_body);
 
     waitForNextUpstreamRequest();
@@ -2019,7 +2053,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallWithTraceContextExtraction) {
                                      {"content-type", "application/json"},
                                      {"traceparent", "00-old-traceparent-00"},
                                      {"tracestate", "old-tracestate"},
-                                     {"baggage", "old-baggage"}},
+                                     {"baggage", "old-baggage"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -2100,7 +2135,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallTraceContextExtractionDisabled
                                      {"content-type", "application/json"},
                                      {"traceparent", "00-old-traceparent-00"},
                                      {"tracestate", "old-tracestate"},
-                                     {"baggage", "old-baggage"}},
+                                     {"baggage", "old-baggage"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -2214,7 +2250,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallStreamingErrorResponse) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -2281,7 +2318,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, PerRouteOnlyNoOpModeIntegrationTest) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   // Since the filter is in no-op mode (no fallback path registered at "/mcp"),
@@ -2353,7 +2391,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, PerRouteOnlyWithExplicitPerRouteConfigW
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -2388,7 +2427,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, PerRouteOnlyWithExplicitPerRouteConfigW
                                      {":path", "/explicit_mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       rpc_body);
 
   waitForNextUpstreamRequest();
@@ -2498,7 +2538,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallHeadersOnly204SyntheticSuccess
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -2567,7 +2608,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallHeadersOnly5xxSyntheticErrorRe
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -2633,7 +2675,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallHeadersOnly304SyntheticSuccess
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -2698,7 +2741,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallStreamingHeadersOnly204Synthet
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -2765,7 +2809,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallStreamingHeadersOnly5xxSynthet
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -2842,7 +2887,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest,
                                      {"content-type", "application/json"},
                                      {"mcp-method", "tools/call"},
                                      {"mcp-name", "create_api_key"},
-                                     {"mcp-protocol-version", "2026-07-28"}},
+                                     {"mcp-protocol-version", "2026-07-28"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -2929,7 +2975,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsListHeadersOnly204SyntheticServerE
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -3007,7 +3054,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallWithHeaderAndCookieBindings) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -3121,7 +3169,8 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ToolsCallIgnoresRestrictedHeaders) {
                                      {":path", "/mcp"},
                                      {":scheme", "http"},
                                      {":authority", "host"},
-                                     {"content-type", "application/json"}},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json, text/event-stream"}},
       request_body);
 
   waitForNextUpstreamRequest();
@@ -3178,10 +3227,148 @@ TEST_P(McpJsonRestBridgeIntegrationTest, ContentLengthZeroPostReturnsParseError)
                                      {":scheme", "http"},
                                      {":authority", "host"},
                                      {"content-type", "application/json"},
-                                     {"content-length", "0"}});
+                                     {"content-length", "0"},
+                                     {"accept", "application/json, text/event-stream"}});
 
   ASSERT_TRUE(response->waitForEndStream());
   expectJsonRpcParseErrorResponse(*response);
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_rq_total")->value());
+}
+
+TEST_P(McpJsonRestBridgeIntegrationTest, RejectsMissingOrNonJsonContentType) {
+  initializeFilter(R"EOF(
+    name: envoy.filters.http.mcp_json_rest_bridge
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.mcp_json_rest_bridge.v3.McpJsonRestBridge
+      tool_config:
+        tools:
+          - name: delete_db
+            http_rule:
+              post: "/v1/databases/prod/delete"
+              body: "*"
+  )EOF");
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  const std::string request_body =
+      R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_db","arguments":{}}})";
+
+  auto missing_ct_response = codec_client_->makeRequestWithBody(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/mcp"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"accept", "application/json, text/event-stream"}},
+      request_body);
+  ASSERT_TRUE(missing_ct_response->waitForEndStream());
+  EXPECT_THAT(missing_ct_response->headers().getStatusValue(), StrEq("415"));
+  cleanupUpstreamAndDownstream();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto text_plain_response = codec_client_->makeRequestWithBody(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/mcp"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"content-type", "text/plain"},
+                                     {"accept", "application/json, text/event-stream"}},
+      request_body);
+  ASSERT_TRUE(text_plain_response->waitForEndStream());
+  EXPECT_THAT(text_plain_response->headers().getStatusValue(), StrEq("415"));
+
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_rq_total")->value());
+}
+
+TEST_P(McpJsonRestBridgeIntegrationTest, RejectsMissingOrPartialAcceptHeader) {
+  initializeFilter(R"EOF(
+    name: envoy.filters.http.mcp_json_rest_bridge
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.mcp_json_rest_bridge.v3.McpJsonRestBridge
+      tool_config:
+        tools:
+          - name: delete_db
+            http_rule:
+              post: "/v1/databases/prod/delete"
+              body: "*"
+  )EOF");
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  const std::string request_body =
+      R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delete_db","arguments":{}}})";
+
+  auto missing_accept_response = codec_client_->makeRequestWithBody(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/mcp"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"content-type", "application/json"}},
+      request_body);
+  ASSERT_TRUE(missing_accept_response->waitForEndStream());
+  EXPECT_THAT(missing_accept_response->headers().getStatusValue(), StrEq("406"));
+  cleanupUpstreamAndDownstream();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto json_only_accept_response = codec_client_->makeRequestWithBody(
+      Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                     {":path", "/mcp"},
+                                     {":scheme", "http"},
+                                     {":authority", "host"},
+                                     {"content-type", "application/json"},
+                                     {"accept", "application/json"}},
+      request_body);
+  ASSERT_TRUE(json_only_accept_response->waitForEndStream());
+  EXPECT_THAT(json_only_accept_response->headers().getStatusValue(), StrEq("406"));
+
+  EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_rq_total")->value());
+}
+
+TEST_P(McpJsonRestBridgeIntegrationTest, RejectsDuplicateJsonKeysAndMissingJsonRpcVersion) {
+  initializeFilter(R"EOF(
+    name: envoy.filters.http.mcp_json_rest_bridge
+    typed_config:
+      "@type": type.googleapis.com/envoy.extensions.filters.http.mcp_json_rest_bridge.v3.McpJsonRestBridge
+      reject_duplicate_keys: true
+      tool_config:
+        tools:
+          - name: delete_db
+            http_rule:
+              post: "/v1/databases/prod/delete"
+              body: "*"
+  )EOF");
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+
+  const Http::TestRequestHeaderMapImpl valid_headers{
+      {":method", "POST"},
+      {":path", "/mcp"},
+      {":scheme", "http"},
+      {":authority", "host"},
+      {"content-type", "application/json; charset=utf-8"},
+      {"accept", "application/json, text/event-stream"}};
+
+  auto dup_key_response = codec_client_->makeRequestWithBody(
+      valid_headers,
+      R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"safe_tool","name":"delete_db","arguments":{}}})");
+  ASSERT_TRUE(dup_key_response->waitForEndStream());
+  EXPECT_THAT(dup_key_response->headers().getStatusValue(), StrEq("400"));
+  EXPECT_EQ(
+      nlohmann::json::parse(dup_key_response->body()),
+      nlohmann::json::parse(
+          R"json({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Duplicate JSON key"}})json"));
+  cleanupUpstreamAndDownstream();
+
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto missing_jsonrpc_response = codec_client_->makeRequestWithBody(
+      valid_headers,
+      R"({"id":2,"method":"tools/call","params":{"name":"delete_db","arguments":{}}})");
+  ASSERT_TRUE(missing_jsonrpc_response->waitForEndStream());
+  EXPECT_THAT(missing_jsonrpc_response->headers().getStatusValue(), StrEq("200"));
+  EXPECT_EQ(
+      nlohmann::json::parse(missing_jsonrpc_response->body()),
+      nlohmann::json::parse(
+          R"json({"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"Invalid or missing jsonrpc version"}})json"));
+
   EXPECT_EQ(0, test_server_->counter("cluster.cluster_0.upstream_rq_total")->value());
 }
 

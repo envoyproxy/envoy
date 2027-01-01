@@ -56,6 +56,7 @@ envoy_cc_library(
         "//source/common/tracing:tracing_validation_lib",
         "//source/extensions/filters/common/mcp:constants_lib",
         "//source/extensions/filters/common/mcp:filter_state_lib",
+        "//source/extensions/filters/common/mcp:request_validation_lib",
         "//source/extensions/filters/http/common:pass_through_filter_lib",
         "@abseil-cpp//absl/cleanup",
         "@abseil-cpp//absl/status",

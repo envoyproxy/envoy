@@ -116,7 +116,11 @@ tool_config:
   // Should return tool_exact, tool_host_only, tool_path_only, and tool_global (via precedence
   // merging).
   {
-    request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {":authority", "a.com"}};
+    request_headers_ = {{":method", "POST"},
+                        {":path", "/mcp"},
+                        {":authority", "a.com"},
+                        {"content-type", "application/json"},
+                        {"accept", "application/json, text/event-stream"}};
     recreateFilter();
     filter_->decodeHeaders(request_headers_, false);
 
@@ -141,7 +145,11 @@ tool_config:
   // Testing with a different host (b.com) ensures it falls back to matching only
   // path-specific and global configurations.
   {
-    request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {":authority", "b.com"}};
+    request_headers_ = {{":method", "POST"},
+                        {":path", "/mcp"},
+                        {":authority", "b.com"},
+                        {"content-type", "application/json"},
+                        {"accept", "application/json, text/event-stream"}};
     recreateFilter();
     filter_->decodeHeaders(request_headers_, false);
 
@@ -232,7 +240,11 @@ tool_config:
 
   // Exact match request (a.com, /mcp) should select /exact route
   {
-    request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {":authority", "a.com"}};
+    request_headers_ = {{":method", "POST"},
+                        {":path", "/mcp"},
+                        {":authority", "a.com"},
+                        {"content-type", "application/json"},
+                        {"accept", "application/json, text/event-stream"}};
     recreateFilter();
     filter_->decodeHeaders(request_headers_, false);
 
@@ -247,7 +259,11 @@ tool_config:
 
   // Global fallback request (b.com, /mcp) should select /global route
   {
-    request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {":authority", "b.com"}};
+    request_headers_ = {{":method", "POST"},
+                        {":path", "/mcp"},
+                        {":authority", "b.com"},
+                        {"content-type", "application/json"},
+                        {"accept", "application/json, text/event-stream"}};
     recreateFilter();
     filter_->decodeHeaders(request_headers_, false);
 
@@ -338,8 +354,11 @@ tool_config:
   // Case 1: Match the specific path "/custom_path" with host "a.com" (verifying port stripping
   // works)
   {
-    request_headers_ = {
-        {":method", "POST"}, {":path", "/custom_path"}, {":authority", "a.com:8080"}};
+    request_headers_ = {{":method", "POST"},
+                        {":path", "/custom_path"},
+                        {":authority", "a.com:8080"},
+                        {"content-type", "application/json"},
+                        {"accept", "application/json, text/event-stream"}};
     recreateFilter();
     EXPECT_EQ(filter_->decodeHeaders(request_headers_, false),
               Http::FilterHeadersStatus::StopIteration);
@@ -356,7 +375,11 @@ tool_config:
   // Case 2: Match the default path "/mcp" via the global default config (which was registered as
   // {"", "/mcp"})
   {
-    request_headers_ = {{":method", "POST"}, {":path", "/mcp"}, {":authority", "b.com"}};
+    request_headers_ = {{":method", "POST"},
+                        {":path", "/mcp"},
+                        {":authority", "b.com"},
+                        {"content-type", "application/json"},
+                        {"accept", "application/json, text/event-stream"}};
     recreateFilter();
     EXPECT_EQ(filter_->decodeHeaders(request_headers_, false),
               Http::FilterHeadersStatus::StopIteration);
@@ -372,8 +395,11 @@ tool_config:
 
   // Case 3: A request with path "/unconfigured_path" should be bypassed / passed through
   {
-    request_headers_ = {
-        {":method", "POST"}, {":path", "/unconfigured_path"}, {":authority", "a.com"}};
+    request_headers_ = {{":method", "POST"},
+                        {":path", "/unconfigured_path"},
+                        {":authority", "a.com"},
+                        {"content-type", "application/json"},
+                        {"accept", "application/json, text/event-stream"}};
     recreateFilter();
     EXPECT_EQ(filter_->decodeHeaders(request_headers_, false), Http::FilterHeadersStatus::Continue);
   }

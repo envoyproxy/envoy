@@ -11,10 +11,18 @@ absl::string_view bridgeStatusToString(BridgeStatus status) {
     return BridgeStatusValues::OK;
   case BridgeStatus::HttpRequestMethodNotPost:
     return BridgeStatusValues::HTTP_REQUEST_METHOD_NOT_POST;
+  case BridgeStatus::HttpRequestUnsupportedMediaType:
+    return BridgeStatusValues::HTTP_REQUEST_UNSUPPORTED_MEDIA_TYPE;
+  case BridgeStatus::HttpRequestNotAcceptable:
+    return BridgeStatusValues::HTTP_REQUEST_NOT_ACCEPTABLE;
   case BridgeStatus::RequestTooLarge:
     return BridgeStatusValues::REQUEST_TOO_LARGE;
   case BridgeStatus::RequestFailedToParseJsonRpc:
     return BridgeStatusValues::REQUEST_FAILED_TO_PARSE_JSON_RPC;
+  case BridgeStatus::RequestDuplicateJsonKeys:
+    return BridgeStatusValues::REQUEST_DUPLICATE_JSON_KEYS;
+  case BridgeStatus::RequestJsonRpcVersionInvalid:
+    return BridgeStatusValues::REQUEST_JSON_RPC_VERSION_INVALID;
   case BridgeStatus::RequestUnsupportedMcpVersion:
     return BridgeStatusValues::REQUEST_UNSUPPORTED_MCP_VERSION;
   case BridgeStatus::RequestMcpHeaderMismatch:

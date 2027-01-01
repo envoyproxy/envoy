@@ -11,6 +11,7 @@ request {
     headers { key: ":method" value: "POST" }
     headers { key: ":path" value: "/mcp" }
     headers { key: "content-type" value: "application/json" }
+    headers { key: "accept" value: "application/json, text/event-stream" }
     headers { key: "mcp-protocol-version" value: "2025-11-25" }
   }
   http_body {

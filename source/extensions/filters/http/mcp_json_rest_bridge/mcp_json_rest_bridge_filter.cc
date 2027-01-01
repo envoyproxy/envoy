@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 #include "envoy/extensions/filters/http/mcp_json_rest_bridge/v3/mcp_json_rest_bridge.pb.h"
 #include "envoy/grpc/status.h"
@@ -19,6 +20,7 @@
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
 #include "source/extensions/filters/common/mcp/constants.h"
+#include "source/extensions/filters/common/mcp/request_validation.h"
 #include "source/extensions/filters/http/mcp_json_rest_bridge/http_request_builder.h"
 #include "source/extensions/filters/http/mcp_json_rest_bridge/sse_response_extractor.h"
 #include "source/extensions/filters/http/mcp_json_rest_bridge/trace_context.h"
@@ -50,6 +52,58 @@ namespace McpConstants = Envoy::Extensions::Filters::Common::Mcp::McpConstants;
 
 constexpr uint32_t DEFAULT_MAX_REQUEST_BODY_SIZE = 1024 * 64;    // 64KB
 constexpr uint32_t DEFAULT_MAX_RESPONSE_BODY_SIZE = 1024 * 1024; // 1MB
+
+struct JsonParseResult {
+  json value;
+  bool has_duplicate_key{false};
+};
+
+// Parses a JSON payload while detecting duplicate keys within any JSON object scope.
+JsonParseResult parseJsonRejectingDuplicateKeys(absl::string_view input) {
+  JsonParseResult result;
+  std::vector<absl::flat_hash_set<std::string>> key_scopes;
+  const json::parser_callback_t callback = [&](int /*depth*/, json::parse_event_t event,
+                                               json& parsed) -> bool {
+    if (result.has_duplicate_key) {
+      return false;
+    }
+    switch (event) {
+    case json::parse_event_t::object_start:
+      key_scopes.emplace_back();
+      break;
+    case json::parse_event_t::key:
+      if (!key_scopes.empty() &&
+          !key_scopes.back().emplace(parsed.get_ref<const std::string&>()).second) {
+        result.has_duplicate_key = true;
+        return false;
+      }
+      break;
+    case json::parse_event_t::object_end:
+      if (!key_scopes.empty()) {
+        key_scopes.pop_back();
+      }
+      break;
+    default:
+      break;
+    }
+    return true;
+  };
+  result.value = json::parse(input.begin(), input.end(), callback, /*allow_exceptions=*/false);
+  return result;
+}
+
+// Returns true for HTTP transport-level rejections sent before JSON-RPC decoding, which use
+// plain-text bodies rather than JSON-RPC error envelopes.
+bool isHttpTransportError(BridgeStatus status) {
+  switch (status) {
+  case BridgeStatus::HttpRequestMethodNotPost:
+  case BridgeStatus::HttpRequestUnsupportedMediaType:
+  case BridgeStatus::HttpRequestNotAcceptable:
+    return true;
+  default:
+    return false;
+  }
+}
 
 // Check if content type is text/event-stream, ignoring parameters like charset.
 // HTTP Content-Type is case-insensitive.
@@ -629,7 +683,9 @@ McpJsonRestBridgeFilterConfig::McpJsonRestBridgeFilterConfig(
           proto_config_.server_info().server_discovery_cache_config(), ttl, 0)),
       server_discovery_cache_scope_(cacheScopeToString(
           proto_config_.server_info().server_discovery_cache_config().cache_scope())),
-      clear_route_cache_(!proto_config_.disable_clear_route_cache()) {}
+      clear_route_cache_(!proto_config_.disable_clear_route_cache()),
+      reject_duplicate_keys_(
+          PROTOBUF_GET_WRAPPED_OR_DEFAULT(proto_config_, reject_duplicate_keys, false)) {}
 
 absl::Status McpJsonRestBridgeFilterConfig::initialize() {
   const auto& tool_config = proto_config_.tool_config();
@@ -811,7 +867,8 @@ McpJsonRestBridgePerRouteConfig::create(
 McpJsonRestBridgePerRouteConfig::McpJsonRestBridgePerRouteConfig(
     const envoy::extensions::filters::http::mcp_json_rest_bridge::v3::McpJsonRestBridgePerRoute&
         proto_config)
-    : proto_config_(proto_config) {}
+    : proto_config_(proto_config),
+      reject_duplicate_keys_(PROTOBUF_GET_OPTIONAL_WRAPPED(proto_config_, reject_duplicate_keys)) {}
 
 absl::Status McpJsonRestBridgePerRouteConfig::initialize() {
   if (proto_config_.tool_config().empty()) {
@@ -1034,6 +1091,26 @@ McpJsonRestBridgeFilter::decodeHeaders(Http::RequestHeaderMap& request_headers, 
     return Http::FilterHeadersStatus::StopIteration;
   }
 
+  if (!Filters::Common::Mcp::isValidMcpPostContentType(request_headers)) {
+    ENVOY_STREAM_LOG(warn, "Unsupported Content-Type for MCP POST request. Received: {}",
+                     *decoder_callbacks_, request_headers.getContentTypeValue());
+    sendErrorResponse(Http::Code::UnsupportedMediaType,
+                      BridgeStatus::HttpRequestUnsupportedMediaType,
+                      "Unsupported Media Type: Content-Type must be application/json", nullptr, "",
+                      json::object(), Grpc::Status::WellKnownGrpcStatus::InvalidArgument);
+    return Http::FilterHeadersStatus::StopIteration;
+  }
+
+  if (!Filters::Common::Mcp::isValidMcpPostAccept(request_headers)) {
+    ENVOY_STREAM_LOG(warn, "Missing or unsupported Accept header for MCP POST request.",
+                     *decoder_callbacks_);
+    sendErrorResponse(
+        Http::Code::NotAcceptable, BridgeStatus::HttpRequestNotAcceptable,
+        "Not Acceptable: Accept header must include application/json and text/event-stream",
+        nullptr, "", json::object(), Grpc::Status::WellKnownGrpcStatus::InvalidArgument);
+    return Http::FilterHeadersStatus::StopIteration;
+  }
+
   if (end_stream) {
     sendErrorResponse(Http::Code::BadRequest, BridgeStatus::RequestFailedToParseJsonRpc,
                       generateErrorJsonResponse(-32700, "JSON parse error").dump());
@@ -1070,10 +1147,28 @@ Http::FilterDataStatus McpJsonRestBridgeFilter::decodeData(Buffer::Instance& dat
   }
 
   const size_t total_size = request_body_.length();
-  void* linearized_data = request_body_.linearize(total_size);
-  const char* json_ptr = static_cast<const char*>(linearized_data);
-  json request_body_json = json::parse(json_ptr, json_ptr + total_size,
-                                       /*parser_callback_t=*/nullptr, /*allow_exceptions=*/false);
+  const absl::string_view body_view(static_cast<const char*>(request_body_.linearize(total_size)),
+                                    total_size);
+  const bool reject_duplicate_keys =
+      (per_route_config != nullptr && per_route_config->rejectDuplicateKeys().has_value())
+          ? *per_route_config->rejectDuplicateKeys()
+          : config_->rejectDuplicateKeys();
+
+  json request_body_json;
+  if (reject_duplicate_keys) {
+    JsonParseResult parse_result = parseJsonRejectingDuplicateKeys(body_view);
+    if (parse_result.has_duplicate_key) {
+      ENVOY_STREAM_LOG(debug, "Duplicate JSON key detected in JSON-RPC request body.",
+                       *decoder_callbacks_);
+      sendErrorResponse(Http::Code::BadRequest, BridgeStatus::RequestDuplicateJsonKeys,
+                        generateErrorJsonResponse(-32700, "Duplicate JSON key").dump());
+      return Http::FilterDataStatus::StopIterationNoBuffer;
+    }
+    request_body_json = std::move(parse_result.value);
+  } else {
+    request_body_json = json::parse(body_view.begin(), body_view.end(),
+                                    /*parser_callback_t=*/nullptr, /*allow_exceptions=*/false);
+  }
 
   if (request_body_json.is_discarded()) {
     ENVOY_STREAM_LOG(error, "Failed to parse JSON-RPC request body.", *decoder_callbacks_);
@@ -1991,7 +2086,7 @@ void McpJsonRestBridgeFilter::sendErrorResponse(
   ENVOY_STREAM_LOG(error, "Sending error response with status: {}", *decoder_callbacks_,
                    bridgeStatusToString(status));
   status_ = status;
-  if (status != BridgeStatus::HttpRequestMethodNotPost) {
+  if (!isHttpTransportError(status)) {
     mcp_operation_ = McpOperation::OperationFailed;
   }
   setParsingMetadata(method, params);
@@ -2148,6 +2243,11 @@ McpJsonRestBridgeFilter::prepareStreamingPayload(absl::string_view chunk, bool e
 }
 
 absl::Status McpJsonRestBridgeFilter::validateJsonRpcIdAndMethod(const nlohmann::json& json_rpc) {
+  if (!json_rpc.is_object()) {
+    sendErrorResponse(Http::Code::OK, BridgeStatus::RequestMcpMethodMalformed,
+                      generateErrorJsonResponse(-32600, "Missing MCP method field").dump());
+    return absl::InvalidArgumentError("Missing MCP method field");
+  }
   absl::StatusOr<nlohmann::json> session_id = getSessionId(json_rpc);
   if (session_id.ok()) {
     session_id_ = *session_id;
@@ -2174,6 +2274,18 @@ absl::Status McpJsonRestBridgeFilter::validateJsonRpcIdAndMethod(const nlohmann:
                           ? json_rpc[McpConstants::PARAMS_FIELD]
                           : json::object());
     return absl::InvalidArgumentError("Missing ID field");
+  }
+
+  const auto jsonrpc_it = json_rpc.find(McpConstants::JSONRPC_FIELD);
+  if (jsonrpc_it == json_rpc.end() || !jsonrpc_it->is_string() ||
+      jsonrpc_it->get_ref<const std::string&>() != McpConstants::JSONRPC_VERSION) {
+    sendErrorResponse(
+        Http::Code::OK, BridgeStatus::RequestJsonRpcVersionInvalid,
+        generateErrorJsonResponse(-32600, "Invalid or missing jsonrpc version").dump(), nullptr,
+        json_rpc[McpConstants::METHOD_FIELD].get_ref<const std::string&>(),
+        json_rpc.contains(McpConstants::PARAMS_FIELD) ? json_rpc[McpConstants::PARAMS_FIELD]
+                                                      : json::object());
+    return absl::InvalidArgumentError("Invalid or missing jsonrpc version");
   }
   return absl::OkStatus();
 }
