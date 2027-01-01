@@ -1084,6 +1084,8 @@ WEAK_STUB(ClusterLbAsyncHostSelectionComplete,
           envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(nullptr, nullptr,
                                                                                  nullptr,
                                                                                  {nullptr, 0}))
+WEAK_STUB(ClusterLbAsyncHostSelectionResume,
+          envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(nullptr, nullptr, 0))
 WEAK_STUB(ClusterLbGetMemberUpdateHostAddress,
           envoy_dynamic_module_callback_cluster_lb_get_member_update_host_address(nullptr, 0, true,
                                                                                   nullptr))

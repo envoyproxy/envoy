@@ -4897,6 +4897,429 @@ TEST_F(DynamicModuleClusterTest, LoadBalancerDestroyAfterPostedResultDeliversRes
   }
 }
 
+namespace {
+
+// What the resume hook saw. A function with no captures is required to match the C function
+// pointer type, so the hook records through a static.
+struct ResumeHookCall {
+  void* lb_envoy_ptr;
+  const void* lb_module_ptr;
+  void* context;
+  uint64_t token;
+  size_t headers_size;
+};
+std::vector<ResumeHookCall>& resumeHookCalls() {
+  static auto* calls = new std::vector<ResumeHookCall>();
+  return *calls;
+}
+void recordResumeHook(envoy_dynamic_module_type_cluster_lb_envoy_ptr lb_envoy_ptr,
+                      envoy_dynamic_module_type_cluster_lb_module_ptr lb_module_ptr,
+                      envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
+                      uint64_t token) {
+  // Reading the request proves the context is the live one.
+  resumeHookCalls().push_back(
+      {lb_envoy_ptr, lb_module_ptr, context_envoy_ptr, token,
+       envoy_dynamic_module_callback_cluster_lb_context_get_downstream_headers_size(
+           context_envoy_ptr)});
+}
+
+} // namespace
+
+// A resume runs the module's hook on the load balancer's dispatcher, never inside the call, with
+// the selection's live context and the module's token. It does not finish the selection, which the
+// module still completes as before.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionResumeRunsHookOnPostWithLiveContext) {
+  resumeHookCalls().clear();
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+  auto module_cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(cluster);
+  module_cluster->config()->on_cluster_lb_resume_host_selection_ = &recordResumeHook;
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(module_cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  Http::TestRequestHeaderMapImpl headers{{"x-a", "1"}, {"x-b", "2"}};
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  ON_CALL(context, downstreamHeaders()).WillByDefault(testing::Return(&headers));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  auto response = lb_instance->chooseHost(context_ptr);
+  ASSERT_NE(response.cancelable, nullptr);
+
+  EXPECT_CALL(context, onAsyncHostSelection(_, _)).Times(0);
+  Event::PostCb posted;
+  expectPostCaptured(posted);
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+      static_cast<void*>(lb_instance.get()), context_ptr, 9);
+  ASSERT_NE(posted, nullptr);
+  EXPECT_TRUE(resumeHookCalls().empty());
+
+  posted();
+  ASSERT_EQ(resumeHookCalls().size(), 1);
+  EXPECT_EQ(resumeHookCalls()[0].lb_envoy_ptr, lb_instance.get());
+  EXPECT_EQ(resumeHookCalls()[0].lb_module_ptr, lb_instance->inModuleLb());
+  EXPECT_EQ(resumeHookCalls()[0].context, context_ptr);
+  EXPECT_EQ(resumeHookCalls()[0].token, 9);
+  EXPECT_EQ(resumeHookCalls()[0].headers_size, 2);
+  testing::Mock::VerifyAndClearExpectations(&context);
+
+  // The selection is still in flight, so the module's completion reaches the router.
+  EXPECT_CALL(context, onAsyncHostSelection(_, _))
+      .WillOnce([](Upstream::HostConstSharedPtr&&, std::string&& details) {
+        EXPECT_EQ(details, "resolved");
+      });
+  Event::PostCb completed;
+  expectPostCaptured(completed);
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()), context_ptr, nullptr, {"resolved", 8});
+  ASSERT_NE(completed, nullptr);
+  completed();
+}
+
+// A resume asked for inside choose_host waits for the post, since the router has no `cancelable`
+// until chooseHost returns.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionResumeInsideChooseHostIsPosted) {
+  static DynamicModuleLoadBalancer* resuming_lb = nullptr;
+  resumeHookCalls().clear();
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+  auto module_cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(cluster);
+  module_cluster->config()->on_cluster_lb_resume_host_selection_ = &recordResumeHook;
+  module_cluster->config()->on_cluster_lb_choose_host_ =
+      [](envoy_dynamic_module_type_cluster_lb_module_ptr,
+         envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr,
+         envoy_dynamic_module_type_cluster_host_envoy_ptr* host_out,
+         envoy_dynamic_module_type_cluster_lb_async_handle_module_ptr* async_handle_out) {
+        envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(resuming_lb,
+                                                                             context_envoy_ptr, 3);
+        EXPECT_TRUE(resumeHookCalls().empty());
+        *host_out = nullptr;
+        *async_handle_out = context_envoy_ptr;
+      };
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(module_cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  resuming_lb = lb_instance.get();
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  Event::PostCb posted;
+  expectPostCaptured(posted);
+  auto response = lb_instance->chooseHost(&context);
+  ASSERT_NE(response.cancelable, nullptr);
+  ASSERT_NE(posted, nullptr);
+  EXPECT_TRUE(resumeHookCalls().empty());
+
+  posted();
+  ASSERT_EQ(resumeHookCalls().size(), 1);
+  EXPECT_EQ(resumeHookCalls()[0].token, 3);
+}
+
+// A selection that ends before the post runs is not resumed, whether the router cancelled it or the
+// module's completion ran first, so the hook never reads a context the router may free. The
+// cancelled case pins the flag check, since its entry stays until its `cancelable` goes. The
+// completed case ends with both its flag set and its entry gone.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionResumeSkipsEndedSelection) {
+  resumeHookCalls().clear();
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+  auto module_cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(cluster);
+  module_cluster->config()->on_cluster_lb_resume_host_selection_ = &recordResumeHook;
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(module_cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_))
+      .WillRepeatedly([&posted](Event::PostCb cb) { posted.push_back(std::move(cb)); });
+
+  // Cancelled by the router before the resume runs.
+  NiceMock<Upstream::MockLoadBalancerContext> cancelled;
+  auto cancelled_response = lb_instance->chooseHost(&cancelled);
+  ASSERT_NE(cancelled_response.cancelable, nullptr);
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+      static_cast<void*>(lb_instance.get()),
+      static_cast<Upstream::LoadBalancerContext*>(&cancelled), 1);
+  cancelled_response.cancelable->cancel();
+
+  // Completed by the module before the resume runs. Like the router, drop the `cancelable` on the
+  // result.
+  NiceMock<Upstream::MockLoadBalancerContext> completed;
+  auto completed_response = lb_instance->chooseHost(&completed);
+  ASSERT_NE(completed_response.cancelable, nullptr);
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()),
+      static_cast<Upstream::LoadBalancerContext*>(&completed), nullptr, {"resolved", 8});
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+      static_cast<void*>(lb_instance.get()),
+      static_cast<Upstream::LoadBalancerContext*>(&completed), 2);
+  EXPECT_CALL(completed, onAsyncHostSelection(_, _))
+      .WillOnce([&](Upstream::HostConstSharedPtr&&, std::string&&) {
+        completed_response.cancelable.reset();
+      });
+
+  ASSERT_EQ(posted.size(), 3);
+  for (auto& cb : posted) {
+    cb();
+  }
+  EXPECT_TRUE(resumeHookCalls().empty());
+}
+
+// A resume asked for one selection is not run against a later selection that started on the same
+// context, since the router reuses its context across the attempts of a request. The earlier
+// selection is not cancelled here, so only the registry's own flag tells the two apart.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionResumeSkipsLaterSelectionOnReusedContext) {
+  resumeHookCalls().clear();
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+  auto module_cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(cluster);
+  module_cluster->config()->on_cluster_lb_resume_host_selection_ = &recordResumeHook;
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(module_cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto first = lb_instance->chooseHost(&context);
+  ASSERT_NE(first.cancelable, nullptr);
+  Event::PostCb posted;
+  expectPostCaptured(posted);
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+      static_cast<void*>(lb_instance.get()), static_cast<Upstream::LoadBalancerContext*>(&context),
+      1);
+  ASSERT_NE(posted, nullptr);
+
+  // The next attempt starts a selection on the same context.
+  auto second = lb_instance->chooseHost(&context);
+  ASSERT_NE(second.cancelable, nullptr);
+
+  posted();
+  EXPECT_TRUE(resumeHookCalls().empty());
+}
+
+// A resume posted before the load balancer is destroyed does not run the hook against the destroyed
+// module load balancer. The failure posted on destruction finishes the selection.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionResumeSkipsDestroyedLoadBalancer) {
+  resumeHookCalls().clear();
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+  auto module_cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(cluster);
+  module_cluster->config()->on_cluster_lb_resume_host_selection_ = &recordResumeHook;
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(module_cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto response = lb_instance->chooseHost(&context);
+  ASSERT_NE(response.cancelable, nullptr);
+
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_))
+      .WillRepeatedly([&posted](Event::PostCb cb) { posted.push_back(std::move(cb)); });
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+      static_cast<void*>(lb_instance.get()), static_cast<Upstream::LoadBalancerContext*>(&context),
+      1);
+  lb_instance.reset();
+  ASSERT_EQ(posted.size(), 2);
+
+  EXPECT_CALL(context, onAsyncHostSelection(_, _))
+      .WillOnce([](Upstream::HostConstSharedPtr&& host, std::string&& details) {
+        EXPECT_EQ(host, nullptr);
+        EXPECT_EQ(details, "load_balancer_destroyed");
+      });
+  for (auto& cb : posted) {
+    cb();
+  }
+  EXPECT_TRUE(resumeHookCalls().empty());
+}
+
+// A module that asks for a resume without implementing the hook gets its selection failed, so the
+// stream does not wait for its timeout, and a completion after that is dropped.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionResumeWithoutHookFailsSelection) {
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+  auto module_cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(cluster);
+  ASSERT_EQ(module_cluster->config()->on_cluster_lb_resume_host_selection_, nullptr);
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(module_cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto response = lb_instance->chooseHost(&context);
+  ASSERT_NE(response.cancelable, nullptr);
+
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_))
+      .WillRepeatedly([&posted](Event::PostCb cb) { posted.push_back(std::move(cb)); });
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+      static_cast<void*>(lb_instance.get()), static_cast<Upstream::LoadBalancerContext*>(&context),
+      1);
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+      static_cast<void*>(lb_instance.get()), static_cast<Upstream::LoadBalancerContext*>(&context),
+      nullptr, {"late", 4});
+  ASSERT_EQ(posted.size(), 2);
+
+  EXPECT_CALL(context, onAsyncHostSelection(_, _))
+      .WillOnce([](Upstream::HostConstSharedPtr&& host, std::string&& details) {
+        EXPECT_EQ(host, nullptr);
+        EXPECT_EQ(details, "async_host_selection_resume_unhandled");
+      });
+  for (auto& cb : posted) {
+    cb();
+  }
+}
+
+// A resume for a load balancer that is already gone, or for a context with no selection in flight,
+// posts nothing.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionResumeWithoutSelectionPostsNothing) {
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(
+      std::dynamic_pointer_cast<DynamicModuleCluster>(cluster));
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  void* raw_lb_ptr = lb_instance.get();
+
+  EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_)).Times(0);
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+      raw_lb_ptr, static_cast<Upstream::LoadBalancerContext*>(&context), 1);
+  lb_instance.reset();
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+      raw_lb_ptr, static_cast<Upstream::LoadBalancerContext*>(&context), 1);
+}
+
+// A resume the module asks for after its selection was cancelled and the request's retry started a
+// selection on the same context runs for the retry, with the module's token, as a completion would.
+// The module tells the two apart by its token.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionResumeAfterRetryRunsForLaterSelection) {
+  resumeHookCalls().clear();
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+  auto module_cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(cluster);
+  module_cluster->config()->on_cluster_lb_resume_host_selection_ = &recordResumeHook;
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(module_cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  auto first = lb_instance->chooseHost(context_ptr);
+  ASSERT_NE(first.cancelable, nullptr);
+  // The router cancels the first selection on a retry and starts the next one on the same context.
+  first.cancelable->cancel();
+  first.cancelable.reset();
+  auto second = lb_instance->chooseHost(context_ptr);
+  ASSERT_NE(second.cancelable, nullptr);
+
+  Event::PostCb posted;
+  expectPostCaptured(posted);
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+      static_cast<void*>(lb_instance.get()), context_ptr, 1);
+  ASSERT_NE(posted, nullptr);
+  posted();
+  ASSERT_EQ(resumeHookCalls().size(), 1);
+  EXPECT_EQ(resumeHookCalls()[0].token, 1);
+}
+
+// The module can ask for another resume from inside the hook and complete on a later one. Each
+// resume runs on its own post.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionResumeAgainThenCompleteLater) {
+  static DynamicModuleLoadBalancer* resuming_lb = nullptr;
+  static std::vector<uint64_t>* tokens = new std::vector<uint64_t>();
+  tokens->clear();
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+  auto module_cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(cluster);
+  module_cluster->config()->on_cluster_lb_resume_host_selection_ =
+      [](envoy_dynamic_module_type_cluster_lb_envoy_ptr,
+         envoy_dynamic_module_type_cluster_lb_module_ptr,
+         envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr, uint64_t token) {
+        tokens->push_back(token);
+        if (token == 1) {
+          envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+              resuming_lb, context_envoy_ptr, 2);
+        } else {
+          envoy_dynamic_module_callback_cluster_lb_async_host_selection_complete(
+              resuming_lb, context_envoy_ptr, nullptr, {"second", 6});
+        }
+      };
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(module_cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+  resuming_lb = lb_instance.get();
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  auto response = lb_instance->chooseHost(context_ptr);
+  ASSERT_NE(response.cancelable, nullptr);
+
+  std::vector<Event::PostCb> posted;
+  EXPECT_CALL(server_context_.thread_local_.dispatcher_, post(_))
+      .WillRepeatedly([&posted](Event::PostCb cb) { posted.push_back(std::move(cb)); });
+  EXPECT_CALL(context, onAsyncHostSelection(_, _))
+      .WillOnce([](Upstream::HostConstSharedPtr&& host, std::string&& details) {
+        EXPECT_EQ(host, nullptr);
+        EXPECT_EQ(details, "second");
+      });
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+      static_cast<void*>(lb_instance.get()), context_ptr, 1);
+  // Run each post in turn, as the dispatcher would, including the ones a hook posts.
+  for (size_t i = 0; i < posted.size(); ++i) {
+    auto cb = std::move(posted[i]);
+    cb();
+  }
+  EXPECT_EQ(posted.size(), 3);
+  EXPECT_EQ(*tokens, (std::vector<uint64_t>{1, 2}));
+}
+
+// Filter state views the module reads in the hook live only as long as the hook, as in chooseHost.
+TEST_F(DynamicModuleClusterTest, AsyncSelectionResumeFilterStateViewsEndWithHook) {
+  static size_t scratch_in_hook = 0;
+  scratch_in_hook = 0;
+  auto result = createCluster(makeYamlConfig("cluster_async_host_selection"));
+  ASSERT_OK(result);
+  auto& [cluster, lb] = result.value();
+  auto module_cluster = std::dynamic_pointer_cast<DynamicModuleCluster>(cluster);
+  module_cluster->config()->on_cluster_lb_resume_host_selection_ =
+      [](envoy_dynamic_module_type_cluster_lb_envoy_ptr,
+         envoy_dynamic_module_type_cluster_lb_module_ptr,
+         envoy_dynamic_module_type_cluster_lb_context_envoy_ptr context_envoy_ptr, uint64_t) {
+        std::string key = "k1";
+        envoy_dynamic_module_type_envoy_buffer value;
+        EXPECT_TRUE(envoy_dynamic_module_callback_cluster_lb_context_get_filter_state_typed(
+            context_envoy_ptr, {key.data(), key.size()}, &value));
+        EXPECT_EQ("value-one", absl::string_view(value.ptr, value.length));
+        scratch_in_hook = clusterLbFilterStateScratchSizeForTest();
+      };
+
+  auto handle = std::make_shared<DynamicModuleClusterHandle>(module_cluster);
+  auto lb_instance = std::make_unique<DynamicModuleLoadBalancer>(handle, cluster->prioritySet());
+
+  NiceMock<Upstream::MockLoadBalancerContext> context;
+  NiceMock<StreamInfo::MockStreamInfo> stream_info;
+  stream_info.filter_state_->setData("k1",
+                                     std::make_unique<Router::StringAccessorImpl>("value-one"));
+  ON_CALL(context, requestStreamInfo()).WillByDefault(Return(&stream_info));
+  auto* context_ptr = static_cast<Upstream::LoadBalancerContext*>(&context);
+  auto response = lb_instance->chooseHost(context_ptr);
+  ASSERT_NE(response.cancelable, nullptr);
+
+  Event::PostCb posted;
+  expectPostCaptured(posted);
+  envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume(
+      static_cast<void*>(lb_instance.get()), context_ptr, 1);
+  ASSERT_NE(posted, nullptr);
+  posted();
+  EXPECT_EQ(scratch_in_hook, 1);
+  EXPECT_EQ(clusterLbFilterStateScratchSizeForTest(), 0);
+}
+
 // The router can keep a `cancelable` past a CDS removal of its cluster. The `cancelable` holds the
 // cluster config, which owns the module, so the module stays loaded until the cancel hook that the
 // `cancelable` calls on destruction has run.

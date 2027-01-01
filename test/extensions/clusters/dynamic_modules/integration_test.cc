@@ -829,37 +829,39 @@ public:
   DynamicModuleClusterFilterStateWriteIntegrationTest()
       : HttpIntegrationTest(Http::CodecType::HTTP1, GetParam()) {}
 
-  void initializeWithWriter() {
+  void initializeWithWriter(const std::string& writer_name = "filter_state_writer") {
     TestEnvironment::setEnvVar(
         "ENVOY_DYNAMIC_MODULES_SEARCH_PATH",
         TestEnvironment::runfilesPath("test/extensions/dynamic_modules/test_data/rust"), 1);
 
     // Log both the bytes and the typed filter state the cluster writes during host selection.
     useAccessLog("%FILTER_STATE(test.cluster_filter_state.written_bytes_key:PLAIN)% "
-                 "%FILTER_STATE(envoy.test.cluster_written_typed_object:PLAIN)%");
+                 "%FILTER_STATE(envoy.test.cluster_written_typed_object:PLAIN)% "
+                 "%FILTER_STATE(test.cluster_filter_state.resumed_key:PLAIN)%");
 
     // Replace cluster_0 with a dynamic-module cluster whose Rust load balancer writes filter
     // state during host selection.
-    config_helper_.addConfigModifier([this](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
-      auto* cluster = bootstrap.mutable_static_resources()->mutable_clusters(0);
-      const std::string upstream_address = fake_upstreams_[0]->localAddress()->asString();
+    config_helper_.addConfigModifier(
+        [this, writer_name](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+          auto* cluster = bootstrap.mutable_static_resources()->mutable_clusters(0);
+          const std::string upstream_address = fake_upstreams_[0]->localAddress()->asString();
 
-      cluster->set_name("cluster_0");
-      cluster->set_lb_policy(envoy::config::cluster::v3::Cluster::CLUSTER_PROVIDED);
-      cluster->clear_load_assignment();
+          cluster->set_name("cluster_0");
+          cluster->set_lb_policy(envoy::config::cluster::v3::Cluster::CLUSTER_PROVIDED);
+          cluster->clear_load_assignment();
 
-      envoy::extensions::clusters::dynamic_modules::v3::ClusterConfig writer_config;
-      writer_config.mutable_dynamic_module_config()->set_name("cluster_filter_state_test");
-      writer_config.set_cluster_name("filter_state_writer");
+          envoy::extensions::clusters::dynamic_modules::v3::ClusterConfig writer_config;
+          writer_config.mutable_dynamic_module_config()->set_name("cluster_filter_state_test");
+          writer_config.set_cluster_name(writer_name);
 
-      Protobuf::StringValue config_proto;
-      config_proto.set_value(upstream_address);
-      std::ignore = writer_config.mutable_cluster_config()->PackFrom(config_proto);
+          Protobuf::StringValue config_proto;
+          config_proto.set_value(upstream_address);
+          std::ignore = writer_config.mutable_cluster_config()->PackFrom(config_proto);
 
-      cluster->mutable_cluster_type()->set_name("envoy.clusters.dynamic_modules");
-      std::ignore =
-          cluster->mutable_cluster_type()->mutable_typed_config()->PackFrom(writer_config);
-    });
+          cluster->mutable_cluster_type()->set_name("envoy.clusters.dynamic_modules");
+          std::ignore =
+              cluster->mutable_cluster_type()->mutable_typed_config()->PackFrom(writer_config);
+        });
 
     HttpIntegrationTest::initialize();
   }
@@ -886,6 +888,25 @@ TEST_P(DynamicModuleClusterFilterStateWriteIntegrationTest, WritesFilterStateRea
   const std::string log = waitForAccessLog(access_log_name_);
   EXPECT_THAT(log, testing::HasSubstr("written_bytes_value"));
   EXPECT_THAT(log, testing::HasSubstr("written_typed_value"));
+}
+
+// Verifies that a cluster which parks its host selection and resumes it from another thread reads
+// the request and writes its filter state on the worker during the resume, then routes the
+// request. Its choose_host reads nothing, so the value in the access log was read at resume.
+TEST_P(DynamicModuleClusterFilterStateWriteIntegrationTest, ResumedSelectionReadsAndWritesRequest) {
+  initializeWithWriter("filter_state_resume_writer");
+  codec_client_ = makeHttpConnection(makeClientConnection(lookupPort("http")));
+
+  Http::TestRequestHeaderMapImpl request_headers = default_request_headers_;
+  request_headers.addCopy("x-resume-value", "read_at_resume");
+  auto response = sendRequestAndWaitForResponse(request_headers, 0, default_response_headers_, 0);
+
+  EXPECT_TRUE(upstream_request_->complete());
+  EXPECT_TRUE(response->complete());
+  EXPECT_EQ("200", response->headers().getStatusValue());
+
+  const std::string log = waitForAccessLog(access_log_name_);
+  EXPECT_THAT(log, testing::HasSubstr("read_at_resume"));
 }
 
 // =============================================================================

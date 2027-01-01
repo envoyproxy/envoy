@@ -1033,6 +1033,10 @@ WEAK_STUB_VOID(envoy_dynamic_module_callback_cluster_lb_async_host_selection_com
                envoy_dynamic_module_type_cluster_host_envoy_ptr,
                envoy_dynamic_module_type_module_buffer)
 
+WEAK_STUB_VOID(envoy_dynamic_module_callback_cluster_lb_async_host_selection_resume,
+               envoy_dynamic_module_type_cluster_lb_envoy_ptr,
+               envoy_dynamic_module_type_cluster_lb_context_envoy_ptr, uint64_t)
+
 WEAK_STUB(envoy_dynamic_module_type_http_callout_init_result,
           envoy_dynamic_module_callback_cluster_http_callout,
           envoy_dynamic_module_type_http_callout_init_result_CannotCreateRequest,
