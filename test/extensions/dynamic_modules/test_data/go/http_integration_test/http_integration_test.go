@@ -8,6 +8,7 @@ import (
 	"github.com/envoyproxy/envoy/source/extensions/dynamic_modules/sdk/go/shared"
 
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -515,6 +516,8 @@ func (p *PanicInHookFilter) OnHttpStreamReset(uint64, shared.HttpStreamResetReas
 	// The hooks that reset the stream name where they do it, and the reset hook panics for each.
 	if strings.HasPrefix(p.config.hook, "http_stream_reset_in_") {
 		p.reached(p.config.hook)
+	} else {
+		p.reached("http_stream_reset")
 	}
 }
 
@@ -524,8 +527,6 @@ func (p *PanicInHookFilter) OnStreamComplete() {
 
 func (p *PanicInHookFilter) OnDestroy() {
 	p.handle.IncrementCounterValue(p.config.destroyed, 1)
-	// Force the GC to release the scheduler and related C resources.
-	runtime.GC()
 }
 
 // PanicInDestroyConfigFactory builds a filter whose OnDestroy panics, and whose response says

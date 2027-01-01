@@ -9,6 +9,5 @@ unless the filter sent its own local reply. A panic in a response hook or an asy
 resets the stream. The filter is not called again after that, apart from ``OnDestroy``, so a module
 that continued to serve a stream after a recovered panic in one of those hooks no longer does. A
 failed filter can also no longer continue or recreate the stream, or send a response. A panic in a
-notification hook, such as a watermark or the local reply hook, is only logged, as before. A panic
-in ``OnDestroy`` no longer leaks the filter. The change takes effect when a module is rebuilt
-against this SDK.
+notification hook, such as a watermark or the local reply hook, is only logged, as before. The
+change takes effect when a module is rebuilt against this SDK.
