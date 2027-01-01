@@ -60,6 +60,7 @@ envoy_cc_mock(
         ":io_handle_mocks",
         ":transport_socket_mocks",
         "//envoy/buffer:buffer_interface",
+        "//envoy/network:connection_handler_interface",
         "//envoy/network:connection_interface",
         "//envoy/network:drain_decision_interface",
         "//envoy/network:filter_interface",
