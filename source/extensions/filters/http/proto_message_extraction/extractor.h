@@ -3,7 +3,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <vector>
 
 #include "envoy/extensions/filters/http/proto_message_extraction/v3/config.pb.h"
 #include "envoy/extensions/filters/http/proto_message_extraction/v3/config.pb.validate.h"
@@ -26,42 +25,20 @@ using ::Envoy::Protobuf::Type;
 
 using TypeFinder = std::function<const Envoy::Protobuf::Type*(const std::string&)>;
 
-struct ExtractedMessageResult {
-  const TypeFinder* type_finder;
-
-  std::vector<::Envoy::Extensions::HttpFilters::ProtoMessageExtraction::ExtractedMessageMetadata>
-      request_data;
-  std::vector<::Envoy::Extensions::HttpFilters::ProtoMessageExtraction::ExtractedMessageMetadata>
-      response_data;
-
-  // Extracted struct with a "@type" field.
-  Protobuf::Struct request_type_struct;
-  Protobuf::Struct response_type_struct;
-};
-
+// An extractor is created once per configured gRPC method and is shared by all streams on all
+// worker threads, so it must be stateless: it returns the extraction result of a message and the
+// caller keeps what it needs of it for its own stream.
 class Extractor {
 public:
   virtual ~Extractor() = default;
 
   // Extract EXTRACT fields on a request message.
-  // It only needs to be called for the first request message and the last
-  // for a client streaming call.
-  // It can be called on every message too if callers don't know which one
-  // is the last message. It only keeps the result from the first and the last.
-  virtual void processRequest(Protobuf::field_extraction::MessageData& message) = 0;
+  virtual ExtractedMessageMetadata
+  processRequest(const Protobuf::field_extraction::MessageData& message) const = 0;
 
   // Extract EXTRACT fields on a response message.
-  // It only needs to be called for the first response message and the last
-  // for a server streaming call.
-  // It can be called on every message too if callers don't know which one
-  // is the last message. It only keeps the result from the first one the last.
-  virtual void processResponse(Protobuf::field_extraction::MessageData& message) = 0;
-
-  // NOLINTNEXTLINE(readability-identifier-naming)
-  virtual const ExtractedMessageResult& GetResult() const = 0;
-
-  // NOLINTNEXTLINE(readability-identifier-naming)
-  virtual void ClearResult() = 0;
+  virtual ExtractedMessageMetadata
+  processResponse(const Protobuf::field_extraction::MessageData& message) const = 0;
 };
 
 using ExtractorPtr = std::unique_ptr<Extractor>;

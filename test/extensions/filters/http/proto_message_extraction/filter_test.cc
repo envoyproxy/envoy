@@ -1,6 +1,8 @@
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "source/extensions/filters/http/proto_message_extraction/extractor_impl.h"
 #include "source/extensions/filters/http/proto_message_extraction/filter.h"
@@ -13,6 +15,7 @@
 #include "test/test_common/utility.h"
 
 #include "absl/log/log.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -2785,6 +2788,280 @@ TEST_F(FilterTestWithExtractDirectiveUnspecified, HappyPath) {
   // No data modification.
   checkSerializedData<apikeys::ApiKey>(*response_data, {response});
 }
+
+// The callbacks of one stream, recording the dynamic metadata that the filter sets.
+struct StreamCallbacks {
+  StreamCallbacks() {
+    ON_CALL(decoder, bufferLimit()).WillByDefault(testing::Return(UINT32_MAX));
+    ON_CALL(encoder, bufferLimit()).WillByDefault(testing::Return(UINT32_MAX));
+    ON_CALL(decoder.stream_info_, setDynamicMetadata(_, _))
+        .WillByDefault([this](const std::string&, const Envoy::Protobuf::Struct& metadata) {
+          request_metadata = metadata;
+        });
+    ON_CALL(encoder.stream_info_, setDynamicMetadata(_, _))
+        .WillByDefault([this](const std::string&, const Envoy::Protobuf::Struct& metadata) {
+          response_metadata = metadata;
+        });
+  }
+
+  testing::NiceMock<MockStreamDecoderFilterCallbacks> decoder;
+  testing::NiceMock<MockStreamEncoderFilterCallbacks> encoder;
+  Envoy::Protobuf::Struct request_metadata;
+  Envoy::Protobuf::Struct response_metadata;
+};
+
+// Returns `metadata[category][position][field]` as a string, or "" if it isn't there.
+std::string extractedValue(const Envoy::Protobuf::Struct& metadata, const std::string& category,
+                           const std::string& position, const std::string& field) {
+  const auto category_it = metadata.fields().find(category);
+  if (category_it == metadata.fields().end()) {
+    return "";
+  }
+  const auto& positions = category_it->second.struct_value().fields();
+  const auto position_it = positions.find(position);
+  if (position_it == positions.end()) {
+    return "";
+  }
+  const auto& fields = position_it->second.struct_value().fields();
+  const auto field_it = fields.find(field);
+  return field_it == fields.end() ? "" : field_it->second.string_value();
+}
+
+// The extractor of a gRPC method is created once per FilterConfig and shared by every stream of the
+// method, on every worker thread. These tests run several streams against one FilterConfig and
+// check that each stream's dynamic metadata only holds its own messages.
+class FilterTestStreamIsolation : public FilterTestBase {
+protected:
+  std::unique_ptr<Filter> makeFilter(StreamCallbacks& callbacks) {
+    auto filter = std::make_unique<Filter>(*filter_config_);
+    filter->setDecoderFilterCallbacks(callbacks.decoder);
+    filter->setEncoderFilterCallbacks(callbacks.encoder);
+    return filter;
+  }
+
+  static void sendRequestHeaders(Filter& filter, const std::string& path) {
+    TestRequestHeaderMapImpl headers{
+        {":method", "POST"}, {":path", path}, {"content-type", "application/grpc"}};
+    EXPECT_EQ(Envoy::Http::FilterHeadersStatus::Continue, filter.decodeHeaders(headers, false));
+  }
+
+  static void sendRequestMessage(Filter& filter, const CreateApiKeyRequest& request,
+                                 bool end_stream) {
+    Envoy::Buffer::InstancePtr data = Envoy::Grpc::Common::serializeToGrpcFrame(request);
+    EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter.decodeData(*data, end_stream));
+  }
+
+  static void sendResponseHeaders(Filter& filter) {
+    TestResponseHeaderMapImpl headers{{":status", "200"}, {"content-type", "application/grpc"}};
+    EXPECT_EQ(Envoy::Http::FilterHeadersStatus::Continue, filter.encodeHeaders(headers, false));
+  }
+
+  static void sendResponseMessage(Filter& filter, const ApiKey& response, bool end_stream) {
+    Envoy::Buffer::InstancePtr data = Envoy::Grpc::Common::serializeToGrpcFrame(response);
+    EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, filter.encodeData(*data, end_stream));
+  }
+
+  static void sendResponse(Filter& filter, const ApiKey& response) {
+    sendResponseHeaders(filter);
+    sendResponseMessage(filter, response, true);
+  }
+
+  static constexpr absl::string_view kStreamingConfig = R"pb(
+mode: FIRST_AND_LAST
+extraction_by_method: {
+  key: "apikeys.ApiKeys.CreateApiKeyInStream"
+  value: {
+    request_extraction_by_field: {
+      key: "parent"
+      value: EXTRACT
+    }
+    response_extraction_by_field: {
+      key: "name"
+      value: EXTRACT
+    }
+  }
+}
+    )pb";
+};
+
+// Two unary calls of the same method on one worker thread, both requests before either response,
+// as on a multiplexed HTTP/2 connection.
+TEST_F(FilterTestStreamIsolation, InterleavedUnaryStreamsKeepTheirOwnResponseMetadata) {
+  setUp();
+  StreamCallbacks callbacks_a;
+  StreamCallbacks callbacks_b;
+  std::unique_ptr<Filter> stream_a = makeFilter(callbacks_a);
+  std::unique_ptr<Filter> stream_b = makeFilter(callbacks_b);
+
+  sendRequestHeaders(*stream_a, "/apikeys.ApiKeys/CreateApiKey");
+  sendRequestMessage(*stream_a, makeCreateApiKeyRequest(R"pb(parent: "project-a")pb"), true);
+  sendRequestHeaders(*stream_b, "/apikeys.ApiKeys/CreateApiKey");
+  sendRequestMessage(*stream_b, makeCreateApiKeyRequest(R"pb(parent: "project-b")pb"), true);
+  sendResponse(*stream_a, makeCreateApiKeyResponse(R"pb(name: "key-of-a")pb"));
+  sendResponse(*stream_b, makeCreateApiKeyResponse(R"pb(name: "key-of-b")pb"));
+
+  EXPECT_EQ(extractedValue(callbacks_a.request_metadata, "requests", "first", "parent"),
+            "project-a");
+  EXPECT_EQ(extractedValue(callbacks_b.request_metadata, "requests", "first", "parent"),
+            "project-b");
+  EXPECT_EQ(extractedValue(callbacks_a.response_metadata, "responses", "first", "name"),
+            "key-of-a");
+  EXPECT_EQ(extractedValue(callbacks_b.response_metadata, "responses", "first", "name"),
+            "key-of-b");
+  checkProtoStruct(callbacks_b.response_metadata, R"pb(
+fields {
+  key: "responses"
+  value {
+    struct_value {
+      fields {
+        key: "first"
+        value {
+          struct_value {
+            fields {
+              key: "@type"
+              value {
+                string_value: "type.googleapis.com/apikeys.ApiKey"
+              }
+            }
+            fields {
+              key: "name"
+              value {
+                string_value: "key-of-b"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+)pb");
+}
+
+// Two client-streaming calls of the same method on one worker thread, with their request messages
+// interleaved.
+TEST_F(FilterTestStreamIsolation, InterleavedStreamingRequestsKeepTheirOwnRequestMetadata) {
+  setUp(kStreamingConfig);
+  StreamCallbacks callbacks_a;
+  StreamCallbacks callbacks_b;
+  std::unique_ptr<Filter> stream_a = makeFilter(callbacks_a);
+  std::unique_ptr<Filter> stream_b = makeFilter(callbacks_b);
+
+  sendRequestHeaders(*stream_a, "/apikeys.ApiKeys/CreateApiKeyInStream");
+  sendRequestMessage(*stream_a, makeCreateApiKeyRequest(R"pb(parent: "a-1")pb"), false);
+  sendRequestHeaders(*stream_b, "/apikeys.ApiKeys/CreateApiKeyInStream");
+  sendRequestMessage(*stream_b, makeCreateApiKeyRequest(R"pb(parent: "b-1")pb"), false);
+  sendRequestMessage(*stream_a, makeCreateApiKeyRequest(R"pb(parent: "a-2")pb"), true);
+  sendRequestMessage(*stream_b, makeCreateApiKeyRequest(R"pb(parent: "b-2")pb"), true);
+
+  EXPECT_EQ(extractedValue(callbacks_a.request_metadata, "requests", "first", "parent"), "a-1");
+  EXPECT_EQ(extractedValue(callbacks_a.request_metadata, "requests", "last", "parent"), "a-2");
+  EXPECT_EQ(extractedValue(callbacks_b.request_metadata, "requests", "first", "parent"), "b-1");
+  EXPECT_EQ(extractedValue(callbacks_b.request_metadata, "requests", "last", "parent"), "b-2");
+}
+
+// Two server-streaming calls of the same method on one worker thread, with their response messages
+// interleaved.
+TEST_F(FilterTestStreamIsolation, InterleavedStreamingResponsesKeepTheirOwnResponseMetadata) {
+  setUp(kStreamingConfig);
+  StreamCallbacks callbacks_a;
+  StreamCallbacks callbacks_b;
+  std::unique_ptr<Filter> stream_a = makeFilter(callbacks_a);
+  std::unique_ptr<Filter> stream_b = makeFilter(callbacks_b);
+
+  sendRequestHeaders(*stream_a, "/apikeys.ApiKeys/CreateApiKeyInStream");
+  sendRequestMessage(*stream_a, makeCreateApiKeyRequest(R"pb(parent: "project-a")pb"), true);
+  sendRequestHeaders(*stream_b, "/apikeys.ApiKeys/CreateApiKeyInStream");
+  sendRequestMessage(*stream_b, makeCreateApiKeyRequest(R"pb(parent: "project-b")pb"), true);
+
+  sendResponseHeaders(*stream_a);
+  sendResponseMessage(*stream_a, makeCreateApiKeyResponse(R"pb(name: "a-1")pb"), false);
+  sendResponseHeaders(*stream_b);
+  sendResponseMessage(*stream_b, makeCreateApiKeyResponse(R"pb(name: "b-1")pb"), false);
+  sendResponseMessage(*stream_a, makeCreateApiKeyResponse(R"pb(name: "a-2")pb"), true);
+  sendResponseMessage(*stream_b, makeCreateApiKeyResponse(R"pb(name: "b-2")pb"), true);
+
+  EXPECT_EQ(extractedValue(callbacks_a.response_metadata, "responses", "first", "name"), "a-1");
+  EXPECT_EQ(extractedValue(callbacks_a.response_metadata, "responses", "last", "name"), "a-2");
+  EXPECT_EQ(extractedValue(callbacks_b.response_metadata, "responses", "first", "name"), "b-1");
+  EXPECT_EQ(extractedValue(callbacks_b.response_metadata, "responses", "last", "name"), "b-2");
+}
+
+// All the messages of a direction arrive in one buffer that also ends it, so the first message has
+// to be kept until the last one is processed.
+TEST_F(FilterTestStreamIsolation, MessagesInOneFinalBufferSetFirstAndLast) {
+  setUp(kStreamingConfig);
+  StreamCallbacks callbacks;
+  std::unique_ptr<Filter> stream = makeFilter(callbacks);
+
+  sendRequestHeaders(*stream, "/apikeys.ApiKeys/CreateApiKeyInStream");
+  Envoy::Buffer::OwnedImpl request_data;
+  for (absl::string_view pb :
+       {R"pb(parent: "p-1")pb", R"pb(parent: "p-2")pb", R"pb(parent: "p-3")pb"}) {
+    request_data.move(*Envoy::Grpc::Common::serializeToGrpcFrame(makeCreateApiKeyRequest(pb)));
+  }
+  EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, stream->decodeData(request_data, true));
+
+  sendResponseHeaders(*stream);
+  Envoy::Buffer::OwnedImpl response_data;
+  for (absl::string_view pb : {R"pb(name: "n-1")pb", R"pb(name: "n-2")pb", R"pb(name: "n-3")pb"}) {
+    response_data.move(*Envoy::Grpc::Common::serializeToGrpcFrame(makeCreateApiKeyResponse(pb)));
+  }
+  EXPECT_EQ(Envoy::Http::FilterDataStatus::Continue, stream->encodeData(response_data, true));
+
+  EXPECT_EQ(extractedValue(callbacks.request_metadata, "requests", "first", "parent"), "p-1");
+  EXPECT_EQ(extractedValue(callbacks.request_metadata, "requests", "last", "parent"), "p-3");
+  EXPECT_EQ(extractedValue(callbacks.response_metadata, "responses", "first", "name"), "n-1");
+  EXPECT_EQ(extractedValue(callbacks.response_metadata, "responses", "last", "name"), "n-3");
+}
+
+// Unary calls of the same method on several threads at once, as on Envoy's worker threads, which
+// share the FilterConfig.
+TEST_F(FilterTestStreamIsolation, StreamsOnConcurrentThreadsKeepTheirOwnMetadata) {
+  setUp();
+  constexpr int kThreads = 4;
+  constexpr int kStreamsPerThread = 2000;
+  std::atomic<int> streams_with_foreign_metadata{0};
+
+  // Runs unary calls one after another on the calling thread and counts the streams whose
+  // metadata isn't exactly their own single request and response.
+  auto run_streams = [this, &streams_with_foreign_metadata](int t) {
+    const std::string parent = absl::StrCat("project-", t);
+    const std::string name = absl::StrCat("key-", t);
+    const CreateApiKeyRequest request =
+        makeCreateApiKeyRequest(absl::StrCat("parent: \"", parent, "\""));
+    const ApiKey response = makeCreateApiKeyResponse(absl::StrCat("name: \"", name, "\""));
+    StreamCallbacks callbacks;
+    for (int i = 0; i < kStreamsPerThread; ++i) {
+      callbacks.request_metadata.Clear();
+      callbacks.response_metadata.Clear();
+      std::unique_ptr<Filter> filter = makeFilter(callbacks);
+      sendRequestHeaders(*filter, "/apikeys.ApiKeys/CreateApiKey");
+      sendRequestMessage(*filter, request, true);
+      sendResponse(*filter, response);
+
+      const Envoy::Protobuf::Struct& req = callbacks.request_metadata;
+      const Envoy::Protobuf::Struct& resp = callbacks.response_metadata;
+      if (extractedValue(req, "requests", "first", "parent") != parent ||
+          !extractedValue(req, "requests", "last", "parent").empty() ||
+          extractedValue(resp, "responses", "first", "name") != name ||
+          !extractedValue(resp, "responses", "last", "name").empty()) {
+        ++streams_with_foreign_metadata;
+      }
+    }
+  };
+
+  std::vector<Envoy::Thread::ThreadPtr> threads;
+  for (int t = 0; t < kThreads; ++t) {
+    threads.push_back(api_->threadFactory().createThread([&run_streams, t]() { run_streams(t); }));
+  }
+  for (Envoy::Thread::ThreadPtr& thread : threads) {
+    thread->join();
+  }
+
+  EXPECT_EQ(streams_with_foreign_metadata.load(), 0);
+}
+
 } // namespace
 
 } // namespace ProtoMessageExtraction

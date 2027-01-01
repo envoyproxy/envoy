@@ -366,6 +366,77 @@ TEST_P(IntegrationTest, ExtractRepeatedStringField) {
 })");
 }
 
+// Two unary calls of the same method on one HTTP/2 connection, and so on one worker thread. Both
+// requests reach the upstream before either response comes back. Each access log entry must only
+// hold the messages of its own stream.
+TEST_P(IntegrationTest, ConcurrentUnaryStreamsKeepTheirOwnMetadata) {
+  codec_client_ = makeHttpConnection(lookupPort("http"));
+  auto request_headers = Http::TestRequestHeaderMapImpl{{":method", "POST"},
+                                                        {":path", "/apikeys.ApiKeys/CreateApiKey"},
+                                                        {"content-type", "application/grpc"},
+                                                        {":authority", "host"},
+                                                        {":scheme", "http"}};
+
+  Envoy::Buffer::InstancePtr request_data_a = Envoy::Grpc::Common::serializeToGrpcFrame(
+      makeCreateApiKeyRequest(R"pb(parent: "project-a")pb"));
+  auto response_a = codec_client_->makeRequestWithBody(request_headers, request_data_a->toString());
+  waitForNextUpstreamRequest();
+  FakeStreamPtr upstream_request_a = std::move(upstream_request_);
+
+  Envoy::Buffer::InstancePtr request_data_b = Envoy::Grpc::Common::serializeToGrpcFrame(
+      makeCreateApiKeyRequest(R"pb(parent: "project-b")pb"));
+  auto response_b = codec_client_->makeRequestWithBody(request_headers, request_data_b->toString());
+  waitForNextUpstreamRequest();
+  FakeStreamPtr upstream_request_b = std::move(upstream_request_);
+
+  const Envoy::Http::TestResponseHeaderMapImpl response_headers{
+      {":status", "200"}, {"grpc-status", "1"}, {"content-type", "application/grpc"}};
+
+  // Stream A is answered first.
+  Envoy::Buffer::InstancePtr response_data_a = Envoy::Grpc::Common::serializeToGrpcFrame(
+      makeCreateApiKeyResponse(R"pb(name: "key-of-a")pb"));
+  upstream_request_a->encodeHeaders(response_headers, false);
+  upstream_request_a->encodeData(*response_data_a, true);
+  ASSERT_TRUE(response_a->waitForEndStream());
+  compareJson(waitForAccessLog(access_log_name_, 0), R"(
+{
+  "requests": {
+    "first": {
+      "@type": "type.googleapis.com/apikeys.CreateApiKeyRequest",
+      "parent": "project-a"
+    }
+  },
+  "responses": {
+    "first": {
+      "@type": "type.googleapis.com/apikeys.ApiKey",
+      "name": "key-of-a"
+    }
+  }
+})");
+
+  // Then stream B.
+  Envoy::Buffer::InstancePtr response_data_b = Envoy::Grpc::Common::serializeToGrpcFrame(
+      makeCreateApiKeyResponse(R"pb(name: "key-of-b")pb"));
+  upstream_request_b->encodeHeaders(response_headers, false);
+  upstream_request_b->encodeData(*response_data_b, true);
+  ASSERT_TRUE(response_b->waitForEndStream());
+  compareJson(waitForAccessLog(access_log_name_, 1), R"(
+{
+  "requests": {
+    "first": {
+      "@type": "type.googleapis.com/apikeys.CreateApiKeyRequest",
+      "parent": "project-b"
+    }
+  },
+  "responses": {
+    "first": {
+      "@type": "type.googleapis.com/apikeys.ApiKey",
+      "name": "key-of-b"
+    }
+  }
+})");
+}
+
 INSTANTIATE_TEST_SUITE_P(Protocols, IntegrationTest,
                          testing::ValuesIn(HttpProtocolIntegrationTest::getProtocolTestParams(
                              /*downstream_protocols=*/{Http::CodecType::HTTP2},

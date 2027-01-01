@@ -36,16 +36,11 @@ public:
   //  called.
   absl::Status init();
 
-  void processRequest(Protobuf::field_extraction::MessageData& message) override;
+  ExtractedMessageMetadata
+  processRequest(const Protobuf::field_extraction::MessageData& message) const override;
 
-  void processResponse(Protobuf::field_extraction::MessageData& message) override;
-
-  const ExtractedMessageResult& GetResult() const override { return result_; }
-
-  void ClearResult() override {
-    result_.request_data.clear();
-    result_.response_data.clear();
-  }
+  ExtractedMessageMetadata
+  processResponse(const Protobuf::field_extraction::MessageData& message) const override;
 
 private:
   const envoy::extensions::filters::http::proto_message_extraction::v3::MethodExtraction&
@@ -61,7 +56,6 @@ private:
 
   FieldPathToExtractType response_field_path_to_extract_type_;
 
-  ExtractedMessageResult result_;
   std::unique_ptr<ProtoExtractorInterface> request_extractor_;
   std::unique_ptr<ProtoExtractorInterface> response_extractor_;
 };

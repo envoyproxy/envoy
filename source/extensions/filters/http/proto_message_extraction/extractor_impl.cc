@@ -10,10 +10,8 @@
 #include "source/extensions/filters/http/proto_message_extraction/extraction_util/proto_extractor_interface.h"
 #include "source/extensions/filters/http/proto_message_extraction/extractor.h"
 
-#include "absl/base/attributes.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
-#include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "grpc_transcoding/type_helper.h"
@@ -34,32 +32,11 @@ using ::Envoy::Extensions::HttpFilters::ProtoMessageExtraction::ExtractedMessage
 using ::proto_processing_lib::proto_scrubber::ScrubberContext;
 using Protobuf::field_extraction::FieldValueExtractorFactory;
 
-// The type property value that will be included into the converted Struct.
-constexpr char kTypeProperty[] = "@type";
-
-ABSL_CONST_INIT const char* const kTypeServiceBaseUrl = "type.googleapis.com";
-
-void extract(ProtoExtractorInterface& extractor, Protobuf::field_extraction::MessageData& message,
-             std::vector<ExtractedMessageMetadata>& vect) {
+ExtractedMessageMetadata extract(const ProtoExtractorInterface& extractor,
+                                 const Protobuf::field_extraction::MessageData& message) {
   ExtractedMessageMetadata data = extractor.ExtractMessage(message);
   ENVOY_LOG_MISC(debug, "Extracted fields: {}", data.extracted_message->DebugString());
-
-  // Only need to keep the result from the first and the last.
-  // Always overwrite the 2nd result as the last one.
-  if (vect.size() < 2) {
-    vect.push_back(std::move(data));
-  } else {
-    // copy and override the second one as the last one.
-    vect[1] = std::move(data);
-  }
-}
-
-std::string getFullTypeWithUrl(absl::string_view simple_type) {
-  return absl::StrCat(kTypeServiceBaseUrl, "/", simple_type);
-}
-
-void fillStructWithType(const ::Envoy::Protobuf::Type& type, ::Envoy::Protobuf::Struct& out) {
-  (*out.mutable_fields())[kTypeProperty].set_string_value(getFullTypeWithUrl(type.name()));
+  return data;
 }
 
 ExtractedMessageDirective typeMapping(const MethodExtraction::ExtractDirective& type) {
@@ -117,18 +94,17 @@ absl::Status ExtractorImpl::init() {
   response_extractor_ = ProtoExtractor::Create(ScrubberContext::kResponseScrubbing, &type_helper_,
                                                type_finder_(response_type_url_),
                                                response_field_path_to_extract_type_);
-
-  fillStructWithType(*type_finder_(request_type_url_), result_.request_type_struct);
-  fillStructWithType(*type_finder_(response_type_url_), result_.response_type_struct);
   return absl::OkStatus();
 }
 
-void ExtractorImpl::processRequest(Protobuf::field_extraction::MessageData& message) {
-  extract(*request_extractor_, message, result_.request_data);
+ExtractedMessageMetadata
+ExtractorImpl::processRequest(const Protobuf::field_extraction::MessageData& message) const {
+  return extract(*request_extractor_, message);
 }
 
-void ExtractorImpl::processResponse(Protobuf::field_extraction::MessageData& message) {
-  extract(*response_extractor_, message, result_.response_data);
+ExtractedMessageMetadata
+ExtractorImpl::processResponse(const Protobuf::field_extraction::MessageData& message) const {
+  return extract(*response_extractor_, message);
 }
 } // namespace ProtoMessageExtraction
 } // namespace HttpFilters
