@@ -15729,7 +15729,10 @@ uint32_t envoy_dynamic_module_callback_lb_context_get_host_selection_retry_count
  * envoy_dynamic_module_callback_lb_context_should_select_another_host checks whether the
  * load balancer should reject the given host and retry selection. This is used during retries
  * to avoid selecting hosts that were already attempted. The host is identified by priority
- * and index within all hosts at that priority.
+ * and index within all hosts at that priority. This is not the index that
+ * envoy_dynamic_module_on_lb_choose_host returns, which is within the healthy hosts, so a module
+ * that checks the host it is about to return uses
+ * envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host instead.
  *
  * @param lb_envoy_ptr is the pointer to the Envoy load balancer object.
  * @param context_envoy_ptr is the pointer to the LoadBalancerContext.
@@ -15739,6 +15742,28 @@ uint32_t envoy_dynamic_module_callback_lb_context_get_host_selection_retry_count
  */
 ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
 bool envoy_dynamic_module_callback_lb_context_should_select_another_host(
+    envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr,
+    envoy_dynamic_module_type_lb_context_envoy_ptr context_envoy_ptr, uint32_t priority,
+    size_t index);
+
+/**
+ * envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host checks whether the
+ * load balancer should reject the given host and retry selection, as
+ * envoy_dynamic_module_callback_lb_context_should_select_another_host does, for a host identified
+ * by priority and index within the healthy hosts at that priority. This is the index that
+ * envoy_dynamic_module_on_lb_choose_host returns, so a module that bounds its retry loop with
+ * envoy_dynamic_module_callback_lb_context_get_host_selection_retry_count passes the priority and
+ * index it is about to return.
+ *
+ * @param lb_envoy_ptr is the pointer to the Envoy load balancer object.
+ * @param context_envoy_ptr is the pointer to the LoadBalancerContext.
+ * @param priority is the priority level.
+ * @param index is the index of the host within the healthy hosts at the given priority.
+ * @return true if the host should be rejected and selection retried, false otherwise, including
+ * when a pointer is null or the priority or index is out of range.
+ */
+ENVOY_DYNAMIC_MODULE_CALLBACK_EXPORT
+bool envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
     envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr,
     envoy_dynamic_module_type_lb_context_envoy_ptr context_envoy_ptr, uint32_t priority,
     size_t index);

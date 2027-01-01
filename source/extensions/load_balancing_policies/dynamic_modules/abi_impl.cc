@@ -408,6 +408,24 @@ bool envoy_dynamic_module_callback_lb_context_should_select_another_host(
   return getContext(context_envoy_ptr)->shouldSelectAnotherHost(*hosts[index]);
 }
 
+bool envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
+    envoy_dynamic_module_type_lb_envoy_ptr lb_envoy_ptr,
+    envoy_dynamic_module_type_lb_context_envoy_ptr context_envoy_ptr, uint32_t priority,
+    size_t index) {
+  if (lb_envoy_ptr == nullptr || context_envoy_ptr == nullptr) {
+    return false;
+  }
+  const auto& host_sets = getLb(lb_envoy_ptr)->prioritySet().hostSetsPerPriority();
+  if (priority >= host_sets.size()) {
+    return false;
+  }
+  const auto& healthy_hosts = host_sets[priority]->healthyHosts();
+  if (index >= healthy_hosts.size()) {
+    return false;
+  }
+  return getContext(context_envoy_ptr)->shouldSelectAnotherHost(*healthy_hosts[index]);
+}
+
 bool envoy_dynamic_module_callback_lb_context_get_override_host(
     envoy_dynamic_module_type_lb_context_envoy_ptr context_envoy_ptr,
     envoy_dynamic_module_type_envoy_buffer* address, bool* strict) {

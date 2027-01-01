@@ -7993,6 +7993,46 @@ fn test_lb_context_get_override_host() {
   assert!(!result.1);
 }
 
+// Answers false for every host, so a method that calls the all hosts check instead of the healthy
+// one fails the healthy check's assertions.
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_context_should_select_another_host(
+  _lb_envoy_ptr: abi::envoy_dynamic_module_type_lb_envoy_ptr,
+  _context_envoy_ptr: abi::envoy_dynamic_module_type_lb_context_envoy_ptr,
+  _priority: u32,
+  _index: usize,
+) -> bool {
+  false
+}
+
+// Answers true only for priority 1 and healthy index 2, whatever the pointers, so a test can tell
+// which arguments the SDK passed through and whether it called Envoy at all.
+#[no_mangle]
+pub extern "C" fn envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host(
+  _lb_envoy_ptr: abi::envoy_dynamic_module_type_lb_envoy_ptr,
+  _context_envoy_ptr: abi::envoy_dynamic_module_type_lb_context_envoy_ptr,
+  priority: u32,
+  index: usize,
+) -> bool {
+  priority == 1 && index == 2
+}
+
+#[test]
+fn test_lb_context_should_select_another_healthy_host_passes_priority_and_index() {
+  let lb_ptr = std::ptr::NonNull::<std::os::raw::c_void>::dangling().as_ptr();
+  let context_ptr = std::ptr::NonNull::<std::os::raw::c_void>::dangling().as_ptr();
+  let envoy_lb = load_balancer::EnvoyLoadBalancerImpl::new(lb_ptr, context_ptr);
+  assert!(envoy_lb.context_should_select_another_healthy_host(1, 2));
+  assert!(!envoy_lb.context_should_select_another_healthy_host(2, 1));
+  assert!(!envoy_lb.context_should_select_another_healthy_host(1, 0));
+
+  // A null load balancer or context answers false without calling Envoy.
+  let no_lb = load_balancer::EnvoyLoadBalancerImpl::new(std::ptr::null_mut(), context_ptr);
+  assert!(!no_lb.context_should_select_another_healthy_host(1, 2));
+  let no_context = load_balancer::EnvoyLoadBalancerImpl::new(lb_ptr, std::ptr::null_mut());
+  assert!(!no_context.context_should_select_another_healthy_host(1, 2));
+}
+
 // =============================================================================
 // CatchUnwind Tests
 // =============================================================================

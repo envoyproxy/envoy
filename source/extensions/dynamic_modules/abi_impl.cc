@@ -1108,6 +1108,10 @@ WEAK_STUB(bool, envoy_dynamic_module_callback_lb_context_should_select_another_h
           envoy_dynamic_module_type_lb_envoy_ptr, envoy_dynamic_module_type_lb_context_envoy_ptr,
           uint32_t, size_t)
 
+WEAK_STUB(bool, envoy_dynamic_module_callback_lb_context_should_select_another_healthy_host, false,
+          envoy_dynamic_module_type_lb_envoy_ptr, envoy_dynamic_module_type_lb_context_envoy_ptr,
+          uint32_t, size_t)
+
 WEAK_STUB(bool, envoy_dynamic_module_callback_lb_context_get_override_host, false,
           envoy_dynamic_module_type_lb_context_envoy_ptr, envoy_dynamic_module_type_envoy_buffer*,
           bool*)
