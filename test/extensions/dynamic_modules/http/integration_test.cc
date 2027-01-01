@@ -283,8 +283,10 @@ typed_config:
 // TODO(wbpcode): address sanitizer cannot handle the cross shared libraries vptr casts.
 // and we need to figure out a way to fix it.
 auto DynamicModulesIntegrationTestValues = testing::Values("rust", "rust_static", "go", "cpp");
+constexpr absl::string_view TerminalFilterModuleLanguage = "cpp";
 #else
 auto DynamicModulesIntegrationTestValues = testing::Values("rust", "rust_static", "go");
+constexpr absl::string_view TerminalFilterModuleLanguage = "go";
 #endif
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1853,7 +1855,14 @@ public:
       )EOF");
   }
 
-  void SetUp() override { HttpIntegrationTest::initialize(); }
+  void SetUp() override {
+    TestEnvironment::setEnvVar("ENVOY_DYNAMIC_MODULES_SEARCH_PATH",
+                               TestEnvironment::substitute(absl::StrCat(
+                                   "{{ test_rundir }}/test/extensions/dynamic_modules/test_data/",
+                                   TerminalFilterModuleLanguage)),
+                               1);
+    HttpIntegrationTest::initialize();
+  }
 };
 
 INSTANTIATE_TEST_SUITE_P(IpVersions, DynamicModulesTerminalIntegrationTest,
