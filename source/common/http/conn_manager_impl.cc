@@ -50,6 +50,7 @@
 #include "source/common/network/drain_close_util.h"
 #include "source/common/network/utility.h"
 #include "source/common/router/config_impl.h"
+#include "source/common/runtime/extensible_runtime.h"
 #include "source/common/runtime/runtime_features.h"
 #include "source/common/stats/timespan_impl.h"
 #include "source/common/stream_info/utility.h"
@@ -1603,6 +1604,9 @@ void ConnectionManagerImpl::ActiveStream::decodeHeaders(RequestHeaderMapSharedPt
                                connection_manager_.read_callbacks_->connection().dispatcher());
   request_headers_ = std::move(headers);
   filter_manager_.requestHeadersInitialized();
+  // Let the extensible runtime provider, if any, set up its request-level state before the
+  // headers are processed.
+  ExtensibleRuntime::onRequestHeaders(*request_headers_, filter_manager_.streamInfo());
   if (request_header_timer_ != nullptr) {
     request_header_timer_->disableTimer();
     request_header_timer_.reset();

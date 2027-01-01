@@ -16,6 +16,7 @@
 
 #include "source/common/common/linked_object.h"
 #include "source/common/listener_manager/active_tcp_socket.h"
+#include "source/common/runtime/extensible_runtime.h"
 #include "source/server/active_listener_base.h"
 
 namespace Envoy {
@@ -84,6 +85,9 @@ public:
   getBalancedHandlerByAddress(const Network::Address::Instance& address) PURE;
 
   void onSocketAccepted(std::unique_ptr<ActiveTcpSocket> active_socket) {
+    // Let the extensible runtime provider, if any, set up its connection-level state before the
+    // listener filters run.
+    ExtensibleRuntime::onConnectionAccepted(active_socket->socket(), active_socket->streamInfo());
     // Create and run the filters
     if (config_->filterChainFactory().createListenerFilterChain(*active_socket)) {
       active_socket->startFilterChain();
