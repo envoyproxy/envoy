@@ -702,14 +702,27 @@ TEST_F(RocketmqConnectionManagerTest, OnDataRequestHandlersRejectNullHeader) {
 
   // Each of these request codes dispatches to a handler that reads a typed custom header. With the
   // RPC flag set the header is null; the handler must reject the request without crashing.
-  // 35 == UnregisterClient, 38 == GetConsumerListByGroup, 50 == PopMessage, 51 == AckMessage.
-  for (const int code : {35, 38, 50, 51}) {
+  // 35 == UnregisterClient, 38 == GetConsumerListByGroup, 50 == PopMessage, 51 == AckMessage,
+  // 105 == GetRouteInfoByTopic.
+  for (const int code : {35, 38, 50, 51, 105}) {
     appendJsonHeaderFrame(
         buffer_,
         fmt::format(R"({{"code":{},"version":1,"opaque":1,"flag":1,"language":"JAVA"}})", code));
     EXPECT_EQ(conn_manager_->onData(buffer_, false), Network::FilterStatus::StopIteration);
     buffer_.drain(buffer_.length());
   }
+}
+
+TEST_F(RocketmqConnectionManagerTest, OnGetTopicRouteRejectsMissingHeader) {
+  initializeFilter();
+
+  // code 105 == GetRouteInfoByTopic, without extFields.
+  appendJsonHeaderFrame(buffer_, R"({"code":105,"version":1,"opaque":1,"flag":0})");
+  EXPECT_EQ(conn_manager_->onData(buffer_, false), Network::FilterStatus::StopIteration);
+  EXPECT_EQ(1U, store_.counter("test.request").value());
+  EXPECT_EQ(0U, store_.counter("test.get_topic_route").value());
+
+  buffer_.drain(buffer_.length());
 }
 
 TEST_F(RocketmqConnectionManagerTest, OnUnregisterClientRejectsEmptyClientId) {

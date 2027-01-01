@@ -1,8 +1,14 @@
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "source/common/common/empty_string.h"
 #include "source/common/common/enum_to_int.h"
 #include "source/common/network/address_impl.h"
 #include "source/common/protobuf/utility.h"
 
+#include "absl/strings/str_cat.h"
 #include "contrib/rocketmq_proxy/filters/network/source/codec.h"
 #include "contrib/rocketmq_proxy/filters/network/test/utility.h"
 #include "gmock/gmock.h"
@@ -175,6 +181,79 @@ TEST_F(RocketmqCodecTest, DecodeFlagMissing) {
   EXPECT_FALSE(underflow);
   EXPECT_TRUE(has_error);
   EXPECT_TRUE(cmd == nullptr);
+}
+
+// Requests without a valid custom header are decoded, but the custom header is not set.
+TEST_F(RocketmqCodecTest, DecodeRequestWithInvalidCustomHeader) {
+  const std::vector<std::pair<RequestCode, std::string>> invalid_headers = {
+      // The custom header is missing.
+      {RequestCode::SendMessage, ""},
+      {RequestCode::SendMessageV2, ""},
+      {RequestCode::GetRouteInfoByTopic, ""},
+      {RequestCode::UnregisterClient, ""},
+      {RequestCode::GetConsumerListByGroup, ""},
+      {RequestCode::PopMessage, ""},
+      {RequestCode::AckMessage, ""},
+      // Required fields are missing.
+      {RequestCode::SendMessage, R"(, "extFields": {})"},
+      {RequestCode::SendMessageV2, R"(, "extFields": {"a": "group", "b": "topic"})"},
+      {RequestCode::GetRouteInfoByTopic, R"(, "extFields": {})"},
+      {RequestCode::UnregisterClient, R"(, "extFields": {"clientID": "id"})"},
+      {RequestCode::GetConsumerListByGroup, R"(, "extFields": {})"},
+      {RequestCode::PopMessage, R"(, "extFields": {"consumerGroup": "group"})"},
+      {RequestCode::AckMessage, R"(, "extFields": {"topic": "topic"})"},
+      // The custom header is not an object.
+      {RequestCode::GetRouteInfoByTopic, R"(, "extFields": "topic")"},
+      // Fields are not integers or are out of range.
+      {RequestCode::AckMessage, R"(, "extFields": {"consumerGroup": "group", "topic": "topic",
+        "queueId": "abc", "extraInfo": "info", "offset": 1})"},
+      {RequestCode::AckMessage, R"(, "extFields": {"consumerGroup": "group", "topic": "topic",
+        "queueId": "99999999999", "extraInfo": "info", "offset": 1})"},
+      {RequestCode::AckMessage, R"(, "extFields": {"consumerGroup": "group", "topic": "topic",
+        "queueId": 2147483648, "extraInfo": "info", "offset": 1})"},
+      {RequestCode::AckMessage, R"(, "extFields": {"consumerGroup": "group", "topic": "topic",
+        "queueId": 1, "extraInfo": "info", "offset": -1e300})"},
+  };
+
+  for (const auto& [code, ext_fields] : invalid_headers) {
+    const std::string json =
+        absl::StrCat(R"({"code": )", enumToSignedInt(code),
+                     R"(, "version": 252, "opaque": 6, "flag": 0)", ext_fields, "}");
+    SCOPED_TRACE(json);
+    Buffer::OwnedImpl buffer;
+    buffer.writeBEInt<int32_t>(4 + json.size());
+    buffer.writeBEInt<int32_t>(json.size());
+    buffer.add(json);
+
+    bool underflow = false;
+    bool has_error = false;
+    RemotingCommandPtr request = Decoder::decode(buffer, underflow, has_error);
+
+    EXPECT_FALSE(underflow);
+    EXPECT_FALSE(has_error);
+    ASSERT_NE(nullptr, request);
+    EXPECT_EQ(nullptr, request->customHeader());
+  }
+}
+
+TEST_F(RocketmqCodecTest, DecodeRequestWithIntegerLimits) {
+  const std::string json = R"({"code": 51, "version": 252, "opaque": 6, "flag": 0,
+      "extFields": {"consumerGroup": "group", "topic": "topic", "queueId": -2147483648,
+      "extraInfo": "info", "offset": "9223372036854775807"}})";
+  Buffer::OwnedImpl buffer;
+  buffer.writeBEInt<int32_t>(4 + json.size());
+  buffer.writeBEInt<int32_t>(json.size());
+  buffer.add(json);
+
+  bool underflow = false;
+  bool has_error = false;
+  RemotingCommandPtr request = Decoder::decode(buffer, underflow, has_error);
+
+  ASSERT_NE(nullptr, request);
+  const auto* header = request->typedCustomHeader<AckMessageRequestHeader>();
+  ASSERT_NE(nullptr, header);
+  EXPECT_EQ(std::numeric_limits<int32_t>::min(), header->queueId());
+  EXPECT_EQ(std::numeric_limits<int64_t>::max(), header->offset());
 }
 
 TEST_F(RocketmqCodecTest, DecodeRequestSendMessage) {

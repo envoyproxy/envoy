@@ -159,6 +159,12 @@ void ConnectionManager::sendResponseToDownstream(RemotingCommandPtr& response) {
 }
 
 void ConnectionManager::onGetTopicRoute(RemotingCommandPtr request) {
+  if (request->typedCustomHeader<GetRouteInfoRequestHeader>() == nullptr) {
+    ENVOY_CONN_LOG(error, "rocketmq_proxy: get topic route request without a valid header",
+                   read_callbacks_->connection());
+    onError(request, "Malformed get topic route request");
+    return;
+  }
   createActiveMessage(request).onQueryTopicRoute();
   stats_.get_topic_route_.inc();
 }
