@@ -2423,6 +2423,48 @@ TEST_P(ReverseConnectionClusterHttp1IntegrationTest, RequestUsesOnlyItsWorkersTu
   drainListeners();
 }
 
+// The responder can send a request before the initiator has read the handshake response, so both
+// can arrive in one read. The initiator serves that request without waiting for more bytes.
+TEST_P(ReverseConnectionClusterHttp1IntegrationTest, RequestCoalescedWithHandshakeResponse) {
+  DISABLE_IF_ADMIN_DISABLED;
+  FakeUpstreamConfig responder_config(timeSystem());
+  FakeUpstream responder(0, version_, responder_config);
+  config_helper_.addConfigModifier([&](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    configureReverseTunnelSetup(bootstrap, loopbackAddress(), /*tunnel_listener_port=*/0,
+                                "test-node-id", "test-cluster-id", "test-tenant-id", nullptr,
+                                nullptr,
+                                /*add_lua_host_id_filter=*/true, /*ping_interval_seconds=*/60);
+    useHttp1Tunnels(bootstrap, Http1TunnelConfig());
+    for (auto& cluster : *bootstrap.mutable_static_resources()->mutable_clusters()) {
+      if (cluster.name() == "tunnel_cluster") {
+        cluster.mutable_load_assignment()
+            ->mutable_endpoints(0)
+            ->mutable_lb_endpoints(0)
+            ->mutable_endpoint()
+            ->mutable_address()
+            ->mutable_socket_address()
+            ->set_port_value(responder.localAddress()->ip()->port());
+      }
+    }
+  });
+  initialize();
+
+  FakeRawConnectionPtr tunnel;
+  ASSERT_TRUE(responder.waitForRawConnection(tunnel));
+  ASSERT_TRUE(tunnel->waitForData(FakeRawConnection::waitForInexactMatch("\r\n\r\n")));
+  tunnel->clearData();
+  ASSERT_TRUE(tunnel->write("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"
+                            "GET /test/long/url HTTP/1.1\r\nhost: host\r\n\r\n"));
+
+  waitForNextUpstreamRequest();
+  upstream_request_->encodeHeaders(default_response_headers_, true);
+  ASSERT_TRUE(tunnel->waitForData(FakeRawConnection::waitForInexactMatch("HTTP/1.1 200 OK")));
+
+  cleanupUpstreamAndDownstream();
+  test_server_.reset();
+  ASSERT_TRUE(tunnel->waitForDisconnect());
+}
+
 // A connect-failure retry turns a pool miss into a success once a tunnel frees within the retry
 // budget. The second request misses while the only tunnel is busy, retries, and rides the tunnel
 // after the first request completes.
