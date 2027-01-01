@@ -359,6 +359,8 @@ message GrpcService {
   // be injected. For more information, including details on header value syntax, see the
   // documentation on :ref:`custom request headers
   // <config_http_conn_man_headers_custom_request_headers>`.
+  //
+  // Values for binary metadata headers (keys ending in ``-bin``) must be Base64-encoded.
   repeated HeaderValue initial_metadata = 5;
 
   // Optional default retry policy for RPCs or streams initiated toward this gRPC service.

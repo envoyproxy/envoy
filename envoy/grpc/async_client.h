@@ -120,6 +120,7 @@ public:
 
   /**
    * Called when populating the headers to send with initial metadata.
+   * Values for binary metadata headers (keys ending in "-bin") must be Base64-encoded.
    * @param metadata initial metadata reference.
    */
   virtual void onCreateInitialMetadata(Http::RequestHeaderMap& metadata) PURE;
@@ -154,6 +155,7 @@ public:
 
   /**
    * Called when populating the headers to send with initial metadata.
+   * Values for binary metadata headers (keys ending in "-bin") must be Base64-encoded.
    * @param metadata initial metadata reference.
    */
   virtual void onCreateInitialMetadata(Http::RequestHeaderMap& metadata) PURE;

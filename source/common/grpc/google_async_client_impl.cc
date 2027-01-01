@@ -1,5 +1,7 @@
 #include "source/common/grpc/google_async_client_impl.h"
 
+#include <vector>
+
 #include "envoy/common/time.h"
 #include "envoy/config/core/v3/grpc_service.pb.h"
 #include "envoy/http/protocol.h"
@@ -14,16 +16,44 @@
 #include "source/common/grpc/google_grpc_creds_impl.h"
 #include "source/common/grpc/google_grpc_utils.h"
 #include "source/common/router/header_parser.h"
+#include "source/common/runtime/runtime_features.h"
 #include "source/common/tracing/http_tracer_impl.h"
 
+#include "absl/strings/ascii.h"
+#include "absl/strings/escaping.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_split.h"
 #include "grpcpp/support/proto_buffer_reader.h"
 
 namespace Envoy {
 namespace Grpc {
 namespace {
 static constexpr int DefaultBufferLimitBytes = 1024 * 1024;
+
+absl::StatusOr<std::vector<std::string>> decodeBinaryHeaderValue(absl::string_view value) {
+  std::vector<std::string> decoded_values;
+  // The "gRPC over HTTP2" spec states that implementations must split binary headers on "," before
+  // decoding Base64-encoded values.
+  for (absl::string_view part : absl::StrSplit(value, ',')) {
+    part = absl::StripAsciiWhitespace(part);
+    // Reject interior spaces because `absl::Base64Unescape()` will silently ignore them.  If we
+    // didn't reject these inputs, we would decode "foo bar" as four bytes, which libgrpc would
+    // later encode as "foobag".
+    if (absl::c_any_of(part, absl::ascii_isspace)) {
+      return absl::InvalidArgumentError(
+          "Comma-separated binary header value contained interior whitespace");
+    }
+    std::string decoded;
+    if (!absl::Base64Unescape(part, &decoded)) {
+      return absl::InvalidArgumentError("Failed to decode binary header value as Base64");
+    }
+    decoded_values.push_back(std::move(decoded));
+  }
+  return decoded_values;
 }
+
+} // namespace
 
 GoogleAsyncClientThreadLocal::GoogleAsyncClientThreadLocal(Api::Api& api)
     : completion_thread_(api.threadFactory().createThread([this] { completionThread(); },
@@ -224,9 +254,27 @@ void GoogleAsyncStreamImpl::initialize(bool /*buffer_body_for_retry*/) {
   );
   current_span_->injectContext(trace_context, upstream_context);
   callbacks_.onCreateInitialMetadata(*initial_metadata);
-  initial_metadata->iterate([this](const Http::HeaderEntry& header) {
-    ctxt_.AddMetadata(std::string(header.key().getStringView()),
-                      std::string(header.value().getStringView()));
+  const bool decode_bin_headers = Runtime::runtimeFeatureEnabled(
+      "envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map");
+  initial_metadata->iterate([this, decode_bin_headers](const Http::HeaderEntry& header) {
+    const absl::string_view key = header.key().getStringView();
+    const absl::string_view value = header.value().getStringView();
+    if (!decode_bin_headers || !absl::EndsWith(key, "-bin")) {
+      ctxt_.AddMetadata(std::string(key), std::string(value));
+      return Http::HeaderMap::Iterate::Continue;
+    }
+    absl::StatusOr<std::vector<std::string>> decoded_values = decodeBinaryHeaderValue(value);
+    if (!decoded_values.ok()) {
+      ENVOY_LOG_EVERY_POW_2(warn,
+                            "Failed to decode binary header value of '{}': {}; sending raw value",
+                            key, decoded_values.status());
+      ctxt_.AddMetadata(std::string(key), std::string(value));
+      return Http::HeaderMap::Iterate::Continue;
+    }
+    const std::string key_str(key);
+    for (const std::string& decoded : *decoded_values) {
+      ctxt_.AddMetadata(key_str, decoded);
+    }
     return Http::HeaderMap::Iterate::Continue;
   });
   // Invoke stub call.
