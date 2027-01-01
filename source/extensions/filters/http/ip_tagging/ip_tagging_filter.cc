@@ -258,7 +258,8 @@ Http::FilterHeadersStatus IpTaggingFilter::decodeHeaders(Http::RequestHeaderMap&
   }
 
   std::vector<std::string> tags;
-  if (loaded->trie != nullptr) {
+  const auto& remote_address = callbacks_->streamInfo().downstreamAddressProvider().remoteAddress();
+  if (loaded->trie != nullptr && remote_address != nullptr && remote_address->ip() != nullptr) {
     tags =
         loaded->trie->getData(callbacks_->streamInfo().downstreamAddressProvider().remoteAddress());
   }
