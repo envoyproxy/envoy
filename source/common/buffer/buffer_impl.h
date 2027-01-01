@@ -170,6 +170,11 @@ public:
   uint64_t dataSize() const { return reservable_ - data_; }
 
   /**
+   * @return the total capacity in bytes of the slice's backing storage.
+   */
+  uint64_t capacity() const { return capacity_; }
+
+  /**
    * Remove the first `size` bytes of usable content. Runs in O(1) time.
    * @param size number of bytes to remove. If greater than data_size(), the result is undefined.
    */
