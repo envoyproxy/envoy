@@ -164,6 +164,9 @@ public:
   // listener filter chain pair is the owner of the connections
   OwnedActiveStreamListenerBase& listener_;
   const Network::FilterChain& filter_chain_;
+  // Keeps a filter chain that can be replaced while its connections remain open, if any, until the
+  // connections are destroyed.
+  const std::shared_ptr<const void> filter_chain_owner_;
   // Owned connections.
   std::list<std::unique_ptr<ActiveTcpConnection>> connections_;
 };

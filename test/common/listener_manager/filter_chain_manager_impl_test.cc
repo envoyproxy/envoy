@@ -1349,6 +1349,32 @@ TEST_P(FilterChainManagerImplTest, FcdsLocalFilterChainUpdateDrainsReplacedVersi
   EXPECT_THAT(local->update(filter_chain), IsOkAndHolds(false));
 }
 
+// The connections of a worker own the version of an FCDS filter chain that they use, so it is
+// destroyed once both the manager and the connections release it.
+TEST_P(FilterChainManagerImplTest, FcdsFilterChainIsOwnedByItsConnections) {
+  NiceMock<MockListenerComponentFactory> listener_component_factory;
+  auto fcds_shared_manager = createFcdsSharedManager(listener_component_factory);
+  setupFcdsUpdateMocks(listener_component_factory);
+  envoy::config::listener::v3::FilterChain filter_chain;
+  filter_chain.set_name("chain");
+  FcdsLocalSubscriptionHandleSharedPtr local =
+      addLocalFilterChain(*fcds_shared_manager, filter_chain);
+  flushFcdsTlsUpdate();
+
+  const std::weak_ptr<Network::DrainableFilterChain> weak_filter_chain =
+      fcds_shared_manager->activeFilterChain("chain");
+  std::shared_ptr<const void> connections = weak_filter_chain.lock()->ownerForConnections();
+  ASSERT_NE(connections, nullptr);
+
+  local->remove();
+  local.reset();
+  flushFcdsTlsUpdate();
+  EXPECT_FALSE(weak_filter_chain.expired());
+
+  connections.reset();
+  EXPECT_TRUE(weak_filter_chain.expired());
+}
+
 // The subscription of a local caller keeps its filter chain once no listener uses it, and a removal
 // drains the listeners that do. A listener that uses the name after the removal waits for the next
 // write.
