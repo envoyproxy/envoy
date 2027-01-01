@@ -141,9 +141,11 @@ private:
    * Called when the server is terminated. This calls any outstanding
    * callbacks to be called. If nextChunk is called after termination,
    * its callback is called false for the second arg, indicating
-   * end of stream.
+   * end of stream. Returns the active request so the caller can destroy it
+   * after releasing PtrSet::mutex_, in case its destructor drops another
+   * AdminResponse and reenters detachResponse().
    */
-  void terminate();
+  Server::Admin::RequestPtr terminate();
 
   void requestHeaders();
   void requestNextChunk();

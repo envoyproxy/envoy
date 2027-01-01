@@ -403,4 +403,40 @@ TEST_F(AdminStreamingTest, TerminateReleasesRequestOnMainThread) {
   response.reset();
 }
 
+// A request destroyed during terminateAdminRequests() may drop the last reference to another
+// AdminResponse, whose destructor reenters PtrSet::detachResponse(). Destroy requests only after
+// releasing PtrSet::mutex_ so this does not deadlock.
+TEST_F(AdminStreamingTest, TerminateRequestDestructorDetachesOtherResponse) {
+  AdminResponseSharedPtr secondary = streamingResponse();
+  waitForHeaders(secondary);
+  absl::Notification main_synced;
+  main_common_->dispatcherForTest().post([&main_synced]() { main_synced.Notify(); });
+  main_synced.WaitForNotification();
+  auto secondary_holder = std::make_shared<AdminResponseSharedPtr>(std::move(secondary));
+  ASSERT_EQ(1, (*secondary_holder).use_count());
+
+  destroy_hook_ = [secondary_holder]() { secondary_holder->reset(); };
+  AdminResponseSharedPtr primary = streamingResponse();
+  waitForHeaders(primary);
+
+  EXPECT_TRUE(quitAndWait());
+  EXPECT_EQ(nullptr, *secondary_holder);
+}
+
+// Retaining a /stats response past server shutdown must remain safe when the response is released
+// after stats_store_ has been destroyed.
+TEST_F(AdminStreamingTest, RetainedStatsResponseReleasedAfterShutdown) {
+  AdminResponseSharedPtr response = streamingResponse("/stats");
+  absl::Notification headers_notify;
+  Http::Code code = Http::Code::InternalServerError;
+  response->getHeaders([&headers_notify, &code](Http::Code status, Http::ResponseHeaderMap&) {
+    code = status;
+    headers_notify.Notify();
+  });
+  headers_notify.WaitForNotification();
+  EXPECT_EQ(Http::Code::OK, code);
+  EXPECT_TRUE(quitAndWait());
+  response.reset();
+}
+
 } // namespace Envoy
