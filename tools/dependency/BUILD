@@ -6,7 +6,7 @@ load("@envoy_toolshed//dependency:macros.bzl", "release_date_updater")
 load("@envoy_toolshed//dependency:reachability.bzl", "dependency_reachability")
 load("@envoy_toolshed//dependency:sbom.bzl", "cyclonedx_sbom")
 load("@envoy_toolshed//dependency/cve:macros.bzl", "cve_scan")
-load("@rules_python//python:defs.bzl", "py_test")
+load("@rules_python//python:defs.bzl", "py_library", "py_test")
 load("@rules_python//python/entry_points:py_console_script_binary.bzl", "py_console_script_binary")
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 load(":reachability.bzl", "WASM_RUNTIME_FLAG", "envoy_dependency_reachability", "with_optional_features")
@@ -253,6 +253,17 @@ cyclonedx_sbom(
 build_test(
     name = "sbom_test",
     targets = [":sbom"],
+)
+
+py_library(
+    name = "image_sbom_lib",
+    srcs = ["image_sbom.py"],
+)
+
+py_test(
+    name = "image_sbom_test",
+    srcs = ["image_sbom_test.py"],
+    deps = [":image_sbom_lib"],
 )
 
 py_test(

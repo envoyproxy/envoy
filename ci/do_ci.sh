@@ -827,6 +827,9 @@ case $CI_TARGET in
         echo "dependency SBOM..."
         bazel test "${BAZEL_BUILD_OPTIONS[@]}" \
               //tools/dependency:sbom_test
+        echo "dependency image SBOM attachment..."
+        bazel test "${BAZEL_BUILD_OPTIONS[@]}" \
+              //tools/dependency:image_sbom_test
         echo "dependency graph structure..."
         hermetic_jq
         "${ENVOY_SRCDIR}/tools/dependency/validate_graph_structure.sh"
