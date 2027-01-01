@@ -2092,11 +2092,30 @@ VirtualHostImpl::VirtualHostImpl(const envoy::config::route::v3::VirtualHost& vi
     }
   } else {
     routes_.reserve(virtual_host.routes().size());
+    // A small table is as fast to scan, so do not spend memory on an index for it.
+    constexpr int MinRoutesForIndex = 8;
+    if (virtual_host.routes().size() >= MinRoutesForIndex &&
+        Runtime::runtimeFeatureEnabled("envoy.reloadable_features.route_index")) {
+      route_index_ = std::make_unique<RouteIndex>();
+    }
     for (const auto& route : virtual_host.routes()) {
       auto route_or_error = RouteCreator::createAndValidateRoute(
           route, shared_virtual_host_, factory_context, validator, init_manager, validate_clusters,
           build_context);
       SET_AND_RETURN_IF_NOT_OK(route_or_error.status(), creation_status);
+
+      if (route_index_ != nullptr) {
+        const uint32_t position = routes_.size();
+        const auto& match = route.match();
+        const bool case_sensitive = PROTOBUF_GET_WRAPPED_OR_DEFAULT(match, case_sensitive, true);
+        if (case_sensitive && match.has_prefix()) {
+          route_index_->addPrefix(match.prefix(), position);
+        } else if (case_sensitive && match.has_path()) {
+          route_index_->addExact(match.path(), position);
+        } else {
+          route_index_->addAlwaysCheck(position);
+        }
+      }
       routes_.emplace_back(route_or_error.value());
     }
   }
@@ -2113,12 +2132,33 @@ VirtualHostImpl::VirtualHostImpl(const envoy::config::route::v3::VirtualHost& vi
 VirtualHostMatchResult VirtualHostImpl::getRouteFromRoutes(
     const RouteCallback& cb, const RouteMatchContext& route_match_context,
     const StreamInfo::StreamInfo& stream_info, uint64_t random_value,
-    absl::Span<const RouteEntryImplBaseConstSharedPtr> routes) const {
+    absl::Span<const RouteEntryImplBaseConstSharedPtr> routes, const RouteIndex* index) const {
   const Http::RequestHeaderMap& headers = route_match_context.headers();
   const RouteSpecifierSpan config_specifiers =
       shared_virtual_host_->globalRouteConfig().routeSpecifiers();
 
-  for (auto route = routes.begin(); route != routes.end(); ++route) {
+  RouteIndex::Candidates candidates;
+  if (index != nullptr) {
+    candidates = index->candidates(route_match_context.sanitizedPathWithoutQuery());
+    // The linear scan is cheaper per route, so use it if the index cannot rule out much.
+    if (candidates.size() > routes.size() / 2) {
+      index = nullptr;
+    }
+  }
+
+  for (uint32_t i = 0;; ++i) {
+    // Without an index, every route is a candidate.
+    uint32_t position = i;
+    if (index != nullptr) {
+      const std::optional<uint32_t> candidate = candidates.next();
+      if (!candidate.has_value()) {
+        break;
+      }
+      position = *candidate;
+    } else if (i >= routes.size()) {
+      break;
+    }
+    const auto route = routes.begin() + position;
     if (!headers.Path() && !(*route)->supportsPathlessHeaders()) {
       continue;
     }
@@ -2234,7 +2274,8 @@ VirtualHostImpl::getRouteFromEntries(const RouteCallback& cb, const Http::Reques
   }
 
   // Check for a route that matches the request.
-  return getRouteFromRoutes(cb, route_match_context, stream_info, random_value, routes_);
+  return getRouteFromRoutes(cb, route_match_context, stream_info, random_value, routes_,
+                            route_index_.get());
 }
 
 const VirtualHostImpl* RouteMatcher::findWildcardVirtualHost(
