@@ -35,10 +35,9 @@ message DefaultSocketInterface {
 // are submitted to the submission queue (SQ) and completions are reaped from the completion
 // queue (CQ) via an eventfd integrated with the worker's event loop.
 //
-// .. warning::
+// .. note::
 //
-//   ``io_uring`` support is experimental and its performance characteristics depend heavily on
-//   the kernel version.
+//   The performance characteristics of ``io_uring`` depend heavily on the kernel version.
 //
 // [#next-free-field: 8]
 message IoUringOptions {

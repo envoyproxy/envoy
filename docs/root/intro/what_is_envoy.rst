@@ -46,7 +46,7 @@ clients and target servers can be bridged. The recommended service to service co
 HTTP/2 between all Envoys to create a mesh of persistent connections that requests and responses can
 be multiplexed over.
 
-**HTTP/3 support (currently in alpha):** As of 1.19.0, Envoy now supports HTTP/3 upstream and downstream,
+**HTTP/3 support:** As of 1.19.0, Envoy supports HTTP/3 upstream and downstream,
 and translating between any combination of HTTP/1.1, HTTP/2 and HTTP/3 in either direction.
 
 **HTTP L7 routing:** When operating in HTTP mode, Envoy supports a

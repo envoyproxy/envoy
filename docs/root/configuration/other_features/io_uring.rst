@@ -5,10 +5,6 @@ io_uring
 
 * :ref:`v3 API reference <envoy_v3_api_msg_extensions.network.socket_interface.v3.IoUringOptions>`
 
-.. attention::
-
-  io_uring is experimental and is currently under active development.
-
 .. note::
 
   This feature is not supported on Windows.
