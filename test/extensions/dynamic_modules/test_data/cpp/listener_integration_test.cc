@@ -1,4 +1,8 @@
+#include <atomic>
 #include <cassert>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
 
 #include "source/extensions/dynamic_modules/sdk/cpp/sdk_listener.h"
 
@@ -173,6 +177,48 @@ public:
 };
 
 REGISTER_LISTENER_FILTER_CONFIG_FACTORY(LoadShedPointConfigFactory, "load_shed_point");
+
+// The filters and factories of throw_on_destroy that the SDK freed although their onDestroy threw.
+std::atomic<uint64_t> freed_throw_on_destroy_filters{0};
+std::atomic<uint64_t> freed_throw_on_destroy_factories{0};
+
+extern "C" uint64_t throw_on_destroy_freed_filters() {
+  return freed_throw_on_destroy_filters.load();
+}
+
+extern "C" uint64_t throw_on_destroy_freed_factories() {
+  return freed_throw_on_destroy_factories.load();
+}
+
+// A filter and a factory whose onDestroy throws, such as on a refused allocation, so that the
+// destroy hooks of the SDK can be checked to free them anyway.
+class ThrowOnDestroyFilter : public ListenerFilter {
+public:
+  ~ThrowOnDestroyFilter() override { freed_throw_on_destroy_filters.fetch_add(1); }
+
+  ListenerFilterStatus onAccept() override { return ListenerFilterStatus::Continue; }
+  void onDestroy() override { throw std::runtime_error("onDestroy failed on purpose"); }
+};
+
+class ThrowOnDestroyFactory : public ListenerFilterFactory {
+public:
+  ~ThrowOnDestroyFactory() override { freed_throw_on_destroy_factories.fetch_add(1); }
+
+  std::unique_ptr<ListenerFilter> create(ListenerFilterHandle&) override {
+    return std::make_unique<ThrowOnDestroyFilter>();
+  }
+  void onDestroy() override { throw std::runtime_error("onDestroy failed on purpose"); }
+};
+
+class ThrowOnDestroyConfigFactory : public ListenerFilterConfigFactory {
+public:
+  std::unique_ptr<ListenerFilterFactory> create(ListenerFilterConfigHandle&,
+                                                std::string_view) override {
+    return std::make_unique<ThrowOnDestroyFactory>();
+  }
+};
+
+REGISTER_LISTENER_FILTER_CONFIG_FACTORY(ThrowOnDestroyConfigFactory, "throw_on_destroy");
 
 class PendingTaskFilter : public ListenerFilter {
 public:

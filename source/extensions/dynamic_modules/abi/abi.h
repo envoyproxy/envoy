@@ -713,6 +713,21 @@ typedef enum envoy_dynamic_module_type_upstream_timing_event {
  */
 typedef void* envoy_dynamic_module_type_load_shed_point_envoy_ptr;
 
+/**
+ * envoy_dynamic_module_type_memory_usage is the memory that a module reports through
+ * envoy_dynamic_module_on_program_get_memory_usage.
+ */
+typedef struct envoy_dynamic_module_type_memory_usage {
+  // The bytes that the module has reserved for its allocations, which its memory limit caps. This
+  // can exceed its live allocations by the memory that its allocator holds in reserve, such as the
+  // credit that it reserved for its threads and has not allocated yet. A module without a memory
+  // limit, or one that does not reserve memory for its allocations, reports its best count of the
+  // bytes of memory that it holds.
+  uint64_t reserved_bytes;
+  // The allocations that the module refused under its memory limit since it was loaded.
+  uint64_t refused_allocations;
+} envoy_dynamic_module_type_memory_usage;
+
 // =============================================================================
 // Common Event Hooks
 // =============================================================================
@@ -742,6 +757,65 @@ typedef void* envoy_dynamic_module_type_load_shed_point_envoy_ptr;
  * was built against. Null means the error and the load fails.
  */
 envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program_init(void);
+
+/**
+ * envoy_dynamic_module_on_program_get_memory_usage is called by Envoy to get the memory that the
+ * module uses, which Envoy reports in the dynamic_modules.memory statistics.
+ *
+ * Optional. Returns false when the module does not track its memory. Envoy calls it only after
+ * envoy_dynamic_module_on_program_init succeeded, on any thread that loads or releases the module
+ * and on the main thread, so it can only call the callbacks that any thread can call, such as the
+ * logging callbacks. Envoy never runs two calls of it at once, but a call can run while other hooks
+ * of the module run on other threads. The last call, when Envoy releases the module, comes before
+ * Envoy unloads it. Loading and releasing any module wait while it runs, so it must return
+ * promptly, must not load or release a module, and must not wait for a lock that the module holds
+ * while it calls Envoy.
+ *
+ * @param usage is where the module writes its memory usage. Envoy owns it, and it is only valid
+ * until this function returns.
+ * @return true if the module wrote its memory usage to usage, false if it does not track its
+ * memory.
+ */
+bool envoy_dynamic_module_on_program_get_memory_usage(
+    envoy_dynamic_module_type_memory_usage* usage);
+
+/**
+ * envoy_dynamic_module_on_program_set_memory_limit is called by Envoy to set or remove the memory
+ * limit that the module enforces, which the memory_limit_bytes field of DynamicModuleConfig
+ * configures.
+ *
+ * Each configuration that loads the module requests the limit that its memory_limit_bytes holds,
+ * for as long as Envoy keeps that configuration, and the module enforces the strictest limit that
+ * the configurations Envoy keeps request. Envoy calls this function when that limit changes: with a
+ * stricter limit when it loads a configuration that requests one, before it creates any extension
+ * configuration of that load, with a looser limit when it releases the configuration that
+ * requested the strictest one, and with 0 when it releases the last configuration that requests a
+ * limit. Envoy passes 0 only after the module accepted a limit from it. A module that also sets a
+ * limit of its own on the same allocator has it overwritten when Envoy sets one and cleared when
+ * Envoy removes it, so a module does not set its own limit when its configurations set
+ * memory_limit_bytes.
+ *
+ * Optional. Envoy calls it only after envoy_dynamic_module_on_program_init succeeded, from the
+ * thread that loads or releases a configuration of the module, which can be any thread, while
+ * other threads of the module may allocate and free memory, so it can only call the callbacks that
+ * any thread can call, such as the logging callbacks. Envoy never runs two calls of it at once.
+ * Loading and releasing any module wait while it runs, so it must return promptly, must not load or
+ * release a module, and must not wait for a lock that the module holds while it calls Envoy. A load
+ * whose configuration requests a stricter limit fails when the module does not export this
+ * function or this function returns false.
+ *
+ * @param limit_bytes is the memory limit in bytes, at most 2^62, or 0 to remove the limit that
+ * Envoy set. Under a limit, the module refuses any allocation that would make the bytes it counts
+ * against the limit exceed it.
+ * @return true if the module enforces the limit or removed it, false if it does not support memory
+ * limits or rejects this one, for example because it already holds more memory than the limit. A
+ * module that returns false keeps the limit it enforced before. Envoy logs a looser limit or a
+ * removal that the module refuses and keeps treating the previous limit as applied. A module that
+ * refused to remove its limit when Envoy released the last configuration that requested one keeps
+ * it, also while it stays loaded with no configuration, and Envoy passes it the limit of the next
+ * configuration that requests one, even a looser one.
+ */
+bool envoy_dynamic_module_on_program_set_memory_limit(uint64_t limit_bytes);
 
 // =============================================================================
 // Common Callbacks

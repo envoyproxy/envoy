@@ -10,6 +10,12 @@ envoy_dynamic_module_type_abi_version_module_ptr envoy_dynamic_module_on_program
   return envoy_dynamic_modules_abi_version;
 }
 
+// Accepts every memory limit, so that a configuration can set one.
+bool envoy_dynamic_module_on_program_set_memory_limit(uint64_t limit_bytes) {
+  (void)limit_bytes;
+  return true;
+}
+
 envoy_dynamic_module_type_formatter_config_module_ptr
 envoy_dynamic_module_on_formatter_config_new(
     envoy_dynamic_module_type_formatter_config_envoy_ptr formatter_config_envoy_ptr,

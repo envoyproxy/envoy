@@ -21,6 +21,7 @@ envoy_extension_cc_test(
     data = [
         "//test/extensions/dynamic_modules/test_data/c:no_http_config_new",
         "//test/extensions/dynamic_modules/test_data/c:no_op",
+        "//test/extensions/dynamic_modules/test_data/c:program_memory_limit",
     ],
     extension_names = ["envoy.filters.http.dynamic_modules"],
     rbe_pool = {

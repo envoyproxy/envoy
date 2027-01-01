@@ -1,11 +1,16 @@
 #pragma once
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -33,15 +38,44 @@ static_assert(__is_layout_compatible(HeaderView, envoy_dynamic_module_type_modul
 #endif
 
 // Logs an exception caught at the ABI boundary at error level so a failure inside a module hook
-// stays visible.
+// stays visible. The exception can be a refused allocation, so the message is formatted on the
+// stack, and a message too long for it in memory from malloc, which a memory limit does not count.
+// The message is truncated only when malloc fails too.
 inline void logAbiException(const char* function_name, const char* what) {
-  std::string message(function_name);
-  message += ": caught exception at the ABI boundary: ";
-  message += what;
+  const auto format = [function_name, what](char* buffer, size_t size) {
+    return std::snprintf(buffer, size, "%s: caught exception at the ABI boundary: %s",
+                         function_name, what);
+  };
+  char stack_message[512];
+  const int length = format(stack_message, sizeof(stack_message));
+  const char* message = stack_message;
+  size_t message_length =
+      static_cast<size_t>(std::clamp<int>(length, 0, sizeof(stack_message) - 1));
+  std::unique_ptr<char, decltype(&std::free)> long_message(nullptr, &std::free);
+  if (length >= static_cast<int>(sizeof(stack_message))) {
+    long_message.reset(static_cast<char*>(std::malloc(static_cast<size_t>(length) + 1)));
+    if (long_message != nullptr) {
+      format(long_message.get(), static_cast<size_t>(length) + 1);
+      message = long_message.get();
+      message_length = static_cast<size_t>(length);
+    }
+  }
   envoy_dynamic_module_callback_log_v2(
       envoy_dynamic_module_type_log_level_Error,
-      envoy_dynamic_module_type_module_buffer{message.data(), message.size()},
+      envoy_dynamic_module_type_module_buffer{message, message_length},
       envoy_dynamic_module_type_module_buffer{nullptr, 0}, 0);
+}
+
+// Whether to log the std::bad_alloc that a hook just threw, which is a refused allocation when the
+// module is at its memory limit. Such a module can fail a hook on every request, so only the first,
+// the second, the fourth and so on are logged, while the module's memory statistics count every
+// refusal. A std::bad_array_new_length is a bug in the module, so the barriers log each one. The
+// count is hidden, so that each module keeps its own rather than sharing the first copy that the
+// dynamic linker finds.
+[[gnu::visibility("hidden")]] inline bool shouldLogRefusedAllocation() {
+  static std::atomic<uint64_t> refused{0};
+  const uint64_t count = refused.fetch_add(1, std::memory_order_relaxed) + 1;
+  return (count & (count - 1)) == 0;
 }
 
 // Runs a module hook body and returns fail_closed if it throws, so a module exception never crosses
@@ -52,6 +86,12 @@ auto failClosed(const char* function_name, Fail&& fail_closed, Body&& body) noex
     -> decltype(body()) {
   try {
     return body();
+  } catch (const std::bad_array_new_length& e) {
+    logAbiException(function_name, e.what());
+  } catch (const std::bad_alloc& e) {
+    if (shouldLogRefusedAllocation()) {
+      logAbiException(function_name, e.what());
+    }
   } catch (const std::exception& e) {
     logAbiException(function_name, e.what());
   } catch (...) {
@@ -64,6 +104,12 @@ auto failClosed(const char* function_name, Fail&& fail_closed, Body&& body) noex
 template <class Body> void failClosedVoid(const char* function_name, Body&& body) noexcept {
   try {
     body();
+  } catch (const std::bad_array_new_length& e) {
+    logAbiException(function_name, e.what());
+  } catch (const std::bad_alloc& e) {
+    if (shouldLogRefusedAllocation()) {
+      logAbiException(function_name, e.what());
+    }
   } catch (const std::exception& e) {
     logAbiException(function_name, e.what());
   } catch (...) {

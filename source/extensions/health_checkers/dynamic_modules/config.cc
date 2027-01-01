@@ -32,6 +32,9 @@ Upstream::HealthCheckerSharedPtr DynamicModuleHealthCheckerFactory::createCustom
     throw EnvoyException(absl::StrCat("Failed to load dynamic module: ",
                                       dynamic_module_or_error.status().message()));
   }
+  THROW_IF_NOT_OK(Extensions::DynamicModules::applyConfiguredMemoryLimit(
+      module_config, **dynamic_module_or_error, context.serverFactoryContext(),
+      proto_config.health_checker_name()));
 
   // Use knownAnyToBytes() to properly handle StringValue/BytesValue/Struct types.
   std::string health_checker_config_str;

@@ -5,6 +5,7 @@
 #include "source/extensions/upstreams/http/dynamic_modules/config.h"
 #include "source/extensions/upstreams/http/dynamic_modules/upstream_request.h"
 
+#include "test/extensions/dynamic_modules/util.h"
 #include "test/mocks/event/mocks.h"
 #include "test/mocks/router/mocks.h"
 #include "test/mocks/router/router_filter_interface.h"
@@ -1055,6 +1056,17 @@ TEST_F(DynamicModuleGenericConnPoolFactoryTest, CreateSuccess) {
   ASSERT_OK(options);
   ASSERT_NE(options.value(), nullptr);
   EXPECT_NE(createGenericConnPool(options.value()), nullptr);
+}
+
+// The cluster options count a memory limit that the module does not accept on the server context.
+TEST_F(DynamicModuleGenericConnPoolFactoryTest, MemoryLimitUnsupported) {
+  auto config = createProtoConfig();
+  config.mutable_dynamic_module_config()->mutable_memory_limit_bytes()->set_value(1 << 20);
+  EXPECT_THAT(createClusterOptions(config),
+              HasStatusMessage(testing::HasSubstr(
+                  "does not export envoy_dynamic_module_on_program_set_memory_limit")));
+  EXPECT_EQ(1U, ::Envoy::Extensions::DynamicModules::failureCounter(
+                    server_context_.scope(), "memory_limit_error", "test_bridge"));
 }
 
 // Load the module via the ``module.local.filename`` data source instead of by name. The cluster
