@@ -1228,7 +1228,12 @@ pub enum envoy_dynamic_module_type_http_body_type {
 #[repr(u32)]
 /** envoy_dynamic_module_type_on_http_filter_request_headers_status represents the status of the
  filter after processing the HTTP request headers. This corresponds to `FilterHeadersStatus` in
- envoy/http/filter.h.*/
+ envoy/http/filter.h.
+
+ `ContinueAndDontEndStream` is only for headers that end the stream. The filters after this one
+ see the headers without the end of the stream, and the module then ends the stream with a body
+ through envoy_dynamic_module_callback_http_inject_request_data, whose documentation names the
+ filter chains where a later filter can end the request first.*/
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum envoy_dynamic_module_type_on_http_filter_request_headers_status {
     Continue = 0,
@@ -1260,7 +1265,11 @@ pub enum envoy_dynamic_module_type_on_http_filter_request_trailers_status {
 #[repr(u32)]
 /** envoy_dynamic_module_type_on_http_filter_response_headers_status represents the status of the
  filter after processing the HTTP response headers. This corresponds to `FilterHeadersStatus` in
- envoy/http/filter.h.*/
+ envoy/http/filter.h.
+
+ `ContinueAndDontEndStream` is only for headers that end the stream. The filters after this one
+ see the headers without the end of the stream, and the module then ends the stream with a body
+ through envoy_dynamic_module_callback_http_inject_response_data.*/
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum envoy_dynamic_module_type_on_http_filter_response_headers_status {
     Continue = 0,
@@ -1518,7 +1527,7 @@ unsafe extern "C" {
 
  The stream is already complete, so Envoy drops every call the module makes from here on to send a
  response, reset the stream, recreate the stream, send an immediate go away, continue the filter
- chain or append to a buffered body.
+ chain, append to a buffered body or inject body data.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
@@ -1911,8 +1920,8 @@ unsafe extern "C" {
 
  A local reply is already in progress while this hook runs, so Envoy drops every call the module
  makes from inside it to send a response, reset the stream, recreate the stream, send an
- immediate go away, continue the filter chain or append to a buffered body. Return
- ContinueAndResetStream to reset the stream.
+ immediate go away, continue the filter chain, append to a buffered body or inject body data.
+ Return ContinueAndResetStream to reset the stream.
 
  @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
  corresponding HTTP filter.
@@ -2804,6 +2813,77 @@ unsafe extern "C" {
  otherwise.*/
     pub fn envoy_dynamic_module_callback_http_received_buffered_response_body(
         filter_envoy_ptr: envoy_dynamic_module_type_http_filter_envoy_ptr,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_http_inject_request_data is called by the module to send the given
+ data to the filters after this one as request body, without the HTTP connection manager's
+ buffering. This corresponds to `injectDecodedDataToFilterChain` in envoy/http/filter.h.
+
+ A module uses it to end a request whose headers hook returned `ContinueAndDontEndStream`, or to
+ pass on body data it held by returning `StopIterationNoBuffer` from the request body hook. The
+ last call for the request sets end_stream. Data cannot be followed by injected trailers, so a
+ module that injects the end of the request stops any body or trailers the request still carries
+ at its own hooks. A module whose request trailers hook returned StopIteration may inject data
+ without the end ahead of the held trailers, and then continues the request to send them on. A
+ module that stopped all iteration at the request headers continues the request instead, since
+ Envoy still holds the body for it.
+
+ Call it from outside the filter chain, such as from the scheduled or the HTTP callout done event
+ hook. A call from inside one of this filter's request or response headers, body or trailers
+ hooks or its watermark hooks is dropped, since Envoy would be re-entered while it iterates. So is
+ a call before the request headers reached this filter, which would pass them on past an earlier
+ filter that still stops them, a call after the end of the request passed this filter, a call
+ that ends the request before this filter holds the end, which it does once a headers hook
+ returned `ContinueAndDontEndStream` or a body hook held the last chunk with
+ `StopIterationNoBuffer`, a call after this filter sent a local reply or its own response, a call
+ from the local reply hook, and a call from or after the stream complete hook.
+
+ While the runtime guard ``envoy.reloadable_features.filter_manager_per_filter_buffer`` is off, a
+ later filter that stopped the request headers and resumes before the injection sends the request
+ on without the data, a filter manager issue that
+ https://github.com/envoyproxy/envoy/issues/50010 tracks, so a module that injects runs after any
+ filter that stops the request headers. The same holds for the response.
+
+ Envoy does not slow injected request data down when the upstream backs up, and the ABI has no
+ upstream watermark hook yet, so a module bounds the request data it holds and injects itself.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
+ corresponding HTTP filter.
+ @param data is the body data to inject. Envoy copies it before this returns.
+ @param end_stream is true if this data ends the request.
+ @return true if Envoy passed the data toward the filters after this one, false if the call was
+ dropped. Envoy can still drop data it passed on, such as after another filter's local reply or a
+ reset that has not completed the stream yet.*/
+    pub fn envoy_dynamic_module_callback_http_inject_request_data(
+        filter_envoy_ptr: envoy_dynamic_module_type_http_filter_envoy_ptr,
+        data: envoy_dynamic_module_type_module_buffer,
+        end_stream: bool,
+    ) -> bool;
+}
+#[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]
+unsafe extern "C" {
+    /** envoy_dynamic_module_callback_http_inject_response_data is the response counterpart of
+ envoy_dynamic_module_callback_http_inject_request_data, and corresponds to
+ `injectEncodedDataToFilterChain` in envoy/http/filter.h. It ends a response whose headers hook
+ returned `ContinueAndDontEndStream`, or passes on body data the response body hook held with
+ `StopIterationNoBuffer`. It is dropped in the same cases, with the response in place of the
+ request. A module that sends its own response uses
+ envoy_dynamic_module_callback_http_send_response_data instead. A module that injects a large
+ response body stops on the downstream above write buffer high watermark hook and resumes from a
+ scheduled event after the below low watermark hook.
+
+ @param filter_envoy_ptr is the pointer to the DynamicModuleHttpFilter object of the
+ corresponding HTTP filter.
+ @param data is the body data to inject. Envoy copies it before this returns.
+ @param end_stream is true if this data ends the response.
+ @return true if Envoy passed the data toward the filters after this one, false if the call was
+ dropped. Envoy can still drop data it passed on, as for the request.*/
+    pub fn envoy_dynamic_module_callback_http_inject_response_data(
+        filter_envoy_ptr: envoy_dynamic_module_type_http_filter_envoy_ptr,
+        data: envoy_dynamic_module_type_module_buffer,
+        end_stream: bool,
     ) -> bool;
 }
 #[cfg_attr(envoy_dynamic_module_dll, link(name = "envoy", kind = "raw-dylib"))]

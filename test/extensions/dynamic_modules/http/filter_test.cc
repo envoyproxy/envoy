@@ -5348,6 +5348,490 @@ TEST_F(DynamicModuleHttpFilterContinueTest, ResponseTrailersAfterALocalResponseI
   filter_->continueEncoding();
 }
 
+namespace {
+
+// What the injecting test hooks below got back from the inject callbacks.
+bool g_inject_request_result = true;
+bool g_inject_response_result = true;
+
+// The hooks inject data without the end, so only the checks a hook can trip drop them, and the
+// scheduled event injects the end of each stream.
+void injectBothDirections(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                          bool end_stream = false) {
+  g_inject_request_result = envoy_dynamic_module_callback_http_inject_request_data(
+      filter_ptr, {"request", 7}, end_stream);
+  g_inject_response_result = envoy_dynamic_module_callback_http_inject_response_data(
+      filter_ptr, {"response", 8}, end_stream);
+}
+
+envoy_dynamic_module_type_on_http_filter_request_headers_status
+injectingRequestHeaders(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                        envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+  injectBothDirections(filter_ptr);
+  return envoy_dynamic_module_type_on_http_filter_request_headers_status_ContinueAndDontEndStream;
+}
+
+envoy_dynamic_module_type_on_http_filter_request_body_status
+injectingRequestBody(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                     envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+  injectBothDirections(filter_ptr);
+  return envoy_dynamic_module_type_on_http_filter_request_body_status_StopIterationNoBuffer;
+}
+
+envoy_dynamic_module_type_on_http_filter_request_trailers_status
+injectingRequestTrailers(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                         envoy_dynamic_module_type_http_filter_module_ptr) {
+  injectBothDirections(filter_ptr);
+  return envoy_dynamic_module_type_on_http_filter_request_trailers_status_StopIteration;
+}
+
+envoy_dynamic_module_type_on_http_filter_response_headers_status
+injectingResponseHeaders(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                         envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+  injectBothDirections(filter_ptr);
+  return envoy_dynamic_module_type_on_http_filter_response_headers_status_ContinueAndDontEndStream;
+}
+
+envoy_dynamic_module_type_on_http_filter_response_body_status
+injectingResponseBody(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                      envoy_dynamic_module_type_http_filter_module_ptr, bool) {
+  injectBothDirections(filter_ptr);
+  return envoy_dynamic_module_type_on_http_filter_response_body_status_StopIterationNoBuffer;
+}
+
+envoy_dynamic_module_type_on_http_filter_response_trailers_status
+injectingResponseTrailers(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                          envoy_dynamic_module_type_http_filter_module_ptr) {
+  injectBothDirections(filter_ptr);
+  return envoy_dynamic_module_type_on_http_filter_response_trailers_status_StopIteration;
+}
+
+void injectingWatermark(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                        envoy_dynamic_module_type_http_filter_module_ptr) {
+  injectBothDirections(filter_ptr);
+}
+
+void injectingScheduled(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                        envoy_dynamic_module_type_http_filter_module_ptr, uint64_t) {
+  injectBothDirections(filter_ptr, true);
+}
+
+envoy_dynamic_module_type_on_http_filter_local_reply_status
+injectingLocalReply(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                    envoy_dynamic_module_type_http_filter_module_ptr, uint32_t,
+                    envoy_dynamic_module_type_envoy_buffer, bool) {
+  injectBothDirections(filter_ptr);
+  return envoy_dynamic_module_type_on_http_filter_local_reply_status_Continue;
+}
+
+void injectingStreamComplete(envoy_dynamic_module_type_http_filter_envoy_ptr filter_ptr,
+                             envoy_dynamic_module_type_http_filter_module_ptr) {
+  injectBothDirections(filter_ptr);
+}
+
+} // namespace
+
+// A module that returns `ContinueAndDontEndStream`, or holds body data with
+// `StopIterationNoBuffer`, ends or feeds the stream by injecting data from outside the filter
+// chain.
+class DynamicModuleHttpFilterInjectTest : public testing::Test {
+public:
+  void SetUp() override {
+    resetTestHookStatuses();
+    g_inject_request_result = true;
+    g_inject_response_result = true;
+    auto config_or = makeNoOpConfig(context_, *stats_scope_);
+    ASSERT_OK(config_or);
+    config_ = config_or.value();
+    config_->on_http_filter_request_headers_ = testRequestHeaders;
+    config_->on_http_filter_request_body_ = testRequestBody;
+    config_->on_http_filter_request_trailers_ = testRequestTrailers;
+    config_->on_http_filter_response_headers_ = testResponseHeaders;
+    config_->on_http_filter_response_body_ = testResponseBody;
+    config_->on_http_filter_response_trailers_ = testResponseTrailers;
+    config_->on_http_filter_scheduled_ = injectingScheduled;
+
+    filter_ = std::make_shared<DynamicModuleHttpFilter>(config_, stats_scope_->symbolTable(), 0);
+    filter_->initializeInModuleFilter();
+    filter_->setDecoderFilterCallbacks(decoder_callbacks_);
+    filter_->setEncoderFilterCallbacks(encoder_callbacks_);
+  }
+
+  void TearDown() override {
+    if (!filter_->isDestroyed()) {
+      filter_->onDestroy();
+    }
+    resetTestHookStatuses();
+  }
+
+  // Ends both header-only directions with `ContinueAndDontEndStream`, as a module that adds a body
+  // does.
+  void continueBothHeadersWithoutTheEnd() {
+    test_request_headers_status =
+        envoy_dynamic_module_type_on_http_filter_request_headers_status_ContinueAndDontEndStream;
+    test_response_headers_status =
+        envoy_dynamic_module_type_on_http_filter_response_headers_status_ContinueAndDontEndStream;
+    EXPECT_EQ(FilterHeadersStatus::ContinueAndDontEndStream,
+              filter_->decodeHeaders(request_headers_, true));
+    EXPECT_EQ(FilterHeadersStatus::ContinueAndDontEndStream,
+              filter_->encodeHeaders(response_headers_, true));
+  }
+
+  void expectNoInjection() {
+    EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, _)).Times(0);
+    EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, _)).Times(0);
+  }
+
+  // Injects data without the end in both directions from outside the filter chain and checks that
+  // both calls were dropped. Without the end, only the checks before the end-held one can drop it.
+  void expectDataWithoutTheEndDropped() {
+    void* filter_ptr = static_cast<void*>(filter_.get());
+    EXPECT_FALSE(
+        envoy_dynamic_module_callback_http_inject_request_data(filter_ptr, {"x", 1}, false));
+    EXPECT_FALSE(
+        envoy_dynamic_module_callback_http_inject_response_data(filter_ptr, {"x", 1}, false));
+  }
+
+  // Checks that both injections the hook made were dropped, and sets the results back.
+  void expectBothDropped() {
+    EXPECT_FALSE(g_inject_request_result);
+    EXPECT_FALSE(g_inject_response_result);
+    g_inject_request_result = true;
+    g_inject_response_result = true;
+  }
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> context_;
+  Stats::IsolatedStoreImpl stats_store_;
+  Stats::ScopeSharedPtr stats_scope_ = stats_store_.createScope("");
+  DynamicModuleHttpFilterConfigSharedPtr config_;
+  NiceMock<Http::MockStreamDecoderFilterCallbacks> decoder_callbacks_;
+  NiceMock<Http::MockStreamEncoderFilterCallbacks> encoder_callbacks_;
+  std::shared_ptr<DynamicModuleHttpFilter> filter_;
+  TestRequestHeaderMapImpl request_headers_{{":path", "/"}};
+  TestResponseHeaderMapImpl response_headers_{{":status", "200"}};
+  TestRequestTrailerMapImpl request_trailers_{{"trailer", "value"}};
+  TestResponseTrailerMapImpl response_trailers_{{"trailer", "value"}};
+};
+
+// The done signal: once the headers hooks returned `ContinueAndDontEndStream`, a scheduled event
+// injects each body with the end of the stream into the filters after this one.
+TEST_F(DynamicModuleHttpFilterInjectTest, ScheduledEventEndsTheStreamWithInjectedData) {
+  continueBothHeadersWithoutTheEnd();
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, true))
+      .WillOnce([](Buffer::Instance& data, bool) { EXPECT_EQ("request", data.toString()); });
+  EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, true))
+      .WillOnce([](Buffer::Instance& data, bool) { EXPECT_EQ("response", data.toString()); });
+  filter_->onScheduled(1);
+  EXPECT_TRUE(g_inject_request_result);
+  EXPECT_TRUE(g_inject_response_result);
+}
+
+// Data held with `StopIterationNoBuffer` goes on in pieces, and only the last ends the stream.
+TEST_F(DynamicModuleHttpFilterInjectTest, InjectsHeldBodyDataInPieces) {
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+  test_request_body_status =
+      envoy_dynamic_module_type_on_http_filter_request_body_status_StopIterationNoBuffer;
+  test_response_body_status =
+      envoy_dynamic_module_type_on_http_filter_response_body_status_StopIterationNoBuffer;
+  Buffer::OwnedImpl request_body("held");
+  Buffer::OwnedImpl response_body("held");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(request_body, true));
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(response_body, true));
+
+  testing::InSequence sequence;
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, false))
+      .WillOnce([](Buffer::Instance& data, bool) { EXPECT_EQ("he", data.toString()); });
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, true))
+      .WillOnce([](Buffer::Instance& data, bool) { EXPECT_EQ("ld", data.toString()); });
+  EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, false))
+      .WillOnce([](Buffer::Instance& data, bool) { EXPECT_EQ("held", data.toString()); });
+  EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, true))
+      .WillOnce([](Buffer::Instance& data, bool) { EXPECT_EQ("", data.toString()); });
+  void* filter_ptr = static_cast<void*>(filter_.get());
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_inject_request_data(filter_ptr, {"he", 2}, false));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_inject_request_data(filter_ptr, {"ld", 2}, true));
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_http_inject_response_data(filter_ptr, {"held", 4}, false));
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_http_inject_response_data(filter_ptr, {nullptr, 0}, true));
+}
+
+// Once an injection ended a direction, data after it would pass the end of the stream, which the
+// filter manager hands the codec on the response side, so a second end is dropped.
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedAfterAnInjectionEndedTheStream) {
+  continueBothHeadersWithoutTheEnd();
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, true));
+  EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, true));
+  filter_->onScheduled(1);
+  EXPECT_TRUE(g_inject_request_result);
+  EXPECT_TRUE(g_inject_response_result);
+  filter_->onScheduled(1);
+  expectBothDropped();
+
+  // An end chunk the body hooks hold after that does not let another injection through, since
+  // the end already passed the filter.
+  test_request_body_status =
+      envoy_dynamic_module_type_on_http_filter_request_body_status_StopIterationNoBuffer;
+  test_response_body_status =
+      envoy_dynamic_module_type_on_http_filter_response_body_status_StopIterationNoBuffer;
+  Buffer::OwnedImpl request_body("late");
+  Buffer::OwnedImpl response_body("late");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(request_body, true));
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(response_body, true));
+  filter_->onScheduled(1);
+  expectBothDropped();
+
+  // Nor do trailers that the trailers hooks hold.
+  test_request_trailers_status =
+      envoy_dynamic_module_type_on_http_filter_request_trailers_status_StopIteration;
+  test_response_trailers_status =
+      envoy_dynamic_module_type_on_http_filter_response_trailers_status_StopIteration;
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->encodeTrailers(response_trailers_));
+  void* filter_ptr = static_cast<void*>(filter_.get());
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_inject_request_data(filter_ptr, {"x", 1}, false));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_http_inject_response_data(filter_ptr, {"x", 1}, false));
+}
+
+// The same once the end of a direction went on through the filter's own hooks.
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedAfterTheEndPassedTheFilter) {
+  expectNoInjection();
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, true));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+  Buffer::OwnedImpl body("body");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->encodeData(body, true));
+  expectDataWithoutTheEndDropped();
+}
+
+// The same with the ends in the other callbacks: the request's in its body and the response's in
+// its headers.
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedAfterTheEndPassedInTheOtherCallbacks) {
+  expectNoInjection();
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  Buffer::OwnedImpl body("body");
+  EXPECT_EQ(FilterDataStatus::Continue, filter_->decodeData(body, true));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, true));
+  expectDataWithoutTheEndDropped();
+}
+
+// Trailers end their direction, so data injected after them would follow the end of the stream.
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedAfterTheTrailers) {
+  continueBothHeadersWithoutTheEnd();
+  expectNoInjection();
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter_->decodeTrailers(request_trailers_));
+  EXPECT_EQ(FilterTrailersStatus::Continue, filter_->encodeTrailers(response_trailers_));
+  expectDataWithoutTheEndDropped();
+}
+
+// A trailers hook that holds the trailers leaves the module room to inject the body data it held
+// ahead of them, but not the end of the stream, which the trailers carry. The continue that sends
+// the trailers on ends the direction.
+TEST_F(DynamicModuleHttpFilterInjectTest, InjectsAheadOfHeldTrailers) {
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+  test_request_trailers_status =
+      envoy_dynamic_module_type_on_http_filter_request_trailers_status_StopIteration;
+  test_response_trailers_status =
+      envoy_dynamic_module_type_on_http_filter_response_trailers_status_StopIteration;
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->encodeTrailers(response_trailers_));
+
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, false))
+      .WillOnce([](Buffer::Instance& data, bool) { EXPECT_EQ("tail", data.toString()); });
+  EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, false))
+      .WillOnce([](Buffer::Instance& data, bool) { EXPECT_EQ("tail", data.toString()); });
+  void* filter_ptr = static_cast<void*>(filter_.get());
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_http_inject_request_data(filter_ptr, {"tail", 4}, false));
+  EXPECT_TRUE(
+      envoy_dynamic_module_callback_http_inject_response_data(filter_ptr, {"tail", 4}, false));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_inject_request_data(filter_ptr, {"x", 1}, true));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_inject_response_data(filter_ptr, {"x", 1}, true));
+
+  EXPECT_CALL(decoder_callbacks_, continueDecoding());
+  EXPECT_CALL(encoder_callbacks_, continueEncoding());
+  filter_->continueDecoding();
+  filter_->continueEncoding();
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_inject_request_data(filter_ptr, {"x", 1}, false));
+  EXPECT_FALSE(
+      envoy_dynamic_module_callback_http_inject_response_data(filter_ptr, {"x", 1}, false));
+}
+
+// Before the end of either direction, only the filter chain iteration drops an injection from the
+// response headers and trailers hooks, so these calls test that check alone.
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedInsideTheResponseHooksBeforeTheEnd) {
+  expectNoInjection();
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  config_->on_http_filter_response_headers_ = injectingResponseHeaders;
+  filter_->encodeHeaders(response_headers_, false);
+  expectBothDropped();
+  config_->on_http_filter_response_trailers_ = injectingResponseTrailers;
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->encodeTrailers(response_trailers_));
+  // The response ended with its trailers, while the request's injection had only the iteration
+  // against it.
+  EXPECT_FALSE(g_inject_request_result);
+}
+
+// A response headers hook the configuration disables still lets the response headers count as
+// received, so the module can inject a response body it holds.
+TEST_F(DynamicModuleHttpFilterInjectTest, DisabledResponseHeadersHookCountsTheHeaders) {
+  config_->on_http_filter_response_headers_ = nullptr;
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, false));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_inject_response_data(
+      static_cast<void*>(filter_.get()), {"x", 1}, false));
+}
+
+// `ContinueAndDontEndStream` on headers that do not end the stream breaks its contract, and it does
+// not let the module inject an end ahead of the body still to come.
+TEST_F(DynamicModuleHttpFilterInjectTest, ContinueAndDontEndStreamWithoutTheEndHoldsNoEnd) {
+  expectNoInjection();
+  test_request_headers_status =
+      envoy_dynamic_module_type_on_http_filter_request_headers_status_ContinueAndDontEndStream;
+  test_response_headers_status =
+      envoy_dynamic_module_type_on_http_filter_response_headers_status_ContinueAndDontEndStream;
+  filter_->decodeHeaders(request_headers_, false);
+  filter_->encodeHeaders(response_headers_, false);
+  filter_->onScheduled(1);
+  expectBothDropped();
+}
+
+// An injected end before the stream's own end reached the filter would leave the client's or the
+// upstream's later frames behind it, so only data without the end goes on until the filter holds
+// the end, here when a body hook holds the chunk that ends the stream.
+TEST_F(DynamicModuleHttpFilterInjectTest, EndDroppedUntilTheFilterHoldsTheEnd) {
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+  void* filter_ptr = static_cast<void*>(filter_.get());
+  {
+    expectNoInjection();
+    EXPECT_FALSE(
+        envoy_dynamic_module_callback_http_inject_request_data(filter_ptr, {"x", 1}, true));
+    EXPECT_FALSE(
+        envoy_dynamic_module_callback_http_inject_response_data(filter_ptr, {"x", 1}, true));
+    testing::Mock::VerifyAndClearExpectations(&decoder_callbacks_);
+    testing::Mock::VerifyAndClearExpectations(&encoder_callbacks_);
+  }
+  test_request_body_status =
+      envoy_dynamic_module_type_on_http_filter_request_body_status_StopIterationNoBuffer;
+  test_response_body_status =
+      envoy_dynamic_module_type_on_http_filter_response_body_status_StopIterationNoBuffer;
+  Buffer::OwnedImpl request_body("end");
+  Buffer::OwnedImpl response_body("end");
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(request_body, true));
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(response_body, true));
+  EXPECT_CALL(decoder_callbacks_, injectDecodedDataToFilterChain(_, true));
+  EXPECT_CALL(encoder_callbacks_, injectEncodedDataToFilterChain(_, true));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_inject_request_data(filter_ptr, {"x", 1}, true));
+  EXPECT_TRUE(envoy_dynamic_module_callback_http_inject_response_data(filter_ptr, {"x", 1}, true));
+}
+
+// Injecting first passes the headers on, so before the headers reach this filter an injection
+// would send them past an earlier filter that still stops them. It is dropped.
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedBeforeTheHeadersReachTheFilter) {
+  expectNoInjection();
+  expectDataWithoutTheEndDropped();
+
+  // The headers of one direction do not let the other through.
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_inject_response_data(
+      static_cast<void*>(filter_.get()), {"x", 1}, false));
+}
+
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedBeforeTheRequestHeadersReachTheFilter) {
+  expectNoInjection();
+  EXPECT_EQ(FilterHeadersStatus::Continue, filter_->encodeHeaders(response_headers_, false));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_inject_request_data(
+      static_cast<void*>(filter_.get()), {"x", 1}, false));
+}
+
+// The headers hooks run while the filter manager iterates, so an injection from inside them is
+// dropped. The response headers come first so that the request headers hook has both directions'
+// headers and only the iteration drops its injections.
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedInsideTheHeadersHooks) {
+  expectNoInjection();
+  config_->on_http_filter_response_headers_ = injectingResponseHeaders;
+  EXPECT_EQ(FilterHeadersStatus::ContinueAndDontEndStream,
+            filter_->encodeHeaders(response_headers_, true));
+  EXPECT_FALSE(g_inject_response_result);
+  g_inject_response_result = true;
+
+  config_->on_http_filter_request_headers_ = injectingRequestHeaders;
+  EXPECT_EQ(FilterHeadersStatus::ContinueAndDontEndStream,
+            filter_->decodeHeaders(request_headers_, true));
+  expectBothDropped();
+}
+
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedInsideTheBodyAndTrailersHooks) {
+  continueBothHeadersWithoutTheEnd();
+  expectNoInjection();
+  config_->on_http_filter_request_body_ = injectingRequestBody;
+  config_->on_http_filter_request_trailers_ = injectingRequestTrailers;
+  config_->on_http_filter_response_body_ = injectingResponseBody;
+  config_->on_http_filter_response_trailers_ = injectingResponseTrailers;
+  Buffer::OwnedImpl body("body");
+
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->decodeData(body, false));
+  expectBothDropped();
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->decodeTrailers(request_trailers_));
+  expectBothDropped();
+  EXPECT_EQ(FilterDataStatus::StopIterationNoBuffer, filter_->encodeData(body, false));
+  expectBothDropped();
+  EXPECT_EQ(FilterTrailersStatus::StopIteration, filter_->encodeTrailers(response_trailers_));
+  expectBothDropped();
+}
+
+// The codec runs the watermark callbacks while it writes, which can be inside the filter chain.
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedInsideTheWatermarkHooks) {
+  continueBothHeadersWithoutTheEnd();
+  expectNoInjection();
+  config_->on_http_filter_downstream_above_write_buffer_high_watermark_ = injectingWatermark;
+  config_->on_http_filter_downstream_below_write_buffer_low_watermark_ = injectingWatermark;
+  filter_->onAboveWriteBufferHighWatermark();
+  expectBothDropped();
+  filter_->onBelowWriteBufferLowWatermark();
+  expectBothDropped();
+}
+
+// A local reply is in progress while the local reply hook runs, and the stream is done from the
+// stream complete hook on.
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedInTheLocalReplyAndStreamCompleteHooks) {
+  continueBothHeadersWithoutTheEnd();
+  expectNoInjection();
+  config_->on_http_filter_local_reply_ = injectingLocalReply;
+  config_->on_http_filter_stream_complete_ = injectingStreamComplete;
+  const Http::StreamFilterBase::LocalReplyData local_reply_data{Http::Code::Unauthorized,
+                                                                std::nullopt, "local-reply", false};
+  filter_->onLocalReply(local_reply_data);
+  expectBothDropped();
+  filter_->onStreamComplete();
+  expectBothDropped();
+  filter_->onScheduled(1);
+  expectBothDropped();
+}
+
+// Once the module sent a local reply or its own response, the filter manager is encoding that
+// response, so there is no stream to inject into.
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedAfterTheModuleSentItsOwnResponse) {
+  continueBothHeadersWithoutTheEnd();
+  expectNoInjection();
+  envoy_dynamic_module_callback_http_send_response_headers(static_cast<void*>(filter_.get()),
+                                                           nullptr, 0, false);
+  filter_->onScheduled(1);
+  expectBothDropped();
+}
+
+TEST_F(DynamicModuleHttpFilterInjectTest, DroppedAfterDestroy) {
+  continueBothHeadersWithoutTheEnd();
+  expectNoInjection();
+  filter_->onDestroy();
+  void* filter_ptr = static_cast<void*>(filter_.get());
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_inject_request_data(filter_ptr, {"x", 1}, true));
+  EXPECT_FALSE(envoy_dynamic_module_callback_http_inject_response_data(filter_ptr, {"x", 1}, true));
+}
+
 } // namespace HttpFilters
 } // namespace DynamicModules
 } // namespace Extensions
