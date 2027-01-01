@@ -375,6 +375,115 @@ INSTANTIATE_TEST_SUITE_P(ReceiveModes, IoUringReceiveBackpressureIntegrationTest
                            return info.param ? "Multishot" : "Readv";
                          });
 
+class IoUringReceiveTuningIntegrationTest : public IoUringWorkerIntegrationTest,
+                                            public testing::WithParamInterface<bool> {
+public:
+  static constexpr size_t ReceiveBufferSize = 64;
+
+  void SetUp() override {
+    IoUringWorkerIntegrationTest::SetUp();
+    if (should_skip_) {
+      return;
+    }
+    api_ = Api::createApiForTest(time_system_);
+    dispatcher_ = api_->allocateDispatcher("receive_tuning");
+    io_uring_worker_ = std::make_unique<IoUringWorkerTestImpl>(
+        std::make_unique<IoUringImpl>(512, false, true, ReceiveBufferSize, 128, GetParam()),
+        *dispatcher_);
+    if (!io_uring_worker_->isMultishotEnabled()) {
+      GTEST_SKIP() << "Kernel lacks provided buffer rings";
+    }
+    createListenerAndConnectedSocketPair();
+    socket_ = &io_uring_worker_->addServerSocket(
+        server_socket_,
+        [this](uint32_t events) {
+          if (events & Event::FileReadyType::Closed) {
+            ++close_events_;
+          }
+          if (events & Event::FileReadyType::Read) {
+            const ReadParam& param = socket_->getReadParam().ref();
+            if (param.result_ == 0) {
+              payload_at_eof_ = received_;
+              ++eof_events_;
+            } else {
+              ++read_callbacks_;
+              EXPECT_GT(param.result_, 0);
+              if (!GetParam()) {
+                EXPECT_LE(param.buf_.length(), ReceiveBufferSize);
+              }
+              received_.append(param.buf_.toString());
+              param.buf_.drain(param.buf_.length());
+            }
+          }
+          return absl::OkStatus();
+        },
+        false);
+  }
+
+  void TearDown() override {
+    io_uring_worker_.reset();
+    if (socket_ != nullptr) {
+      server_socket_ = INVALID_SOCKET;
+    }
+    cleanup();
+  }
+
+  bool pumpUntil(const std::function<bool()>& condition) {
+    Event::TestTimeSystem::RealTimeBound bound(TestUtility::DefaultTimeout);
+    while (!condition()) {
+      if (!bound.withinBound()) {
+        return false;
+      }
+      dispatcher_->run(Event::Dispatcher::RunType::NonBlock);
+    }
+    return true;
+  }
+
+  IoUringSocket* socket_{nullptr};
+  std::string received_;
+  std::string payload_at_eof_;
+  unsigned eof_events_{0};
+  unsigned close_events_{0};
+  size_t read_callbacks_{0};
+};
+
+TEST_P(IoUringReceiveTuningIntegrationTest, ReceivesPayloadAcrossMultipleWrites) {
+  const std::string first(4096, 'a');
+  ASSERT_EQ(static_cast<ssize_t>(first.size()),
+            send(client_socket_, first.data(), first.size(), MSG_NOSIGNAL));
+  ASSERT_TRUE(pumpUntil([this, &first] { return received_ == first; }));
+
+  const std::string second(2048, 'b');
+  ASSERT_EQ(static_cast<ssize_t>(second.size()),
+            send(client_socket_, second.data(), second.size(), MSG_NOSIGNAL));
+  ASSERT_TRUE(pumpUntil([this, &first, &second] { return received_ == first + second; }));
+  EXPECT_GE(read_callbacks_, 2);
+  if (!GetParam()) {
+    EXPECT_GE(read_callbacks_, (first.size() + second.size()) / ReceiveBufferSize);
+  } else {
+    EXPECT_LT(read_callbacks_, (first.size() + second.size()) / ReceiveBufferSize);
+  }
+  EXPECT_EQ(0, eof_events_);
+  EXPECT_EQ(0, close_events_);
+}
+
+TEST_P(IoUringReceiveTuningIntegrationTest, DeliversPayloadBeforeHalfCloseEof) {
+  const std::string payload(4096, 'x');
+  ASSERT_EQ(static_cast<ssize_t>(payload.size()),
+            send(client_socket_, payload.data(), payload.size(), MSG_NOSIGNAL));
+  ASSERT_EQ(0, shutdown(client_socket_, SHUT_WR));
+  ASSERT_TRUE(pumpUntil([this] { return eof_events_ != 0; }));
+  EXPECT_EQ(payload, received_);
+  EXPECT_EQ(payload, payload_at_eof_);
+  EXPECT_EQ(1, eof_events_);
+  EXPECT_EQ(0, close_events_);
+}
+
+INSTANTIATE_TEST_SUITE_P(Batching, IoUringReceiveTuningIntegrationTest, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& info) {
+                           return info.param ? "Enabled" : "Disabled";
+                         });
+
 TEST_F(IoUringWorkerIntegrationTest, WorkerShutdownWithBlockedWrite) {
   initialize();
   createListenerAndConnectedSocketPair();
