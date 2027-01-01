@@ -3,6 +3,7 @@
 #include "envoy/stats/scope.h"
 
 #include "source/common/common/assert.h"
+#include "source/common/common/cleanup.h"
 #include "source/common/config/utility.h"
 #include "source/common/grpc/common.h"
 #include "source/common/protobuf/utility.h"
@@ -15,8 +16,8 @@ FcdsApiImpl::FcdsApiImpl(const envoy::config::core::v3::ConfigSource& fcds_confi
                          FilterChainUpdateCallbacks& callbacks, Upstream::ClusterManager& cm,
                          Stats::Scope& scope,
                          const Config::ResourceTypeHelper<FilterChainProto>& resource_type_helper,
-                         absl::Status& creation_status)
-    : filter_chain_name_(filter_chain_name), callbacks_(callbacks),
+                         TimeSource& time_source, absl::Status& creation_status)
+    : filter_chain_name_(filter_chain_name), callbacks_(callbacks), time_source_(time_source),
       scope_(scope.createScope(absl::StrCat(filter_chain_name, "."))),
       init_target_(absl::StrCat("FCDS init ", filter_chain_name_), [this]() { start(); }) {
   const auto resource_name = resource_type_helper.getResourceName();
@@ -28,8 +29,8 @@ FcdsApiImpl::FcdsApiImpl(const envoy::config::core::v3::ConfigSource& fcds_confi
 }
 
 FcdsApiImpl::FcdsApiImpl(const std::string& filter_chain_name,
-                         FilterChainUpdateCallbacks& callbacks)
-    : filter_chain_name_(filter_chain_name), callbacks_(callbacks),
+                         FilterChainUpdateCallbacks& callbacks, TimeSource& time_source)
+    : filter_chain_name_(filter_chain_name), callbacks_(callbacks), time_source_(time_source),
       init_target_(absl::StrCat("FCDS init ", filter_chain_name_), [] {}) {}
 
 FcdsApiImpl::~FcdsApiImpl() {
@@ -47,6 +48,10 @@ void FcdsApiImpl::start() {
 
 void FcdsApiImpl::setFilterChain(Network::DrainableFilterChainSharedPtr&& filter_chain) {
   filter_chain_ = std::move(filter_chain);
+  if (warming_config_ != nullptr) {
+    active_config_ = std::move(*warming_config_);
+    warming_config_.reset();
+  }
   init_target_.ready();
 }
 
@@ -59,12 +64,16 @@ FcdsApiImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& added
   ENVOY_LOG(info, "fcds: config update received for name {}: added/updated: {}, removed: {}",
             filter_chain_name_, added, removed);
   OptRef<const FilterChainProto> updated_or_removed;
+  std::string resource_version = system_version_info;
   if (added == 0 && removed == 0) {
     // Heart-beat message.
     system_version_info_ = system_version_info;
     return absl::OkStatus();
   } else if (added == 1 && removed == 0) {
     // Updated or added.
+    if (!added_resources[0].get().version().empty()) {
+      resource_version = added_resources[0].get().version();
+    }
     updated_or_removed = makeOptRef(
         Protobuf::DynamicCastMessage<FilterChainProto>(added_resources[0].get().resource()));
     if (updated_or_removed->name() != filter_chain_name_) {
@@ -81,7 +90,7 @@ FcdsApiImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& added
         "Invalid FCDS update: cannot add and remove in the same update");
   }
   if (updated_or_removed) {
-    absl::StatusOr<bool> updated = update(*updated_or_removed);
+    absl::StatusOr<bool> updated = update(*updated_or_removed, resource_version);
     RETURN_IF_NOT_OK(updated.status());
     if (!*updated) {
       return absl::OkStatus();
@@ -95,12 +104,25 @@ FcdsApiImpl::onConfigUpdate(const std::vector<Config::DecodedResourceRef>& added
   return absl::OkStatus();
 }
 
-absl::StatusOr<bool> FcdsApiImpl::update(const FilterChainProto& filter_chain) {
+absl::StatusOr<bool> FcdsApiImpl::update(const FilterChainProto& filter_chain,
+                                         absl::string_view version_info) {
   const uint64_t new_hash = MessageUtil::hash(filter_chain);
   if (config_hash_ == new_hash) {
     ENVOY_LOG(debug, "fcds: skip update for name {}", filter_chain_name_);
     return false;
   }
+  // Store compact serialized bytes before invoking callbacks because onFilterChainUpdated() may
+  // warm and commit synchronously via setFilterChain().
+  std::unique_ptr<ConfigInfo> previous_warming = std::move(warming_config_);
+  warming_config_ = std::make_unique<ConfigInfo>(
+      ConfigInfo{MessageUtil::serializeDeterministically(filter_chain), std::string(version_info),
+                 time_source_.systemTime()});
+  // config_hash_ only matches new_hash once the update has been applied.
+  Cleanup restore_warming([this, new_hash, &previous_warming]() {
+    if (config_hash_ != new_hash) {
+      warming_config_ = std::move(previous_warming);
+    }
+  });
   RETURN_IF_NOT_OK(callbacks_.onFilterChainUpdated(filter_chain));
   // Delay readiness until the filter chain runtime instance is constructed.
   config_hash_ = new_hash;
@@ -111,8 +133,10 @@ void FcdsApiImpl::remove() {
   if (filter_chain_) {
     Network::DrainableFilterChainSharedPtr draining = std::move(filter_chain_);
     callbacks_.onFilterChainRemoved(std::move(draining));
-    config_hash_.reset();
   }
+  config_hash_.reset();
+  active_config_.reset();
+  warming_config_.reset();
   init_target_.ready();
 }
 
