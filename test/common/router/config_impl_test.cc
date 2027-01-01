@@ -658,6 +658,36 @@ virtual_hosts:
     EXPECT_EQ("bat3.com:20", headers.get_(Http::Headers::get().Host));
   }
 
+  // Canonical typed indexed write restores port via static_cast fast path.
+  {
+    NiceMock<Envoy::StreamInfo::MockStreamInfo> indexed_stream_info;
+    indexed_stream_info.filterState()
+        ->setIndexedData<StreamInfo::FilterStateIndex::OriginalConnectPort>(
+            std::make_shared<Router::OriginalConnectPort>(443),
+            StreamInfo::FilterState::LifeSpan::Request);
+    Http::TestRequestHeaderMapImpl headers =
+        genHeaders("bat3.com", "/api/locations?works=true", "CONNECT");
+    const RouteEntry* route_entry = config.route(headers, 0)->routeEntry();
+    const Formatter::Context formatter_context(&headers);
+    route_entry->finalizeRequestHeaders(headers, formatter_context, indexed_stream_info, true);
+    EXPECT_EQ("bat3.com:443", headers.get_(Http::Headers::get().Host));
+  }
+
+  // Non-canonical object stored under OriginalConnectPort::key() is safely ignored.
+  {
+    NiceMock<Envoy::StreamInfo::MockStreamInfo> non_canonical_stream_info;
+    non_canonical_stream_info.filterState()->setData(
+        Router::OriginalConnectPort::key(), std::make_shared<StringAccessorImpl>("not-a-port"),
+        StreamInfo::FilterState::LifeSpan::Request);
+    Http::TestRequestHeaderMapImpl headers =
+        genHeaders("bat3.com", "/api/locations?works=true", "CONNECT");
+    const RouteEntry* route_entry = config.route(headers, 0)->routeEntry();
+    const Formatter::Context formatter_context(&headers);
+    route_entry->finalizeRequestHeaders(headers, formatter_context, non_canonical_stream_info,
+                                        true);
+    EXPECT_EQ("bat3.com", headers.get_(Http::Headers::get().Host));
+  }
+
   // Header matching (for HTTP/1.1)
   EXPECT_EQ(
       "connect_header_match",
