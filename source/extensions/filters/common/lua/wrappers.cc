@@ -74,9 +74,15 @@ absl::StatusOr<int> BufferWrapper::luaSetBytes(lua_State* state) {
   const absl::StatusOr<absl::string_view> bytes = checkStringOrError(state, 2, "setBytes");
   RETURN_IF_NOT_OK_REF(bytes.status());
 
+  if (!is_chunk_) {
+    headers_.setContentLength(bytes->size());
+  } else if (bytes->size() != data_.length()) {
+    // The length of the whole body is not known, and an existing content-length is wrong now. The
+    // headers may not have been sent yet, so remove it instead of sending a wrong one.
+    headers_.removeContentLength();
+  }
   data_.drain(data_.length());
   ASSERT(data_.length() == 0); // Defensive check.
-  headers_.setContentLength(bytes->size());
   data_.add(*bytes);
   lua_pushnumber(state, data_.length());
   return 1;

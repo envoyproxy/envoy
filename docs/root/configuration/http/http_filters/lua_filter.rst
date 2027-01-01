@@ -1069,7 +1069,9 @@ less than the buffer length.
 
   buffer:setBytes(string)
 
-Set the content of wrapped buffer with the input string.
+Set the content of wrapped buffer with the input string. For the buffer from ``body()``, this also sets the
+``content-length`` header to the new length. For a chunk from ``bodyChunks()``, it removes the header if the
+length of the chunk changes.
 
 .. _config_http_filters_lua_metadata_wrapper:
 
