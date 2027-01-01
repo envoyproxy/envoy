@@ -246,5 +246,7 @@ envoy_cc_test(
     srcs = ["platform_impl_test.cc"],
     deps = [
         "//source/exe:platform_impl_lib",
+        "//test/mocks/api:api_mocks",
+        "//test/test_common:threadsafe_singleton_injector_lib",
     ],
 )

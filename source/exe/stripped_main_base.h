@@ -69,6 +69,7 @@ public:
   Server::Instance* server() { return server_.get(); }
 
 protected:
+  // This must be the first member, see the constructor.
   std::unique_ptr<Server::Platform> platform_impl_;
   ProcessWide process_wide_; // Process-wide state setup/teardown (excluding grpc).
   // We instantiate this class regardless of ENVOY_GOOGLE_GRPC, to avoid having

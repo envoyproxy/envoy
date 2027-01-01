@@ -20,6 +20,7 @@
 #include "source/server/server.h"
 
 #include "absl/debugging/symbolize.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_split.h"
 
 #ifdef ENVOY_HOT_RESTART
@@ -41,11 +42,31 @@ Runtime::LoaderPtr ProdComponentFactory::createRuntime(Server::Instance& server,
   return Server::InstanceUtil::createRuntime(server, config);
 }
 
+namespace {
+
+// Applies the options that restrict the process. This only affects threads that are created later.
+std::unique_ptr<Server::Platform> restrictProcess(const Server::Options& options,
+                                                  std::unique_ptr<Server::Platform> platform) {
+  if (options.denyExecEnabled()) {
+    const absl::Status status = platform->denyExec();
+    if (!status.ok()) {
+      throw EnvoyException(
+          absl::StrCat("unable to deny the execution of programs: ", status.message()));
+    }
+    ENVOY_LOG_MISC(info, "execution of programs denied");
+  }
+  return platform;
+}
+
+} // namespace
+
 StrippedMainBase::StrippedMainBase(const Server::Options& options,
                                    Server::ComponentFactory& component_factory,
                                    std::unique_ptr<Server::Platform> platform_impl,
                                    Random::RandomGenerator& random_generator)
-    : platform_impl_(std::move(platform_impl)), options_(options),
+    // The process has to be restricted before google_grpc_context_ is constructed, because gRPC
+    // creates threads.
+    : platform_impl_(restrictProcess(options, std::move(platform_impl))), options_(options),
       component_factory_(component_factory), stats_allocator_(symbol_table_) {
   // Process the option to disable extensions as early as possible,
   // before we do any configuration loading.

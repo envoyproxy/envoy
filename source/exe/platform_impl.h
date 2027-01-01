@@ -11,6 +11,7 @@ public:
   Thread::ThreadFactory& threadFactory() override { return *thread_factory_; }
   Filesystem::Instance& fileSystem() override { return *file_system_; }
   bool enableCoreDump() override;
+  absl::Status denyExec() override;
 
 private:
   Thread::ThreadFactoryPtr thread_factory_;

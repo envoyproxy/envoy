@@ -264,6 +264,11 @@ public:
   virtual bool coreDumpEnabled() const PURE;
 
   /**
+   * @return bool indicating whether the process gives up the ability to execute programs.
+   */
+  virtual bool denyExecEnabled() const PURE;
+
+  /**
    * @return bool indicating whether cpuset size should determine the number of worker threads.
    */
   virtual bool cpusetThreadsEnabled() const PURE;

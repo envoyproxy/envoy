@@ -216,6 +216,9 @@ message CommandLineOptions {
   // See :option:`--enable-core-dump` for details.
   bool enable_core_dump = 37;
 
+  // See :option:`--deny-exec` for details.
+  bool deny_exec = 45;
+
   // See :option:`--stats-tag` for details.
   repeated string stats_tag = 38;
 }

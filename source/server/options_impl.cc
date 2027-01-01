@@ -198,6 +198,10 @@ OptionsImpl::OptionsImpl(std::vector<std::string> args,
   TCLAP::ValueArg<std::string> socket_mode("", "socket-mode", "Socket file permission", false,
                                            "600", "string", cmd);
   TCLAP::SwitchArg enable_core_dump("", "enable-core-dump", "Enable core dumps", cmd, false);
+  TCLAP::SwitchArg deny_exec("", "deny-exec",
+                             "Deny the execution of programs by the Envoy process. Linux only, "
+                             "requires Landlock",
+                             cmd, false);
 
   TCLAP::MultiArg<std::string> stats_tag(
       "", "stats-tag",
@@ -231,6 +235,7 @@ OptionsImpl::OptionsImpl(std::vector<std::string> args,
   hot_restart_disabled_ = disable_hot_restart.getValue();
   mutex_tracing_enabled_ = enable_mutex_tracing.getValue();
   core_dump_enabled_ = enable_core_dump.getValue();
+  deny_exec_enabled_ = deny_exec.getValue();
 
   cpuset_threads_ = cpuset_threads.getValue();
 
@@ -489,6 +494,7 @@ Server::CommandLineOptionsPtr OptionsImpl::toCommandLineOptions() const {
 
   command_line_options->set_disable_hot_restart(hotRestartDisabled());
   command_line_options->set_enable_mutex_tracing(mutexTracingEnabled());
+  command_line_options->set_deny_exec(denyExecEnabled());
   command_line_options->set_cpuset_threads(cpusetThreadsEnabled());
   command_line_options->set_restart_epoch(restartEpoch());
   for (const auto& e : disabledExtensions()) {

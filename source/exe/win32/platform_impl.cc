@@ -60,4 +60,8 @@ PlatformImpl::~PlatformImpl() { ::WSACleanup(); }
 
 bool PlatformImpl::enableCoreDump() { return false; }
 
+absl::Status PlatformImpl::denyExec() {
+  return absl::UnimplementedError("only supported on Linux");
+}
+
 } // namespace Envoy

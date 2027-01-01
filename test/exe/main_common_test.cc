@@ -1,3 +1,6 @@
+#include <filesystem>
+#include <iterator>
+
 #include "envoy/common/platform.h"
 
 #include "source/common/common/mutex_tracer_impl.h"
@@ -143,6 +146,7 @@ TEST_P(MainCommonTest, EnableCoreDump) {
 class MockPlatformImpl : public PlatformImpl {
 public:
   MOCK_METHOD(bool, enableCoreDump, ());
+  MOCK_METHOD(absl::Status, denyExec, ());
 };
 
 // Exercise enabling core dump and failing.
@@ -165,6 +169,44 @@ TEST_P(MainCommonTest, EnableCoreDumpFails) {
 
   EXPECT_NO_THROW(test());
   EXPECT_LOG_CONTAINS("warn", "failed to enable core dump", test());
+}
+
+// Exercise denying the execution of programs. The platform is mocked, because the restriction can't
+// be undone and would apply to the other tests of this process.
+TEST_P(MainCommonTest, DenyExec) {
+  Event::TestRealTimeSystem real_time_system;
+  DefaultListenerHooks default_listener_hooks;
+  ProdComponentFactory prod_component_factory;
+
+  const auto args = std::vector<std::string>(
+      {"envoy-static", "--use-dynamic-base-id", "-c", config_file_, "--deny-exec"});
+  OptionsImpl options(args, &MainCommon::hotRestartVersion, spdlog::level::info);
+
+  auto thread_count = []() {
+#ifdef __linux__
+    return std::distance(std::filesystem::directory_iterator("/proc/self/task"),
+                         std::filesystem::directory_iterator());
+#else
+    return 0;
+#endif
+  };
+
+  auto test = [&](absl::Status status) {
+    auto platform_impl = std::make_unique<NiceMock<MockPlatformImpl>>();
+    const auto threads_before = thread_count();
+    EXPECT_CALL(*platform_impl, denyExec()).WillOnce([&, status]() {
+      // Threads that already exist are not restricted, so there must not be new ones, e.g. of gRPC.
+      EXPECT_LE(thread_count(), threads_before);
+      return status;
+    });
+    MainCommonBase first(options, real_time_system, default_listener_hooks, prod_component_factory,
+                         std::move(platform_impl), std::make_unique<Random::RandomGeneratorImpl>(),
+                         nullptr);
+  };
+
+  EXPECT_LOG_CONTAINS("info", "execution of programs denied", test(absl::OkStatus()));
+  EXPECT_THROW_WITH_MESSAGE(test(absl::UnimplementedError("no Landlock")), EnvoyException,
+                            "unable to deny the execution of programs: no Landlock");
 }
 
 // Test that an in-use base id triggers a retry and that we eventually give up.
