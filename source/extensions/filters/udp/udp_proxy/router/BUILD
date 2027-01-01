@@ -19,6 +19,7 @@ envoy_cc_library(
     hdrs = ["router_impl.h"],
     deps = [
         ":router_interface",
+        "//envoy/common:exception_lib",
         "//source/common/common:empty_string",
         "//source/common/matcher:matcher_lib",
         "//source/common/matcher:validation_visitor_lib",

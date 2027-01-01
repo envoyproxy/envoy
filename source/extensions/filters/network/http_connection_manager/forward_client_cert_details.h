@@ -9,6 +9,8 @@
 #include "source/common/http/forward_client_cert.h"
 #include "source/common/matcher/matcher.h"
 
+#include "absl/status/statusor.h"
+
 namespace Envoy {
 namespace Extensions {
 namespace NetworkFilters {
@@ -88,8 +90,9 @@ public:
 
 /**
  * Helper to create the forward client cert matcher from proto config.
+ * @return the match tree, or an error if the matcher config is invalid.
  */
-Matcher::MatchTreePtr<Http::HttpMatchingData>
+absl::StatusOr<Matcher::MatchTreePtr<Http::HttpMatchingData>>
 createForwardClientCertMatcher(const xds::type::matcher::v3::Matcher& matcher_config,
                                Server::Configuration::ServerFactoryContext& factory_context);
 

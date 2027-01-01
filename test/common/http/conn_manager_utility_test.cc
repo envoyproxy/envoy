@@ -1895,7 +1895,8 @@ on_no_match:
   NiceMock<Server::Configuration::MockServerFactoryContext> server_factory_context;
   forward_client_cert_matcher_ =
       Extensions::NetworkFilters::HttpConnectionManager::createForwardClientCertMatcher(
-          matcher_config, server_factory_context);
+          matcher_config, server_factory_context)
+          .value();
   ON_CALL(Const(config_), forwardClientCertMatcher())
       .WillByDefault(ReturnRef(forward_client_cert_matcher_));
 
@@ -1960,7 +1961,8 @@ matcher_list:
   NiceMock<Server::Configuration::MockServerFactoryContext> server_factory_context;
   forward_client_cert_matcher_ =
       Extensions::NetworkFilters::HttpConnectionManager::createForwardClientCertMatcher(
-          matcher_config, server_factory_context);
+          matcher_config, server_factory_context)
+          .value();
   ON_CALL(Const(config_), forwardClientCertMatcher())
       .WillByDefault(ReturnRef(forward_client_cert_matcher_));
 
@@ -1975,6 +1977,41 @@ matcher_list:
   // replaced with the new cert info (not appended).
   EXPECT_EQ("By=test://foo.com/be;Hash=abcdefg;URI=test://foo.com/fe",
             headers.get_("x-forwarded-client-cert"));
+}
+
+TEST_F(ConnectionManagerUtilityTest, ForwardClientCertMatcherRejectsKeepMatching) {
+  const std::string matcher_yaml = R"EOF(
+matcher_list:
+  matchers:
+  - predicate:
+      single_predicate:
+        input:
+          name: envoy.matching.inputs.request_headers
+          typed_config:
+            "@type": type.googleapis.com/envoy.type.matcher.v3.HttpRequestHeaderMatchInput
+            header_name: ":path"
+        value_match:
+          prefix: "/mtls"
+    on_match:
+      keep_matching: true
+      action:
+        name: forward_client_cert
+        typed_config:
+          "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager.ForwardClientCertConfig
+          forward_client_cert_details: FORWARD_ONLY
+  )EOF";
+
+  xds::type::matcher::v3::Matcher matcher_config;
+  TestUtility::loadFromYaml(matcher_yaml, matcher_config);
+
+  NiceMock<Server::Configuration::MockServerFactoryContext> server_factory_context;
+  auto matcher_or_error =
+      Extensions::NetworkFilters::HttpConnectionManager::createForwardClientCertMatcher(
+          matcher_config, server_factory_context);
+  EXPECT_FALSE(matcher_or_error.ok());
+  EXPECT_EQ(matcher_or_error.status().code(), absl::StatusCode::kInvalidArgument);
+  EXPECT_THAT(matcher_or_error.status().message(),
+              testing::HasSubstr("keep_matching is not supported in this context"));
 }
 
 // JSON format: SanitizeSet produces a JSON array with one object.
