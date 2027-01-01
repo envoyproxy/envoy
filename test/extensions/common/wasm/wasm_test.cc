@@ -9,6 +9,7 @@
 #include "source/common/event/dispatcher_impl.h"
 #include "source/common/http/filter_manager.h"
 #include "source/common/stats/isolated_store_impl.h"
+#include "source/extensions/common/wasm/ext/redis_call.pb.h"
 #include "source/extensions/common/wasm/wasm.h"
 
 #include "test/extensions/common/wasm/wasm_runtime.h"
@@ -1584,6 +1585,60 @@ TEST_P(WasmCommonTest, AllowOnVmStart) {
         return root_context;
       });
   wasm->start(plugin);
+}
+
+// test_redis_call_cpp.wasm (test_data/test_redis_call_cpp.cc) is compiled here but, before this
+// test, nothing ever loaded or ran it under a real sandboxed runtime: only its statically-linked
+// Null VM twin (RedisCallNullPlugin) was exercised, by RedisCallAbiBoundaryTest in
+// redis_call_null_vm_test.cc -- which runs as host C++ and so never crosses the actual guest/host
+// Wasm linear-memory boundary that proxy_call_foreign_function depends on. This test drives the
+// same onConfigure()-triggered proxy_call_foreign_function("redis_call", ...) call through a real
+// sandbox (v8/wamr/wasmtime) to close that gap.
+TEST_P(WasmCommonTest, RedisCallAbiBoundaryThroughRealModule) {
+  if (std::get<0>(GetParam()) == "null") {
+    return;
+  }
+  static constexpr absl::string_view kCluster = "redis_cluster";
+  envoy::source::extensions::common::wasm::RedisCallArguments args;
+  args.set_cluster(std::string(kCluster));
+  args.add_command_args("PING");
+  args.set_timeout_millis(1000);
+  std::string serialized_args;
+  ASSERT_TRUE(args.SerializeToString(&serialized_args));
+
+  testing::NiceMock<Upstream::MockThreadLocalCluster> thread_local_cluster;
+  EXPECT_CALL(cluster_manager_, getThreadLocalCluster(absl::string_view(kCluster)))
+      .WillOnce(Return(&thread_local_cluster));
+
+  envoy::extensions::wasm::v3::PluginConfig plugin_config;
+  *plugin_config.mutable_vm_config()->mutable_runtime() =
+      absl::StrCat("envoy.wasm.runtime.", std::get<0>(GetParam()));
+  plugin_config.mutable_configuration()->set_value(serialized_args);
+
+  const auto code = TestEnvironment::readFileToStringForTest(TestEnvironment::substitute(
+      "{{ test_rundir }}/test/extensions/common/wasm/test_data/test_redis_call_cpp.wasm"));
+  ASSERT_FALSE(code.empty());
+  auto plugin = std::make_shared<Extensions::Common::Wasm::Plugin>(plugin_config, local_info_);
+  auto wasm = std::make_shared<Extensions::Common::Wasm::Wasm>(
+      plugin->wasmConfig(), "", scope_, *api_, cluster_manager_, *dispatcher_);
+  ASSERT_TRUE(wasm->load(code, true));
+  ASSERT_TRUE(wasm->initialize());
+
+  TestContext* root_context = nullptr;
+  wasm->setCreateContextForTesting(
+      nullptr, [&root_context](Wasm* wasm, const std::shared_ptr<Plugin>& plugin) -> ContextBase* {
+        root_context = new TestContext(wasm, plugin);
+        return root_context;
+      });
+  ASSERT_NE(wasm->start(plugin), nullptr);
+  ASSERT_NE(root_context, nullptr);
+
+  EXPECT_CALL(*root_context, log_(spdlog::level::warn, HasSubstr("onConfigure start_ok call_id=")));
+  EXPECT_TRUE(wasm->configure(root_context, plugin));
+
+  // The call started above is left outstanding when `wasm` (and so `root_context`) is destroyed
+  // at the end of this scope. Like httpCall/grpcCall, ~Context() cancels it silently -- no result
+  // is delivered through the real ABI, so the module never logs onRedisCallResult for it.
 }
 
 // test with both proxy_on_vm_start and proxy_log allowed, but WASI restricted
