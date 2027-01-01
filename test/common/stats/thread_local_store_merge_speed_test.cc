@@ -40,9 +40,9 @@ public:
       if (allocation_pattern == AllocationPattern::Scattered) {
         allocateNoise();
       }
-      Stats::TlsHistogramSharedPtr tls_histogram(new Stats::ThreadLocalHistogramImpl(
+      Stats::TlsHistogramSharedPtr tls_histogram = Stats::TlsHistogramSharedPtr::make(
           parent_->statName(), parent_->unit(), parent_->statName(), Stats::StatNameTagSpan{},
-          symbol_table_, parent_->bins()));
+          symbol_table_, parent_->bins());
       parent_->addTlsHistogram(tls_histogram);
       tls_histograms_.push_back(std::move(tls_histogram));
     }
@@ -213,9 +213,9 @@ public:
       }
 
       for (auto& source : sources_.back()) {
-        source.tls = Stats::TlsHistogramSharedPtr(new Stats::ThreadLocalHistogramImpl(
-            parent.statName(), parent.unit(), parent.statName(), Stats::StatNameTagSpan{},
-            symbol_table_, parent.bins()));
+        source.tls = Stats::TlsHistogramSharedPtr::make(parent.statName(), parent.unit(),
+                                                        parent.statName(), Stats::StatNameTagSpan{},
+                                                        symbol_table_, parent.bins());
         parent.addTlsHistogram(source.tls);
       }
     }

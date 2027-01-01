@@ -109,7 +109,7 @@ protected:
 
   MockHistogramSharedPtr makeHistogram(const std::string& name,
                                        Stats::StatNameTagVector cluster_tags) {
-    auto histogram = MockHistogramSharedPtr(new NiceMock<Stats::MockParentHistogram>());
+    auto histogram = MockHistogramSharedPtr::make();
     histogram->name_ = baseName(name, cluster_tags);
     histogram->setTagExtractedName(name);
     histogram->setTags(cluster_tags);
@@ -357,7 +357,8 @@ TEST_F(PrometheusStatsFormatterTest, DifferentNamedScopeSameStat) {
   Stats::StatName name = pool_.add("default.total_match_count");
 
   Stats::ScopeSharedPtr scope1 = store.rootScope()->createScope("cluster.a");
-  counters_.push_back(Stats::CounterSharedPtr(&scope1->counterFromStatName(name)));
+  scope1->counterFromStatName(name);
+  counters_.push_back(TestUtility::findCounter(store, "cluster.a.default.total_match_count"));
 
   // To reproduce the problem from we will render
   // cluster.a.default.total_match_count before we discover the existence of
@@ -365,7 +366,8 @@ TEST_F(PrometheusStatsFormatterTest, DifferentNamedScopeSameStat) {
   // "default" comes before "x" with
   // https://github.com/envoyproxy/envoy/pull/24998
   Stats::ScopeSharedPtr scope2 = store.rootScope()->createScope("cluster.x");
-  counters_.push_back(Stats::CounterSharedPtr(&scope2->counterFromStatName(name)));
+  scope2->counterFromStatName(name);
+  counters_.push_back(TestUtility::findCounter(store, "cluster.x.default.total_match_count"));
 
   constexpr absl::string_view expected_output =
       R"EOF(# TYPE envoy_cluster_default_total_match_count counter

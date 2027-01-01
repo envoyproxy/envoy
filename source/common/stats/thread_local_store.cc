@@ -487,7 +487,7 @@ ThreadLocalStoreImpl::ScopeImpl::ScopeImpl(ThreadLocalStoreImpl& parent, StatNam
                                            StatsMatcherSharedPtr scope_matcher)
     : scope_id_(parent.next_scope_id_++), parent_(parent), evictable_(evictable), limits_(limits),
       scope_matcher_(std::move(scope_matcher)),
-      central_cache_(new CentralCacheEntry(parent.alloc_.symbolTable())) {
+      central_cache_(CentralCacheEntrySharedPtr::make(parent.alloc_.symbolTable())) {
   parent_.ensureOverflowStats(limits_);
 
   // Only single prefix for legacy mode. Both prefix_ and base_prefix_ are set to the same value,
@@ -503,7 +503,7 @@ ThreadLocalStoreImpl::ScopeImpl::ScopeImpl(StatName base_name, StatNameTagSpan n
                                            StatsMatcherSharedPtr scope_matcher)
     : scope_id_(parent.next_scope_id_++), parent_(parent), evictable_(evictable), limits_(limits),
       scope_matcher_(std::move(scope_matcher)),
-      central_cache_(new CentralCacheEntry(parent.alloc_.symbolTable())) {
+      central_cache_(CentralCacheEntrySharedPtr::make(parent.alloc_.symbolTable())) {
   parent_.ensureOverflowStats(limits_);
 
   // Explicit-tags mode: ``prefix_`` is the flat (tagged) prefix and ``base_prefix_`` is the
@@ -978,9 +978,9 @@ Histogram& ThreadLocalStoreImpl::ScopeImpl::getOrCreateHistogramBase(
             parent_.histograms_overflow_->inc();
             return parent_.null_histogram_;
           }
-          stat = new ParentHistogramImpl(final_stat_name, unit, parent_,
-                                         tag_helper.tagExtractedName(), tag_helper.statNameTags(),
-                                         *buckets, bins, parent_.next_histogram_id_++);
+          stat = RefcountPtr<ParentHistogramImpl>::make(
+              final_stat_name, unit, parent_, tag_helper.tagExtractedName(),
+              tag_helper.statNameTags(), *buckets, bins, parent_.next_histogram_id_++);
           if (!parent_.shutting_down_) {
             parent_.histogram_set_.insert(stat.get());
             if (parent_.sink_predicates_.has_value() &&
@@ -1111,9 +1111,9 @@ Histogram& ThreadLocalStoreImpl::tlsHistogram(ParentHistogramImpl& parent, uint6
     return true;
   });
 
-  TlsHistogramSharedPtr hist_tls_ptr(
-      new ThreadLocalHistogramImpl(parent.statName(), parent.unit(), parent.tagExtractedStatName(),
-                                   tags, symbolTable(), parent.bins()));
+  TlsHistogramSharedPtr hist_tls_ptr =
+      TlsHistogramSharedPtr::make(parent.statName(), parent.unit(), parent.tagExtractedStatName(),
+                                  tags, symbolTable(), parent.bins());
 
   parent.addTlsHistogram(hist_tls_ptr);
 
