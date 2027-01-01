@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <map>
 #include <set>
 
@@ -1083,72 +1082,6 @@ PrometheusStatsFormatter::makeOutputFormat(const StatsParams& params,
       "application/vnd.google.protobuf; "
       "proto=io.prometheus.client.MetricFamily; encoding=delimited");
   return std::make_unique<ProtobufFormat>(params.native_histogram_max_buckets_);
-}
-
-uint64_t PrometheusStatsFormatter::generateWithOutputFormat(
-    const std::vector<Stats::CounterSharedPtr>& counters,
-    const std::vector<Stats::GaugeSharedPtr>& gauges,
-    const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-    const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
-    const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
-    const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
-    OutputFormat& output_format, Stats::TagSpan fixed_tags) {
-  ChunkedRenderer renderer(counters, gauges, histograms, text_readouts, cluster_manager, params,
-                           custom_namespaces, output_format, fixed_tags);
-  // Render everything in one chunk.
-  while (renderer.nextChunk(response, std::numeric_limits<uint64_t>::max())) {
-  }
-  return renderer.metricNameCount();
-}
-
-uint64_t PrometheusStatsFormatter::statsAsPrometheusText(
-    const std::vector<Stats::CounterSharedPtr>& counters,
-    const std::vector<Stats::GaugeSharedPtr>& gauges,
-    const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-    const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
-    const Upstream::ClusterManager& cluster_manager, Buffer::Instance& response,
-    const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
-    Stats::TagSpan fixed_tags) {
-
-  TextFormat output_format;
-  return generateWithOutputFormat(counters, gauges, histograms, text_readouts, cluster_manager,
-                                  response, params, custom_namespaces, output_format, fixed_tags);
-}
-
-uint64_t PrometheusStatsFormatter::statsAsPrometheusProtobuf(
-    const std::vector<Stats::CounterSharedPtr>& counters,
-    const std::vector<Stats::GaugeSharedPtr>& gauges,
-    const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-    const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
-    const Upstream::ClusterManager& cluster_manager, Http::ResponseHeaderMap& response_headers,
-    Buffer::Instance& response, const StatsParams& params,
-    const Stats::CustomStatNamespaces& custom_namespaces, Stats::TagSpan fixed_tags) {
-
-  response_headers.setReferenceContentType(
-      "application/vnd.google.protobuf; "
-      "proto=io.prometheus.client.MetricFamily; encoding=delimited");
-
-  ProtobufFormat output_format(params.native_histogram_max_buckets_);
-  return generateWithOutputFormat(counters, gauges, histograms, text_readouts, cluster_manager,
-                                  response, params, custom_namespaces, output_format, fixed_tags);
-}
-
-uint64_t PrometheusStatsFormatter::statsAsPrometheus(
-    const std::vector<Stats::CounterSharedPtr>& counters,
-    const std::vector<Stats::GaugeSharedPtr>& gauges,
-    const std::vector<Stats::ParentHistogramSharedPtr>& histograms,
-    const std::vector<Stats::TextReadoutSharedPtr>& text_readouts,
-    const Upstream::ClusterManager& cluster_manager, const Http::RequestHeaderMap& request_headers,
-    Http::ResponseHeaderMap& response_headers, Buffer::Instance& response,
-    const StatsParams& params, const Stats::CustomStatNamespaces& custom_namespaces,
-    Stats::TagSpan fixed_tags) {
-
-  return useProtobufFormat(params, request_headers)
-             ? statsAsPrometheusProtobuf(counters, gauges, histograms, text_readouts,
-                                         cluster_manager, response_headers, response, params,
-                                         custom_namespaces, fixed_tags)
-             : statsAsPrometheusText(counters, gauges, histograms, text_readouts, cluster_manager,
-                                     response, params, custom_namespaces, fixed_tags);
 }
 
 } // namespace Server
