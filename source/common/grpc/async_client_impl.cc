@@ -1,6 +1,11 @@
 #include "source/common/grpc/async_client_impl.h"
 
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "envoy/config/core/v3/grpc_service.pb.h"
+#include "envoy/http/header_map.h"
 
 #include "source/common/buffer/zero_copy_input_stream_impl.h"
 #include "source/common/common/enum_to_int.h"
@@ -8,8 +13,11 @@
 #include "source/common/grpc/common.h"
 #include "source/common/http/header_map_impl.h"
 #include "source/common/http/utility.h"
+#include "source/common/runtime/runtime_features.h"
 
+#include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 
 namespace Envoy {
 namespace Grpc {
@@ -26,18 +34,20 @@ std::string enhancedGrpcMessage(const std::string& original_message,
 }
 
 void base64EscapeBinHeaders(Http::RequestHeaderMap& headers) {
-  absl::flat_hash_map<absl::string_view, std::string> bin_metadata;
+  std::vector<std::pair<Http::LowerCaseString, std::string>> bin_metadata;
   headers.iterate([&bin_metadata](const Http::HeaderEntry& header) {
-    if (absl::EndsWith(header.key().getStringView(), "-bin")) {
-      bin_metadata.emplace(header.key().getStringView(),
-                           absl::Base64Escape(header.value().getStringView()));
+    const absl::string_view key = header.key().getStringView();
+    if (Common::isBinaryHeaderKey(key)) {
+      bin_metadata.emplace_back(Http::LowerCaseString(key),
+                                absl::Base64Escape(header.value().getStringView()));
     }
     return Http::HeaderMap::Iterate::Continue;
   });
+  for (const auto& [key, _] : bin_metadata) {
+    headers.remove(key);
+  }
   for (const auto& [key, value] : bin_metadata) {
-    Http::LowerCaseString key_string(key);
-    headers.remove(key_string);
-    headers.addCopy(key_string, value);
+    headers.addCopy(key, value);
   }
 }
 } // namespace
@@ -228,12 +238,15 @@ void AsyncStreamImpl::initialize(bool buffer_body_for_retry) {
                                             Tracing::ServiceType::EnvoyGrpc, // service_type_
                                             true                             // async_client_span_
   );
-  current_span_->injectContext(trace_context, upstream_context);
+  activeSpan().injectContext(trace_context, upstream_context);
   if (callbacks_.has_value()) {
     callbacks_->onCreateInitialMetadata(headers_message_->headers());
   }
-  // base64 encode on "-bin" metadata.
-  base64EscapeBinHeaders(headers_message_->headers());
+  if (!Runtime::runtimeFeatureEnabled(
+          "envoy.reloadable_features.grpc_async_client_base64_bin_headers_in_header_map")) {
+    // Legacy behavior: Base64-encode "-bin" metadata values on send.
+    base64EscapeBinHeaders(headers_message_->headers());
+  }
   stream_->sendHeaders(headers_message_->headers(), false);
 }
 
@@ -519,13 +532,6 @@ void AsyncRequestImpl::detach() {
 }
 
 void AsyncRequestImpl::onCreateInitialMetadata(Http::RequestHeaderMap& metadata) {
-  Tracing::HttpTraceContext trace_context(metadata);
-  Tracing::UpstreamContext upstream_context(nullptr,                         // host_
-                                            cluster_info_.get(),             // cluster_
-                                            Tracing::ServiceType::EnvoyGrpc, // service_type_
-                                            true                             // async_client_span_
-  );
-  current_span_->injectContext(trace_context, upstream_context);
   callbacks_.onCreateInitialMetadata(metadata);
 }
 

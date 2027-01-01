@@ -520,6 +520,47 @@ TEST_F(AsyncClientManagerImplTest, GoogleGrpcIllegalCharsInValue) {
 #endif
 }
 
+TEST_F(AsyncClientManagerImplTest, GoogleGrpcBareBinKeyRequiresAsciiValue) {
+  initialize();
+  EXPECT_CALL(scope_, createScope_("grpc", "grpc.foo."));
+  envoy::config::core::v3::GrpcService grpc_service;
+  grpc_service.mutable_google_grpc()->set_stat_prefix("foo");
+
+  auto& metadata = *grpc_service.mutable_initial_metadata()->Add();
+  metadata.set_key("-bin");
+  metadata.set_value("NonAsciValue.भारत");
+
+#ifdef ENVOY_GOOGLE_GRPC
+  EXPECT_EQ(
+      async_client_manager_->factoryForGrpcService(grpc_service, scope_, false).status().message(),
+      "Illegal ASCII value for gRPC initial metadata header key: -bin.");
+#else
+  EXPECT_EQ(
+      async_client_manager_->factoryForGrpcService(grpc_service, scope_, false).status().message(),
+      "Google C++ gRPC client is not linked");
+#endif
+}
+
+TEST_F(AsyncClientManagerImplTest, GoogleGrpcUppercaseBinKeyAllowsNonAsciiValue) {
+  initialize();
+  EXPECT_CALL(scope_, createScope_("grpc", "grpc.foo."));
+  envoy::config::core::v3::GrpcService grpc_service;
+  grpc_service.mutable_google_grpc()->set_stat_prefix("foo");
+
+  auto& metadata = *grpc_service.mutable_initial_metadata()->Add();
+  metadata.set_key("Foo-BIN");
+  metadata.set_value("NonAsciValue.भारत");
+
+#ifdef ENVOY_GOOGLE_GRPC
+  EXPECT_NE(nullptr,
+            async_client_manager_->factoryForGrpcService(grpc_service, scope_, false).value());
+#else
+  EXPECT_EQ(
+      async_client_manager_->factoryForGrpcService(grpc_service, scope_, false).status().message(),
+      "Google C++ gRPC client is not linked");
+#endif
+}
+
 TEST_F(AsyncClientManagerImplTest, EnvoyGrpcUnknownSkipClusterCheck) {
   initialize();
   envoy::config::core::v3::GrpcService grpc_service;

@@ -17,6 +17,8 @@
 #include "source/common/grpc/status.h"
 #include "source/common/protobuf/protobuf.h"
 
+#include "absl/strings/match.h"
+#include "absl/strings/string_view.h"
 #include "google/rpc/status.pb.h"
 
 namespace Envoy {
@@ -228,6 +230,15 @@ public:
     absl::string_view service_;
     absl::string_view method_;
   };
+
+  /**
+   * Returns true if `key` is a valid gRPC binary metadata header name (ends with "-bin"
+   * case-insensitively and has a non-empty prefix, i.e., length >= 5, matching gRPC C-core's
+   * grpc_key_is_binary_header).
+   */
+  static bool isBinaryHeaderKey(absl::string_view key) {
+    return key.size() > 4 && absl::EndsWithIgnoreCase(key, "-bin");
+  }
 
   /**
    * Resolve the gRPC service and method from the HTTP2 :path header.
