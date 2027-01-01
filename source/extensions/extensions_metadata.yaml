@@ -2509,6 +2509,13 @@ envoy.http.custom_response.local_response_policy:
   status: wip
   type_urls:
   - envoy.extensions.http.custom_response.local_response_policy.v3.LocalResponsePolicy
+envoy.http.ext_authz.cache.local:
+  categories:
+  - envoy.http.ext_authz.cache
+  security_posture: unknown
+  status: wip
+  type_urls:
+  - envoy.extensions.http.ext_authz.cache.local.v3.LocalCache
 envoy.http.ext_proc.processing_request_modifiers.mapped_attribute_builder:
   categories:
   - envoy.http.ext_proc.processing_request_modifiers

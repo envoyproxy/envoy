@@ -51,6 +51,23 @@ envoy_extension_cc_test_library(
 )
 
 envoy_extension_cc_test(
+    name = "ext_authz_cache_test",
+    srcs = ["ext_authz_cache_test.cc"],
+    extension_names = ["envoy.filters.http.ext_authz"],
+    deps = [
+        ":http_filter_test_base_lib",
+        "//envoy/registry",
+        "//source/extensions/filters/http/ext_authz",
+        "//source/extensions/filters/http/ext_authz:auth_cache_interface",
+        "//test/mocks/grpc:grpc_mocks",
+        "//test/mocks/ssl:ssl_mocks",
+        "//test/test_common:registry_lib",
+        "//test/test_common:status_utility_lib",
+        "@envoy_api//envoy/extensions/filters/http/ext_authz/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_extension_cc_test(
     name = "ext_authz_test",
     srcs = ["ext_authz_test.cc"],
     extension_names = ["envoy.filters.http.ext_authz"],
@@ -159,6 +176,27 @@ envoy_extension_cc_test(
         "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
         "@envoy_api//envoy/config/core/v3:pkg_cc_proto",
         "@envoy_api//envoy/extensions/filters/http/ext_authz/v3:pkg_cc_proto",
+    ],
+)
+
+envoy_extension_cc_test(
+    name = "ext_authz_cache_integration_test",
+    srcs = ["ext_authz_cache_integration_test.cc"],
+    extension_names = [
+        "envoy.filters.http.ext_authz",
+        "envoy.http.ext_authz.cache.local",
+    ],
+    rbe_pool = {"default": {"build": "linux_x64_small"}},
+    deps = [
+        "//source/extensions/filters/http/ext_authz:config",
+        "//source/extensions/http/ext_authz/cache/local:config",
+        "//test/common/grpc:grpc_client_integration_lib",
+        "//test/integration:http_integration_lib",
+        "//test/test_common:utility_lib",
+        "@envoy_api//envoy/config/bootstrap/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/filters/http/ext_authz/v3:pkg_cc_proto",
+        "@envoy_api//envoy/extensions/filters/network/http_connection_manager/v3:pkg_cc_proto",
+        "@envoy_api//envoy/service/auth/v3:pkg_cc_proto",
     ],
 )
 

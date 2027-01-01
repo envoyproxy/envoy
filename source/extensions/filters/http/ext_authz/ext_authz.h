@@ -32,6 +32,7 @@
 #include "source/extensions/filters/common/ext_authz/ext_authz_http_impl.h"
 #include "source/extensions/filters/common/mutation_rules/mutation_rules.h"
 #include "source/extensions/filters/common/processing_effect/processing_effect.h"
+#include "source/extensions/filters/http/ext_authz/auth_cache.h"
 
 #include "absl/container/flat_hash_set.h"
 
@@ -304,6 +305,15 @@ public:
 
   bool emitClientSpan() const { return emit_client_span_; }
 
+  // The cache of authorization decisions, or nullptr when no cache is configured.
+  const AuthCacheSharedPtr& authCache() const { return auth_cache_; }
+
+  // With the HTTP authorization service and a cache, the :authority sent on a cache miss when the
+  // cache key does not include it: the host of the service's server_uri. Not set otherwise.
+  const std::optional<std::string>& cacheHttpServiceAuthority() const {
+    return cache_http_service_authority_;
+  }
+
 private:
   static Http::Code toErrorCode(uint64_t status) {
     const auto code = static_cast<Http::Code>(status);
@@ -391,6 +401,9 @@ private:
 
   Filters::Common::ExtAuthz::MatcherSharedPtr allowed_headers_matcher_;
   Filters::Common::ExtAuthz::MatcherSharedPtr disallowed_headers_matcher_;
+
+  AuthCacheSharedPtr auth_cache_;
+  std::optional<std::string> cache_http_service_authority_;
 
 public:
   // TODO(nezdolik): deprecate cluster scope stats counters in favor of filter scope stats
@@ -582,6 +595,14 @@ private:
   bool isBufferFull(uint64_t num_bytes_processing) const;
   void updateLoggingInfo(const std::optional<Grpc::Status::GrpcStatus>& grpc_status);
   void updateEffect(const Filters::Common::ProcessingEffect::Effect effect);
+  // Looks up the decision in the cache, when one is configured and the route does not override the
+  // authorization service. Returns true on a hit, after applying the cached decision.
+  bool lookupCache(const Http::RequestHeaderMap& headers,
+                   const Protobuf::Map<std::string, std::string>& context_extensions,
+                   const envoy::config::core::v3::Metadata& metadata_context,
+                   const envoy::config::core::v3::Metadata& route_metadata_context);
+  // Stores the decision of a cache miss. Called once the filter has accepted the decision.
+  void insertIntoCache();
 
   // This holds a set of flags defined in per-route configuration.
   struct PerRouteFlags {
@@ -623,6 +644,8 @@ private:
   ExtAuthzFilterStats stats_;
   ExtAuthzLoggingInfo* logging_info_{nullptr};
 
+  // Whether the route sets with_request_body, which bypasses the cache.
+  bool route_with_request_body_{};
   // This is used to hold the final configs after we merge them with per-route configs.
   bool allow_partial_message_{};
   uint32_t max_request_bytes_{};
@@ -632,6 +655,15 @@ private:
   bool buffer_data_{};
   bool skip_check_{false};
   ArenaWrappedProto<envoy::service::auth::v3::CheckRequest> check_request_;
+
+  // The cache session of a cache miss, until the decision is stored.
+  AuthCacheSessionPtr cache_session_;
+  // The check request built by the cache on a miss, sent instead of check_request_.
+  std::unique_ptr<envoy::service::auth::v3::CheckRequest> cache_check_request_;
+  // A copy of the authorization response of a cache miss, taken before the filter modifies it.
+  ResponseConstSharedPtr cache_candidate_;
+  // The headers of the authorization server response of a cache miss, for http_service only.
+  Http::ResponseHeaderMapConstSharedPtr cache_authz_response_headers_;
 };
 
 } // namespace ExtAuthz

@@ -163,6 +163,7 @@ categories:
 - envoy.load_balancing_policies
 - envoy.http.early_header_mutation
 - envoy.http.custom_response
+- envoy.http.ext_authz.cache
 - envoy.http.ext_proc.processing_request_modifiers
 - envoy.http.ext_proc.response_processors
 - envoy.http.ai_filters

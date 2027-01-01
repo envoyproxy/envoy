@@ -52,6 +52,13 @@ const MatcherSharedPtr& neverMatchingMatcher() {
   CONSTRUCT_ON_FIRST_USE(MatcherSharedPtr, std::make_shared<HeaderKeyMatcher>());
 }
 
+// Returns the headers of the authorization server response without copying them: the returned
+// pointer keeps the whole message alive.
+Http::ResponseHeaderMapConstSharedPtr sharedHeaders(Http::ResponseMessagePtr message) {
+  const Http::ResponseHeaderMap& headers = message->headers();
+  return {std::shared_ptr<Http::ResponseMessage>(std::move(message)), &headers};
+}
+
 // SuccessResponse used for creating either DENIED or OK authorization responses.
 struct SuccessResponse {
   SuccessResponse(const Http::HeaderMap& headers, const MatcherSharedPtr& matchers,
@@ -453,6 +460,7 @@ ResponsePtr RawHttpClientImpl::toResponse(Http::ResponseMessagePtr message) {
                                 EMPTY_STRING,
                                 Http::Code::OK,
                                 Protobuf::Struct{}}};
+    ok.response_->authz_response_headers = sharedHeaders(std::move(message));
     return std::move(ok.response_);
   }
 
@@ -480,6 +488,7 @@ ResponsePtr RawHttpClientImpl::toResponse(Http::ResponseMessagePtr message) {
                                   message->bodyAsString(),
                                   static_cast<Http::Code>(status_code),
                                   Protobuf::Struct{}}};
+  denied.response_->authz_response_headers = sharedHeaders(std::move(message));
   return std::move(denied.response_);
 }
 
