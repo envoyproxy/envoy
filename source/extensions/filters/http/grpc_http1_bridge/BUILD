@@ -20,6 +20,7 @@ envoy_cc_library(
         "//envoy/http:codes_interface",
         "//envoy/http:filter_interface",
         "//envoy/upstream:cluster_manager_interface",
+        "//source/common/buffer:buffer_lib",
         "//source/common/common:enum_to_int",
         "//source/common/common:utility_lib",
         "//source/common/grpc:codec_lib",

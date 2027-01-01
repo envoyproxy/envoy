@@ -6,6 +6,7 @@
 
 #include "envoy/http/codes.h"
 
+#include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/enum_to_int.h"
 #include "source/common/common/utility.h"
 #include "source/common/grpc/codec.h"
@@ -31,7 +32,8 @@ void Http1BridgeFilter::ignoreQueryParams(Http::RequestHeaderMap& headers) {
   }
 }
 
-Http::FilterHeadersStatus Http1BridgeFilter::decodeHeaders(Http::RequestHeaderMap& headers, bool) {
+Http::FilterHeadersStatus Http1BridgeFilter::decodeHeaders(Http::RequestHeaderMap& headers,
+                                                           bool end_stream) {
   const bool protobuf_request = Grpc::Common::isProtobufRequestHeaders(headers);
   if (upgrade_protobuf_ && protobuf_request) {
     do_framing_ = true;
@@ -52,6 +54,13 @@ Http::FilterHeadersStatus Http1BridgeFilter::decodeHeaders(Http::RequestHeaderMa
     headers.setReferenceTE(Http::Headers::get().TEValues.Trailers);
     if (ignore_query_parameters_) {
       ignoreQueryParams(headers);
+    }
+    if (do_framing_ && end_stream) {
+      // An empty body is a valid Protobuf message, but gRPC still requires its frame header.
+      // decodeData() is not called for a headers-only request, so the frame is added here.
+      Buffer::OwnedImpl frame;
+      Grpc::Common::prependGrpcFrameHeader(frame);
+      decoder_callbacks_->addDecodedData(frame, true);
     }
   }
   return Http::FilterHeadersStatus::Continue;
