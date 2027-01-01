@@ -86,6 +86,9 @@ private:
   std::string encodeCompositeSession(const std::string& composite);
   absl::StatusOr<std::string> getAuthenticatedSubject();
   bool validateSubjectIfRequired();
+  // Under ENFORCE, requires an identity on a request that carries no session ID and binds it as the
+  // session subject. Sends a 403 and returns false if the identity cannot be extracted.
+  bool bindSubjectWithoutSession();
 
   // Name/URI parsing helpers.
   std::pair<std::string, std::string> parseToolName(const std::string& prefixed_name);
