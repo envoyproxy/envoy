@@ -208,7 +208,9 @@ bool generateV2Header(const Network::ProxyProtocolData& proxy_proto_data, Buffer
     out.add(&tlv.type, 1);
     uint16_t size = htons(static_cast<uint16_t>(tlv.value.size()));
     out.add(&size, sizeof(uint16_t));
-    out.add(&tlv.value.front(), tlv.value.size());
+    if (!tlv.value.empty()) {
+      out.add(tlv.value.data(), tlv.value.size());
+    }
   }
 
   // return true if no TLVs were skipped, otherwise false to increment the counter
