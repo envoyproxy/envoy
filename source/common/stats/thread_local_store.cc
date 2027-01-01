@@ -1246,11 +1246,17 @@ void ParentHistogramImpl::markUnused() {
   }
 }
 
+bool ParentHistogramImpl::usedOrUnmerged() const {
+  Thread::LockGuard lock(merge_lock_);
+  return merged_ || usedLockHeld();
+}
+
 bool ParentHistogramImpl::hidden() const { return false; }
 
 void ParentHistogramImpl::merge() {
   Thread::ReleasableLockGuard lock(merge_lock_);
-  if (merged_ || usedLockHeld()) {
+  // markUnused() clears the used flags of values that no merge has collected yet.
+  if (merged_ || mergePendingLockHeld()) {
     hist_clear(interval_histogram_);
     // Here we could copy all the pointers to TLS histograms in the tls_histogram_ list,
     // then release the lock before we do the actual merge. However it is not a big deal
@@ -1336,6 +1342,15 @@ void ParentHistogramImpl::addTlsHistogram(const TlsHistogramSharedPtr& hist_ptr)
 bool ParentHistogramImpl::usedLockHeld() const {
   for (const TlsHistogramSharedPtr& tls_histogram : tls_histograms_) {
     if (tls_histogram->used()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ParentHistogramImpl::mergePendingLockHeld() const {
+  for (const TlsHistogramSharedPtr& tls_histogram : tls_histograms_) {
+    if (tls_histogram->mergePending()) {
       return true;
     }
   }
@@ -1435,7 +1450,13 @@ void ThreadLocalStoreImpl::evictUnused() {
                 return false;
               }
             }
-            if (metric->used()) {
+            bool used;
+            if constexpr (std::is_same_v<T, ParentHistogramImplSharedPtr>) {
+              used = metric->usedOrUnmerged();
+            } else {
+              used = metric->used();
+            }
+            if (used) {
               metric->markUnused();
               return false;
             }

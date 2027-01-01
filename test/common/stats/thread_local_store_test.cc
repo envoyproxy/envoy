@@ -33,6 +33,7 @@
 #include "test/test_common/utility.h"
 
 #include "absl/strings/str_split.h"
+#include "absl/synchronization/notification.h"
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
@@ -883,6 +884,47 @@ TEST_F(StatsEvictionGenerationThreadTest, AdvancesBeforeMetricsAreReleased) {
   shutdownThreading();
   runOnAllWorkersBlocking(
       [&]() { EXPECT_EQ(std::numeric_limits<uint64_t>::max(), store_->evictionGeneration()); });
+}
+
+class StatsEvictionThreadTest : public ThreadLocalRealThreadsMixin, public testing::Test {
+public:
+  StatsEvictionThreadTest() : ThreadLocalRealThreadsMixin(2) {}
+
+  void mergeHistograms() {
+    absl::Notification merged;
+    runOnMainBlocking([&]() { store_->mergeHistograms([&]() { merged.Notify(); }); });
+    merged.WaitForNotification();
+  }
+};
+
+TEST_F(StatsEvictionThreadTest, KeepsHistogramValuesRecordedAfterMerge) {
+  ScopeSharedPtr scope = store_->createScope("evictable.", true);
+  runOnAllWorkersBlocking(
+      [&]() { scope->histogramFromString("merged", Histogram::Unit::Unspecified).recordValue(1); });
+  mergeHistograms();
+
+  // Workers record between a flush's merge and its eviction pass.
+  runOnAllWorkersBlocking([&]() {
+    scope->histogramFromString("merged", Histogram::Unit::Unspecified).recordValue(1);
+    scope->histogramFromString("created", Histogram::Unit::Unspecified).recordValue(1);
+  });
+  runOnMainBlocking([&]() { store_->evictUnused(); });
+
+  // The next flush has to merge those values before its eviction pass.
+  mergeHistograms();
+  runOnMainBlocking([&]() { store_->evictUnused(); });
+  mainDispatchBlock();
+
+  runOnMainBlocking([&]() {
+    ParentHistogramSharedPtr merged = TestUtility::findHistogram(*store_, "evictable.merged");
+    ASSERT_NE(nullptr, merged);
+    EXPECT_EQ(4U, merged->cumulativeStatistics().sampleCount());
+    ParentHistogramSharedPtr created = TestUtility::findHistogram(*store_, "evictable.created");
+    ASSERT_NE(nullptr, created);
+    EXPECT_EQ(2U, created->cumulativeStatistics().sampleCount());
+    scope.reset();
+  });
+  shutdownThreading();
 }
 
 TEST_F(StatsThreadLocalStoreTest, Eviction) {
