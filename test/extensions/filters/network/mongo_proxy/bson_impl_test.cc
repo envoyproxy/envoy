@@ -6,6 +6,7 @@
 #include "test/test_common/printers.h"
 #include "test/test_common/utility.h"
 
+#include "absl/strings/str_cat.h"
 #include "gtest/gtest.h"
 
 namespace Envoy {
@@ -163,6 +164,74 @@ TEST(BsonImplTest, ConfigurableParsingDepthLimit) {
   // Now try to parse it with a small limit. It should throw because 15 > 10.
   EXPECT_THROW_WITH_MESSAGE(DocumentImpl::create(data, 10), EnvoyException,
                             "BSON recursion limit exceeded");
+}
+
+// The types whose values are not decoded. The bytes are from the BSON specification.
+TEST(BsonImplTest, RawTypes) {
+  const std::vector<std::pair<Field::Type, std::string>> test_cases = {
+      {Field::Type::Undefined, ""},
+      {Field::Type::DbPointer, std::string("\x2\0\0\0a\0", 6) + "123456789012"},
+      {Field::Type::JavaScript, std::string("\x2\0\0\0a\0", 6)},
+      {Field::Type::JavaScriptWithScope, std::string("\xf\0\0\0\x2\0\0\0a\0\x5\0\0\0\0", 15)},
+      {Field::Type::Decimal128, "1234567890123456"},
+      {Field::Type::MaxKey, ""},
+      {Field::Type::MinKey, ""},
+  };
+
+  for (const auto& [type, value] : test_cases) {
+    // Every byte of the document, to check that the field after the value is found.
+    std::string content =
+        absl::StrCat(std::string(1, static_cast<char>(type)), "k", std::string(1, '\0'), value,
+                     std::string("\x10i\0\x7\0\0\0\0", 8));
+    Buffer::OwnedImpl buffer;
+    BufferHelper::writeInt32(buffer, 4 + content.size());
+    buffer.add(content);
+    const std::string encoded = buffer.toString();
+
+    DocumentSharedPtr doc = DocumentImpl::create(buffer, 100);
+    EXPECT_EQ(0, buffer.length());
+    ASSERT_EQ(2, doc->values().size());
+    EXPECT_EQ(type, doc->values().front()->type());
+    EXPECT_EQ(value, doc->values().front()->asRaw());
+    EXPECT_THROW(doc->values().front()->asString(), EnvoyException);
+    EXPECT_EQ(7, doc->find("i")->asInt32());
+    EXPECT_THROW(doc->find("i")->asRaw(), EnvoyException);
+
+    DocumentSharedPtr expected =
+        DocumentImpl::create()->addRaw("k", type, std::string(value))->addInt32("i", 7);
+    EXPECT_TRUE(*doc == *expected);
+    EXPECT_FALSE(*doc == *DocumentImpl::create()->addRaw("k", type, "x")->addInt32("i", 7));
+    EXPECT_EQ(encoded.size(), expected->byteSize());
+    EXPECT_EQ(expected->toString(), doc->toString());
+    Buffer::OwnedImpl output;
+    expected->encode(output);
+    EXPECT_EQ(encoded, output.toString());
+  }
+
+  EXPECT_EQ("{\"k\": \"3132\"}",
+            DocumentImpl::create()->addRaw("k", Field::Type::Decimal128, "12")->toString());
+}
+
+TEST(BsonImplTest, InvalidRawTypes) {
+  const std::vector<std::pair<Field::Type, std::string>> test_cases = {
+      {Field::Type::DbPointer, std::string("\x2\0\0\0a\0", 6) + "12345678901"},
+      {Field::Type::DbPointer, "\xff\xff\xff\xff"},
+      {Field::Type::JavaScript, ""},
+      {Field::Type::JavaScript, std::string("\x3\0\0\0a\0", 6)},
+      {Field::Type::JavaScript, "\xff\xff\xff\xff"},
+      {Field::Type::JavaScriptWithScope, std::string("\x3\0\0\0", 4)},
+      {Field::Type::JavaScriptWithScope, std::string("\xf\0\0\0\x2\0\0\0a\0\x5\0\0\0", 14)},
+      {Field::Type::Decimal128, "123456789012345"},
+  };
+
+  for (const auto& [type, value] : test_cases) {
+    const std::string content =
+        absl::StrCat(std::string(1, static_cast<char>(type)), "k", std::string(1, '\0'), value);
+    Buffer::OwnedImpl buffer;
+    BufferHelper::writeInt32(buffer, 4 + content.size());
+    buffer.add(content);
+    EXPECT_THROW(DocumentImpl::create(buffer, 100), EnvoyException);
+  }
 }
 
 } // namespace Bson

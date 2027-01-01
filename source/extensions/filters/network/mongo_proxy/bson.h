@@ -35,15 +35,22 @@ public:
     Document = 0x03,
     Array = 0x04,
     Binary = 0x05,
+    Undefined = 0x06,
     ObjectId = 0x07,
     Boolean = 0x08,
     Datetime = 0x09,
     NullValue = 0x0A,
     Regex = 0x0B,
+    DbPointer = 0x0C,
+    JavaScript = 0x0D,
     Symbol = 0x0E,
+    JavaScriptWithScope = 0x0F,
     Int32 = 0x10,
     Timestamp = 0x11,
-    Int64 = 0x12
+    Int64 = 0x12,
+    Decimal128 = 0x13,
+    MaxKey = 0x7F,
+    MinKey = 0xFF
   };
 
   /**
@@ -79,6 +86,12 @@ public:
   virtual int64_t asTimestamp() const PURE;
   virtual int64_t asInt64() const PURE;
 
+  /**
+   * @return the encoded value of a field whose type has no other accessor. These are: Undefined,
+   *         DbPointer, JavaScript, JavaScriptWithScope, Decimal128, MaxKey, and MinKey.
+   */
+  virtual const std::string& asRaw() const PURE;
+
   virtual int32_t byteSize() const PURE;
   virtual void encode(Buffer::Instance& output) const PURE;
   virtual const std::string& key() const PURE;
@@ -110,6 +123,12 @@ public:
   virtual DocumentSharedPtr addInt32(const std::string& key, int32_t value) PURE;
   virtual DocumentSharedPtr addTimestamp(const std::string& key, int64_t value) PURE;
   virtual DocumentSharedPtr addInt64(const std::string& key, int64_t value) PURE;
+
+  /**
+   * Adds a field with an encoded value. @see Field::asRaw() for the possible types.
+   */
+  virtual DocumentSharedPtr addRaw(const std::string& key, Field::Type type,
+                                   std::string&& value) PURE;
 
   virtual bool operator==(const Document& rhs) const PURE;
   virtual int32_t byteSize() const PURE;
