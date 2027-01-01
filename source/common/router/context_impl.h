@@ -5,6 +5,7 @@
 #include "envoy/stats/stats_macros.h"
 
 #include "source/common/common/assert.h"
+#include "source/common/http/codes.h"
 
 namespace Envoy {
 namespace Router {
@@ -63,6 +64,7 @@ public:
 
   Stats::StatName statName() const override { return route_stat_name_; }
   const RouteStats& stats() const override { return route_stats_; }
+  Http::CodeStatsCache& codeStatsCache() const override { return code_stats_cache_; }
 
 private:
   const Stats::StatNameManagedStorage route_stat_name_storage_;
@@ -71,6 +73,7 @@ private:
   Stats::ScopeSharedPtr scope_;
   Stats::StatName route_stat_name_;
   RouteStats route_stats_;
+  mutable Http::CodeStatsCache code_stats_cache_{scope_};
 };
 
 } // namespace Router

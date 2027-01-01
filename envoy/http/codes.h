@@ -81,6 +81,13 @@ enum class Code : uint16_t {
 };
 
 /**
+ * Keeps the response stats charged under one virtual cluster or one route once they have been
+ * charged, so that charging them again needs neither their names nor a lookup. See
+ * source/common/http/codes.h.
+ */
+class CodeStatsCache;
+
+/**
  * Manages updating of statistics for HTTP Status Codes. Sets up string-tokens
  * for fast combining of tokens based on scope, status-code buckets (2xx,
  * 4xx...), and exact status code.

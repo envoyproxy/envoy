@@ -10,12 +10,15 @@
 
 #include "envoy/config/metrics/v3/stats.pb.h"
 #include "envoy/stats/stats.h"
+#include "envoy/stats/stats_matcher.h"
 
 #include "source/common/common/empty_string.h"
 #include "source/common/config/well_known_names.h"
 #include "source/common/http/codes.h"
 #include "source/common/http/header_map_impl.h"
+#include "source/common/stats/allocator.h"
 #include "source/common/stats/tag_producer_impl.h"
+#include "source/common/stats/thread_local_store.h"
 
 #include "test/common/stats/stat_test_utility.h"
 #include "test/mocks/stats/mocks.h"
@@ -64,6 +67,8 @@ public:
     Stats::StatName vhost_name = pool_.add(request_vhost_name);
     Stats::StatName vcluster_name = pool_.add(request_vcluster_name);
     Stats::StatName route_name = pool_.add(request_route_name);
+    CodeStatsCache vcluster_cache(global_store_.rootScope());
+    CodeStatsCache route_cache(global_store_.rootScope());
     Http::CodeStats::ResponseStatInfo info{*global_store_.rootScope(),
                                            *cluster_store_.rootScope(),
                                            prefix,
@@ -74,7 +79,9 @@ public:
                                            route_name,
                                            from_zone,
                                            to_zone,
-                                           canary};
+                                           canary,
+                                           vcluster_name.empty() ? nullptr : &vcluster_cache,
+                                           route_name.empty() ? nullptr : &route_cache};
 
     code_stats_->chargeResponseStat(info, false);
   }
@@ -300,6 +307,7 @@ TEST_P(CodeUtilityTest, ResponseTimingTest) {
   Stats::StatName empty_stat_name;
 
   Stats::StatNameManagedStorage prefix("prefix", *symbol_table_);
+  CodeStatsCache vcluster_cache(global_store.rootScope());
   Http::CodeStats::ResponseTimingInfo info{*global_store.rootScope(),
                                            *cluster_scope.rootScope(),
                                            pool_.add("prefix"),
@@ -310,7 +318,8 @@ TEST_P(CodeUtilityTest, ResponseTimingTest) {
                                            pool_.add("req_vcluster_name"),
                                            empty_stat_name,
                                            pool_.add("from_az"),
-                                           pool_.add("to_az")};
+                                           pool_.add("to_az"),
+                                           &vcluster_cache};
 
   EXPECT_CALL(cluster_scope,
               histogram("prefix.upstream_rq_time", Stats::Histogram::Unit::Milliseconds));
@@ -357,6 +366,8 @@ TEST_P(CodeUtilityTest, RequestRoute) {
 // The route timing histogram, which ResponseTimingTest above does not reach as it leaves the route
 // name empty.
 TEST_P(CodeUtilityTest, ResponseTimingWithRoute) {
+  CodeStatsCache vcluster_cache(global_store_.rootScope());
+  CodeStatsCache route_cache(global_store_.rootScope());
   Http::CodeStats::ResponseTimingInfo info{*global_store_.rootScope(),
                                            *cluster_store_.rootScope(),
                                            pool_.add("prefix"),
@@ -367,7 +378,9 @@ TEST_P(CodeUtilityTest, ResponseTimingWithRoute) {
                                            pool_.add("req_vcluster_name"),
                                            pool_.add("route_name"),
                                            pool_.add("from_az"),
-                                           pool_.add("to_az")};
+                                           pool_.add("to_az"),
+                                           &vcluster_cache,
+                                           &route_cache};
 
   code_stats_->chargeResponseTiming(info);
 
@@ -395,6 +408,7 @@ TagPairs sortedTags(const Stats::TagVector& tags) {
 
 // The tags TaggedCodeStatsImpl attaches to the stats it charges are observable on the stats
 // themselves, alongside the name each stat is tag-extracted to.
+
 class TaggedCodeStatsTest : public CodeUtilityTest {
 public:
   static void expectMetric(const Stats::Metric& metric, const std::string& name,
@@ -432,6 +446,183 @@ public:
 
 INSTANTIATE_TEST_SUITE_P(Tagged, TaggedCodeStatsTest,
                          testing::Values(CodeStatsImplementation::Tagged), implementationName);
+
+TEST_P(TaggedCodeStatsTest, CachedVirtualClusterAndRouteStats) {
+  CodeStatsCache vcluster_cache(global_store_.rootScope());
+  CodeStatsCache route_cache(global_store_.rootScope());
+  const auto charge = [&](uint64_t code) {
+    Http::CodeStats::ResponseStatInfo info{*global_store_.rootScope(),
+                                           *cluster_store_.rootScope(),
+                                           pool_.add(prefix_),
+                                           code,
+                                           false,
+                                           pool_.add("test-vhost"),
+                                           pool_.add("test-cluster"),
+                                           pool_.add("test-route"),
+                                           Stats::StatName(),
+                                           Stats::StatName(),
+                                           false,
+                                           &vcluster_cache,
+                                           &route_cache};
+    code_stats_->chargeResponseStat(info, false);
+    Http::CodeStats::ResponseTimingInfo timing_info{*global_store_.rootScope(),
+                                                    *cluster_store_.rootScope(),
+                                                    pool_.add(prefix_),
+                                                    std::chrono::milliseconds(5),
+                                                    false,
+                                                    false,
+                                                    pool_.add("test-vhost"),
+                                                    pool_.add("test-cluster"),
+                                                    pool_.add("test-route"),
+                                                    Stats::StatName(),
+                                                    Stats::StatName(),
+                                                    &vcluster_cache,
+                                                    &route_cache};
+    code_stats_->chargeResponseTiming(timing_info);
+  };
+  // Codes with a slot of their own, a code with only a class slot, and one with neither.
+  for (const uint64_t code : {200, 200, 404, 503, 301, 600}) {
+    charge(code);
+  }
+
+  for (const std::string prefix :
+       {"vhost.test-vhost.vcluster.test-cluster.", "vhost.test-vhost.route.test-route."}) {
+    EXPECT_EQ(6U, global_store_.counter(prefix + "upstream_rq_completed").value());
+    EXPECT_EQ(2U, global_store_.counter(prefix + "upstream_rq_2xx").value());
+    EXPECT_EQ(2U, global_store_.counter(prefix + "upstream_rq_200").value());
+    EXPECT_EQ(1U, global_store_.counter(prefix + "upstream_rq_3xx").value());
+    EXPECT_EQ(1U, global_store_.counter(prefix + "upstream_rq_301").value());
+    EXPECT_EQ(1U, global_store_.counter(prefix + "upstream_rq_4xx").value());
+    EXPECT_EQ(1U, global_store_.counter(prefix + "upstream_rq_404").value());
+    EXPECT_EQ(1U, global_store_.counter(prefix + "upstream_rq_5xx").value());
+    EXPECT_EQ(1U, global_store_.counter(prefix + "upstream_rq_503").value());
+    EXPECT_EQ(1U, global_store_.counter(prefix + "upstream_rq_unknown").value());
+    EXPECT_EQ(std::vector<uint64_t>(6, 5),
+              global_store_.histogramValues(prefix + "upstream_rq_time", false));
+  }
+}
+
+TEST_P(TaggedCodeStatsTest, VirtualClusterAndRouteStatsWithoutCache) {
+  Http::CodeStats::ResponseStatInfo info{*global_store_.rootScope(),
+                                         *cluster_store_.rootScope(),
+                                         pool_.add(prefix_),
+                                         200,
+                                         false,
+                                         pool_.add("test-vhost"),
+                                         pool_.add("test-cluster"),
+                                         pool_.add("test-route"),
+                                         Stats::StatName(),
+                                         Stats::StatName(),
+                                         false};
+  code_stats_->chargeResponseStat(info, false);
+  Http::CodeStats::ResponseTimingInfo timing_info{*global_store_.rootScope(),
+                                                  *cluster_store_.rootScope(),
+                                                  pool_.add(prefix_),
+                                                  std::chrono::milliseconds(5),
+                                                  false,
+                                                  false,
+                                                  pool_.add("test-vhost"),
+                                                  pool_.add("test-cluster"),
+                                                  pool_.add("test-route"),
+                                                  Stats::StatName(),
+                                                  Stats::StatName()};
+  code_stats_->chargeResponseTiming(timing_info);
+
+  // Charged by name in the global scope, as without the cache.
+  expectCounter(global_store_, "vhost.test-vhost.vcluster.test-cluster.upstream_rq_200",
+                "vhost.vcluster.upstream_rq",
+                {{virtual_host_tag_, "test-vhost"},
+                 {virtual_cluster_tag_, "test-cluster"},
+                 {response_code_tag_, "200"}},
+                1);
+  expectCounter(
+      global_store_, "vhost.test-vhost.route.test-route.upstream_rq_200", "vhost.route.upstream_rq",
+      {{virtual_host_tag_, "test-vhost"}, {route_tag_, "test-route"}, {response_code_tag_, "200"}},
+      1);
+  expectHistogram(global_store_, "vhost.test-vhost.route.test-route.upstream_rq_time",
+                  "vhost.route.upstream_rq_time",
+                  {{virtual_host_tag_, "test-vhost"}, {route_tag_, "test-route"}}, {5});
+}
+
+TEST_P(TaggedCodeStatsTest, CachedStatsOutliveTheChargingScope) {
+  Stats::Allocator alloc(*symbol_table_);
+  Stats::ThreadLocalStoreImpl store(alloc);
+  CodeStatsCache cache(store.createScope(""));
+  const auto charge = [&](Stats::Scope& scope) {
+    Http::CodeStats::ResponseStatInfo info{scope,
+                                           *cluster_store_.rootScope(),
+                                           Stats::StatName(),
+                                           200,
+                                           false,
+                                           pool_.add("test-vhost"),
+                                           pool_.add("test-cluster"),
+                                           Stats::StatName(),
+                                           Stats::StatName(),
+                                           Stats::StatName(),
+                                           false,
+                                           &cache,
+                                           nullptr};
+    code_stats_->chargeResponseStat(info, false);
+  };
+  {
+    Stats::ScopeSharedPtr scope = store.createScope("");
+    charge(*scope);
+  }
+  // The counter lives in the scope of the cache, so it survives the scope of the first charge.
+  charge(*store.rootScope());
+  Stats::CounterSharedPtr counter =
+      TestUtility::findCounter(store, "vhost.test-vhost.vcluster.test-cluster.upstream_rq_200");
+  ASSERT_NE(nullptr, counter);
+  EXPECT_EQ(2U, counter->value());
+}
+
+class RejectAllStatsMatcher : public Stats::StatsMatcher {
+public:
+  bool rejects(Stats::StatName) const override { return true; }
+  FastResult fastRejects(Stats::StatName) const override { return FastResult::Rejects; }
+  bool slowRejects(FastResult, Stats::StatName) const override { return true; }
+  bool acceptsAll() const override { return false; }
+  bool rejectsAll() const override { return true; }
+};
+
+TEST_P(TaggedCodeStatsTest, CacheKeepsRejectedStats) {
+  Stats::Allocator alloc(*symbol_table_);
+  Stats::ThreadLocalStoreImpl store(alloc);
+  store.setStatsMatcher(std::make_unique<RejectAllStatsMatcher>());
+  CodeStatsCache cache(store.rootScope());
+  for (int i = 0; i < 2; ++i) {
+    Http::CodeStats::ResponseStatInfo info{*store.rootScope(),
+                                           *cluster_store_.rootScope(),
+                                           Stats::StatName(),
+                                           200,
+                                           false,
+                                           pool_.add("test-vhost"),
+                                           pool_.add("test-cluster"),
+                                           Stats::StatName(),
+                                           Stats::StatName(),
+                                           Stats::StatName(),
+                                           false,
+                                           &cache,
+                                           nullptr};
+    code_stats_->chargeResponseStat(info, false);
+    Http::CodeStats::ResponseTimingInfo timing_info{*store.rootScope(),
+                                                    *cluster_store_.rootScope(),
+                                                    Stats::StatName(),
+                                                    std::chrono::milliseconds(5),
+                                                    false,
+                                                    false,
+                                                    pool_.add("test-vhost"),
+                                                    pool_.add("test-cluster"),
+                                                    Stats::StatName(),
+                                                    Stats::StatName(),
+                                                    Stats::StatName(),
+                                                    &cache,
+                                                    nullptr};
+    code_stats_->chargeResponseTiming(timing_info);
+  }
+  EXPECT_EQ(nullptr, TestUtility::findCounter(
+                         store, "vhost.test-vhost.vcluster.test-cluster.upstream_rq_200"));
+}
 
 TEST_P(TaggedCodeStatsTest, ExplicitTags) {
   addResponse(200, true, false, "test-vhost", "test-cluster", "from_az", "to_az", "test-route");
@@ -502,6 +693,8 @@ TEST_P(TaggedCodeStatsTest, ExplicitTagsUnknownResponseCode) {
 }
 
 TEST_P(TaggedCodeStatsTest, ResponseTimingTags) {
+  CodeStatsCache vcluster_cache(global_store_.rootScope());
+  CodeStatsCache route_cache(global_store_.rootScope());
   Http::CodeStats::ResponseTimingInfo info{*global_store_.rootScope(),
                                            *cluster_store_.rootScope(),
                                            pool_.add("prefix"),
@@ -512,7 +705,9 @@ TEST_P(TaggedCodeStatsTest, ResponseTimingTags) {
                                            pool_.add("req_vcluster_name"),
                                            pool_.add("route_name"),
                                            pool_.add("from_az"),
-                                           pool_.add("to_az")};
+                                           pool_.add("to_az"),
+                                           &vcluster_cache,
+                                           &route_cache};
 
   code_stats_->chargeResponseTiming(info);
 
@@ -603,31 +798,41 @@ void chargeMatrix(Stats::SymbolTable& symbol_table, Stats::TestUtil::TestStore& 
         for (const bool canary : {false, true}) {
           for (const bool internal : {false, true}) {
             for (const bool exclude_http_code_stats : {false, true}) {
-              const Http::CodeStats::ResponseStatInfo info{*global_store.rootScope(),
-                                                           *cluster_store.rootScope(),
-                                                           prefix,
-                                                           response_code,
-                                                           internal,
-                                                           info_vhost,
-                                                           info_vcluster,
-                                                           info_route,
-                                                           info_from_zone,
-                                                           info_to_zone,
-                                                           canary};
+              CodeStatsCache vcluster_cache(global_store.rootScope());
+              CodeStatsCache route_cache(global_store.rootScope());
+              const Http::CodeStats::ResponseStatInfo info{
+                  *global_store.rootScope(),
+                  *cluster_store.rootScope(),
+                  prefix,
+                  response_code,
+                  internal,
+                  info_vhost,
+                  info_vcluster,
+                  info_route,
+                  info_from_zone,
+                  info_to_zone,
+                  canary,
+                  info_vcluster.empty() ? nullptr : &vcluster_cache,
+                  info_route.empty() ? nullptr : &route_cache};
               code_stats.chargeResponseStat(info, exclude_http_code_stats);
             }
 
-            const Http::CodeStats::ResponseTimingInfo timing{*global_store.rootScope(),
-                                                             *cluster_store.rootScope(),
-                                                             prefix,
-                                                             std::chrono::milliseconds(5),
-                                                             canary,
-                                                             internal,
-                                                             info_vhost,
-                                                             info_vcluster,
-                                                             info_route,
-                                                             info_from_zone,
-                                                             info_to_zone};
+            CodeStatsCache vcluster_cache(global_store.rootScope());
+            CodeStatsCache route_cache(global_store.rootScope());
+            const Http::CodeStats::ResponseTimingInfo timing{
+                *global_store.rootScope(),
+                *cluster_store.rootScope(),
+                prefix,
+                std::chrono::milliseconds(5),
+                canary,
+                internal,
+                info_vhost,
+                info_vcluster,
+                info_route,
+                info_from_zone,
+                info_to_zone,
+                info_vcluster.empty() ? nullptr : &vcluster_cache,
+                info_route.empty() ? nullptr : &route_cache};
             code_stats.chargeResponseTiming(timing);
           }
         }
