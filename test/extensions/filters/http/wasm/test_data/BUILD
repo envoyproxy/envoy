@@ -155,6 +155,8 @@ envoy_cc_test_library(
         "//source/common/common:c_smart_ptr_lib",
         "//source/extensions/common/wasm:wasm_hdr",
         "//source/extensions/common/wasm:wasm_lib",
+        "//source/extensions/common/wasm/ext:decrypt_cc_proto",
+        "//source/extensions/common/wasm/ext:encrypt_cc_proto",
         "//source/extensions/common/wasm/ext:envoy_null_plugin",
         "//source/extensions/common/wasm/ext:sign_cc_proto",
         "@abseil-cpp//absl/container:node_hash_map",
@@ -186,6 +188,8 @@ envoy_wasm_cc_binary(
     deps = [
         ":test_cc_proto",
         "//source/extensions/common/wasm/ext:declare_property_cc_proto",
+        "//source/extensions/common/wasm/ext:decrypt_cc_proto",
+        "//source/extensions/common/wasm/ext:encrypt_cc_proto",
         "//source/extensions/common/wasm/ext:envoy_proxy_wasm_api_lib",
         "//source/extensions/common/wasm/ext:sign_cc_proto",
         "//source/extensions/common/wasm/ext:verify_signature_cc_proto",

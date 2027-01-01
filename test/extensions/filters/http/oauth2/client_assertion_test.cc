@@ -355,6 +355,28 @@ public:
                                             absl::Span<const uint8_t>) override {
     return absl::InternalError("forced signing failure");
   }
+  absl::StatusOr<std::vector<uint8_t>>
+  encryptAsymmetric(absl::string_view algorithm, Common::Crypto::PKeyObject& key,
+                    absl::Span<const uint8_t> plaintext) override {
+    return real_.encryptAsymmetric(algorithm, key, plaintext);
+  }
+  absl::StatusOr<std::vector<uint8_t>>
+  decryptAsymmetric(absl::string_view algorithm, Common::Crypto::PKeyObject& key,
+                    absl::Span<const uint8_t> ciphertext) override {
+    return real_.decryptAsymmetric(algorithm, key, ciphertext);
+  }
+  absl::StatusOr<Common::Crypto::SymmetricEncryptionResult>
+  encryptSymmetric(absl::string_view algorithm, absl::Span<const uint8_t> key,
+                   absl::Span<const uint8_t> plaintext, absl::Span<const uint8_t> iv,
+                   absl::Span<const uint8_t> aad) override {
+    return real_.encryptSymmetric(algorithm, key, plaintext, iv, aad);
+  }
+  absl::StatusOr<std::vector<uint8_t>>
+  decryptSymmetric(absl::string_view algorithm, absl::Span<const uint8_t> key,
+                   absl::Span<const uint8_t> ciphertext, absl::Span<const uint8_t> iv,
+                   absl::Span<const uint8_t> aad, absl::Span<const uint8_t> tag) override {
+    return real_.decryptSymmetric(algorithm, key, ciphertext, iv, aad, tag);
+  }
   Common::Crypto::PKeyObjectPtr importPublicKeyPEM(absl::string_view key) override {
     return real_.importPublicKeyPEM(key);
   }
