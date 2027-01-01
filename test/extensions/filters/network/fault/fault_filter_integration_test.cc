@@ -158,6 +158,39 @@ typed_config:
   EXPECT_EQ(0U, test_server_->counter("fault.tcp_test.aborts_dry_run")->value());
 }
 
+TEST_P(NetworkFaultFilterIntegrationTest, DryRunNotMatchedRecordsFilterStateInAccessLog) {
+  useListenerAccessLog("%FILTER_STATE(envoy.filters.network.fault:FIELD:mode)%|"
+                       "%FILTER_STATE(envoy.filters.network.fault:FIELD:outcome)%|"
+                       "%FILTER_STATE(envoy.filters.network.fault:PLAIN)%");
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    envoy::config::listener::v3::Filter filter;
+    TestUtility::loadFromYaml(R"EOF(
+name: envoy.filters.network.fault
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.network.fault.v3.NetworkFault
+  stat_prefix: tcp_test
+  abort:
+    percentage:
+      numerator: 0
+      denominator: HUNDRED
+    dry_run: true
+)EOF",
+                              filter);
+    auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+    listener->mutable_filter_chains(0)->mutable_filters(0)->Swap(&filter);
+  });
+  BaseIntegrationTest::initialize();
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+  ASSERT_TRUE(tcp_client->write("hello"));
+  tcp_client->waitForData("hello");
+  ASSERT_TRUE(tcp_client->connected());
+  tcp_client->close();
+
+  EXPECT_EQ("dry_run|not_matched|mode=dry_run,outcome=not_matched",
+            waitForAccessLog(listener_access_log_name_));
+}
+
 TEST_P(NetworkFaultFilterIntegrationTest, RuntimeOverrideDisablesEnforcedAbort) {
   config_helper_.addRuntimeOverride("fault.network.abort.abort_percent", "0");
   initializeWithFaultFilter(R"EOF(
@@ -183,6 +216,35 @@ typed_config:
   EXPECT_EQ("-|-|-|-|-", log_entry);
   EXPECT_EQ(0U, test_server_->counter("fault.tcp_test.aborts_injected")->value());
   EXPECT_EQ(0U, test_server_->counter("fault.tcp_test.aborts_dry_run")->value());
+}
+
+TEST_P(NetworkFaultFilterIntegrationTest, EnforcedMatchedRecordsFilterStateInAccessLog) {
+  useListenerAccessLog("%FILTER_STATE(envoy.filters.network.fault:FIELD:mode)%|"
+                       "%FILTER_STATE(envoy.filters.network.fault:FIELD:outcome)%|"
+                       "%FILTER_STATE(envoy.filters.network.fault:PLAIN)%");
+  config_helper_.addConfigModifier([](envoy::config::bootstrap::v3::Bootstrap& bootstrap) {
+    envoy::config::listener::v3::Filter filter;
+    TestUtility::loadFromYaml(R"EOF(
+name: envoy.filters.network.fault
+typed_config:
+  "@type": type.googleapis.com/envoy.extensions.filters.network.fault.v3.NetworkFault
+  stat_prefix: tcp_test
+  abort:
+    percentage:
+      numerator: 100
+      denominator: HUNDRED
+)EOF",
+                              filter);
+    auto* listener = bootstrap.mutable_static_resources()->mutable_listeners(0);
+    listener->mutable_filter_chains(0)->mutable_filters(0)->Swap(&filter);
+  });
+  BaseIntegrationTest::initialize();
+
+  IntegrationTcpClientPtr tcp_client = makeTcpConnection(lookupPort("listener_0"));
+  tcp_client->waitForDisconnect();
+
+  EXPECT_EQ("enforced|matched|mode=enforced,outcome=matched",
+            waitForAccessLog(listener_access_log_name_));
 }
 
 TEST_P(NetworkFaultFilterIntegrationTest, CustomRuntimeKeyEnablesAbort) {

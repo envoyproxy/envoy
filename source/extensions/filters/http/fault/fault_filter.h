@@ -217,6 +217,7 @@ private:
                        std::optional<Grpc::Status::GrpcStatus> grpc_status_code);
   void onAbortDryRun(Http::Code http_status_code,
                      std::optional<Grpc::Status::GrpcStatus> grpc_status_code);
+  void recordAbortEvaluation(bool dry_run, bool matched);
   void setFilterMetadata();
   bool matchesTargetUpstreamCluster();
   bool matchesDownstreamNodes(const Http::RequestHeaderMap& headers);

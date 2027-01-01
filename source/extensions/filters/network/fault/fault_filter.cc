@@ -5,6 +5,7 @@
 #include "envoy/stream_info/stream_info.h"
 
 #include "source/common/common/assert.h"
+#include "source/extensions/filters/common/fault/fault_evaluation_state.h"
 #include "source/extensions/filters/network/well_known_names.h"
 
 #include "absl/strings/str_cat.h"
@@ -51,16 +52,23 @@ Network::FilterStatus FaultFilter::onNewConnection() {
   }
   evaluated_ = true;
 
+  if (!config_->hasAbort()) {
+    return Network::FilterStatus::Continue;
+  }
+
   if (!isAbortEnabled()) {
+    recordAbortEvaluation(/*matched=*/false);
     return Network::FilterStatus::Continue;
   }
 
   if (config_->isAbortDryRun()) {
+    recordAbortEvaluation(/*matched=*/true);
     recordAbortDryRun();
     return Network::FilterStatus::Continue;
   }
 
   aborted_ = true;
+  recordAbortEvaluation(/*matched=*/true);
   abortConnection();
   return Network::FilterStatus::StopIteration;
 }
@@ -75,6 +83,14 @@ bool FaultFilter::isAbortEnabled() const {
   }
   return config_->runtime().snapshot().featureEnabled(config_->abortPercentRuntime(),
                                                       config_->abortPercentage());
+}
+
+void FaultFilter::recordAbortEvaluation(bool matched) {
+  read_callbacks_->connection().streamInfo().filterState()->setData(
+      NetworkFilterNames::get().Fault,
+      std::make_shared<Filters::Common::Fault::FaultAbortEvaluationState>(config_->isAbortDryRun(),
+                                                                          matched),
+      StreamInfo::FilterState::LifeSpan::Connection);
 }
 
 void FaultFilter::recordDynamicMetadata() {

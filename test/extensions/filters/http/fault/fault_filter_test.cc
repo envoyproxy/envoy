@@ -14,6 +14,7 @@
 #include "source/common/http/header_map_impl.h"
 #include "source/common/http/headers.h"
 #include "source/common/http/utility.h"
+#include "source/extensions/filters/common/fault/fault_evaluation_state.h"
 #include "source/extensions/filters/http/fault/fault_filter.h"
 
 #include "test/common/http/common.h"
@@ -1886,6 +1887,226 @@ TEST_F(FaultFilterTest, StatsAreTagged) {
       TestUtility::findCounter(store, "prefix.fault.cluster.delays_injected");
   ASSERT_NE(delays, nullptr);
   EXPECT_EQ("prefix.fault.delays_injected", delays->tagExtractedName());
+}
+
+TEST_F(FaultFilterTest, AbortEvaluationFilterStateEnforcedMatched) {
+  setUpTest(abort_only_yaml);
+
+  EXPECT_CALL(runtime_.snapshot_,
+              getInteger("fault.http.max_active_faults", std::numeric_limits<uint64_t>::max()))
+      .WillOnce(Return(std::numeric_limits<uint64_t>::max()));
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.abort.abort_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(true));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.abort.http_status", 429))
+      .WillOnce(Return(429));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+  filter_->onDestroy();
+
+  const auto* state = decoder_filter_callbacks_.stream_info_.filterState()
+                          ->getDataReadOnly<Filters::Common::Fault::FaultAbortEvaluationState>(
+                              "envoy.filters.http.fault");
+  ASSERT_NE(state, nullptr);
+  EXPECT_FALSE(state->isDryRun());
+  EXPECT_TRUE(state->isMatched());
+  EXPECT_EQ("enforced", state->mode());
+  EXPECT_EQ("matched", state->outcome());
+}
+
+TEST_F(FaultFilterTest, AbortEvaluationFilterStateEnforcedNotMatched) {
+  setUpTest(abort_only_yaml);
+
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.abort.abort_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(false));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  filter_->onDestroy();
+
+  const auto* state = decoder_filter_callbacks_.stream_info_.filterState()
+                          ->getDataReadOnly<Filters::Common::Fault::FaultAbortEvaluationState>(
+                              "envoy.filters.http.fault");
+  ASSERT_NE(state, nullptr);
+  EXPECT_FALSE(state->isDryRun());
+  EXPECT_FALSE(state->isMatched());
+  EXPECT_EQ("enforced", state->mode());
+  EXPECT_EQ("not_matched", state->outcome());
+}
+
+TEST_F(FaultFilterTest, AbortEvaluationFilterStateDryRunMatchedAndCustomFilterName) {
+  setUpTest(abort_dry_run_yaml);
+  ON_CALL(decoder_filter_callbacks_, filterConfigName).WillByDefault(Return("custom.fault.filter"));
+
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.abort.abort_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(true));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.abort.http_status", 429))
+      .WillOnce(Return(429));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  filter_->onDestroy();
+
+  EXPECT_EQ(decoder_filter_callbacks_.stream_info_.filterState()
+                ->getDataReadOnly<Filters::Common::Fault::FaultAbortEvaluationState>(
+                    "envoy.filters.http.fault"),
+            nullptr);
+  const auto* state = decoder_filter_callbacks_.stream_info_.filterState()
+                          ->getDataReadOnly<Filters::Common::Fault::FaultAbortEvaluationState>(
+                              "custom.fault.filter");
+  ASSERT_NE(state, nullptr);
+  EXPECT_TRUE(state->isDryRun());
+  EXPECT_TRUE(state->isMatched());
+  EXPECT_EQ("dry_run", state->mode());
+  EXPECT_EQ("matched", state->outcome());
+}
+
+TEST_F(FaultFilterTest, AbortEvaluationFilterStateDryRunNotMatched) {
+  setUpTest(abort_dry_run_yaml);
+
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.abort.abort_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(false));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  filter_->onDestroy();
+
+  const auto* state = decoder_filter_callbacks_.stream_info_.filterState()
+                          ->getDataReadOnly<Filters::Common::Fault::FaultAbortEvaluationState>(
+                              "envoy.filters.http.fault");
+  ASSERT_NE(state, nullptr);
+  EXPECT_TRUE(state->isDryRun());
+  EXPECT_FALSE(state->isMatched());
+  EXPECT_EQ("dry_run", state->mode());
+  EXPECT_EQ("not_matched", state->outcome());
+}
+
+TEST_F(FaultFilterTest, AbortEvaluationFilterStateOverflowRecordsNotMatched) {
+  setUpTest(abort_only_yaml);
+
+  EXPECT_CALL(runtime_.snapshot_,
+              getInteger("fault.http.max_active_faults", std::numeric_limits<uint64_t>::max()))
+      .WillOnce(Return(0));
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.abort.abort_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(true));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.abort.http_status", 429))
+      .WillOnce(Return(429));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  filter_->onDestroy();
+
+  const auto* state = decoder_filter_callbacks_.stream_info_.filterState()
+                          ->getDataReadOnly<Filters::Common::Fault::FaultAbortEvaluationState>(
+                              "envoy.filters.http.fault");
+  ASSERT_NE(state, nullptr);
+  EXPECT_FALSE(state->isDryRun());
+  EXPECT_FALSE(state->isMatched());
+}
+
+TEST_F(FaultFilterTest, AbortEvaluationFilterStatePostDelayDryRunNotMatched) {
+  setUpTest(fixed_delay_and_abort_dry_run_yaml);
+
+  EXPECT_CALL(runtime_.snapshot_,
+              getInteger("fault.http.max_active_faults", std::numeric_limits<uint64_t>::max()))
+      .WillOnce(Return(std::numeric_limits<uint64_t>::max()));
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.delay.fixed_delay_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(true));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.delay.fixed_duration_ms", 5000))
+      .WillOnce(Return(5000UL));
+  expectDelayTimer(5000UL);
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+  EXPECT_EQ(decoder_filter_callbacks_.stream_info_.filterState()
+                ->getDataReadOnly<Filters::Common::Fault::FaultAbortEvaluationState>(
+                    "envoy.filters.http.fault"),
+            nullptr);
+
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.abort.abort_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(false));
+  EXPECT_CALL(decoder_filter_callbacks_, continueDecoding());
+  timer_->invokeCallback();
+  filter_->onDestroy();
+
+  const auto* state = decoder_filter_callbacks_.stream_info_.filterState()
+                          ->getDataReadOnly<Filters::Common::Fault::FaultAbortEvaluationState>(
+                              "envoy.filters.http.fault");
+  ASSERT_NE(state, nullptr);
+  EXPECT_TRUE(state->isDryRun());
+  EXPECT_FALSE(state->isMatched());
+}
+
+TEST_F(FaultFilterTest, AbortEvaluationFilterStatePostDelayDryRunMatched) {
+  setUpTest(fixed_delay_and_abort_dry_run_yaml);
+
+  EXPECT_CALL(runtime_.snapshot_,
+              getInteger("fault.http.max_active_faults", std::numeric_limits<uint64_t>::max()))
+      .WillOnce(Return(std::numeric_limits<uint64_t>::max()));
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.delay.fixed_delay_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(true));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.delay.fixed_duration_ms", 5000))
+      .WillOnce(Return(5000UL));
+  expectDelayTimer(5000UL);
+
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration,
+            filter_->decodeHeaders(request_headers_, false));
+
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.abort.abort_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(true));
+  EXPECT_CALL(runtime_.snapshot_, getInteger("fault.http.abort.http_status", 503))
+      .WillOnce(Return(503));
+  EXPECT_CALL(decoder_filter_callbacks_, continueDecoding());
+  timer_->invokeCallback();
+  filter_->onDestroy();
+
+  const auto* state = decoder_filter_callbacks_.stream_info_.filterState()
+                          ->getDataReadOnly<Filters::Common::Fault::FaultAbortEvaluationState>(
+                              "envoy.filters.http.fault");
+  ASSERT_NE(state, nullptr);
+  EXPECT_TRUE(state->isDryRun());
+  EXPECT_TRUE(state->isMatched());
+}
+
+TEST_F(FaultFilterTest, AbortEvaluationFilterStateNotSetWhenNoAbortConfigured) {
+  setUpTest(fixed_delay_only_yaml);
+
+  EXPECT_CALL(
+      runtime_.snapshot_,
+      featureEnabled("fault.http.delay.fixed_delay_percent",
+                     testing::Matcher<const envoy::type::v3::FractionalPercent&>(Percent(100))))
+      .WillOnce(Return(false));
+
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_->decodeHeaders(request_headers_, false));
+  filter_->onDestroy();
+
+  EXPECT_EQ(decoder_filter_callbacks_.stream_info_.filterState()
+                ->getDataReadOnly<Filters::Common::Fault::FaultAbortEvaluationState>(
+                    "envoy.filters.http.fault"),
+            nullptr);
 }
 
 } // namespace

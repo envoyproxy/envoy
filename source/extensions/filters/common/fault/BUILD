@@ -9,6 +9,15 @@ licenses(["notice"])  # Apache 2
 envoy_extension_package()
 
 envoy_cc_library(
+    name = "fault_evaluation_state_lib",
+    hdrs = ["fault_evaluation_state.h"],
+    deps = [
+        "//envoy/stream_info:filter_state_interface",
+        "@abseil-cpp//absl/strings",
+    ],
+)
+
+envoy_cc_library(
     name = "fault_config_lib",
     srcs = ["fault_config.cc"],
     hdrs = ["fault_config.h"],

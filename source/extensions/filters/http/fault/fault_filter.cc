@@ -22,6 +22,7 @@
 #include "source/common/http/headers.h"
 #include "source/common/http/utility.h"
 #include "source/common/protobuf/utility.h"
+#include "source/extensions/filters/common/fault/fault_evaluation_state.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -193,21 +194,29 @@ bool FaultFilter::maybeSetupDelay(const Http::RequestHeaderMap& request_headers)
 }
 
 bool FaultFilter::maybeDoAbort(const Http::RequestHeaderMap& request_headers) {
+  if (fault_settings_->requestAbort() == nullptr) {
+    return false;
+  }
+
+  const bool dry_run = isAbortDryRun();
   std::optional<Http::Code> http_status;
   std::optional<Grpc::Status::GrpcStatus> grpc_status;
   std::tie(http_status, grpc_status) = abortStatus(request_headers);
 
   if (http_status.has_value()) {
-    if (isAbortDryRun()) {
+    if (dry_run) {
+      recordAbortEvaluation(/*dry_run=*/true, /*matched=*/true);
       onAbortDryRun(http_status.value(), grpc_status);
       return false;
     }
     if (tryIncActiveFaults()) {
+      recordAbortEvaluation(/*dry_run=*/false, /*matched=*/true);
       abortWithStatus(http_status.value(), grpc_status);
       return true;
     }
   }
 
+  recordAbortEvaluation(dry_run, /*matched=*/false);
   return false;
 }
 
@@ -479,16 +488,22 @@ void FaultFilter::postDelayInjection(const Http::RequestHeaderMap& request_heade
   resetTimerState();
 
   // Delays can be followed by aborts
-  std::optional<Http::Code> http_status;
-  std::optional<Grpc::Status::GrpcStatus> grpc_status;
-  std::tie(http_status, grpc_status) = abortStatus(request_headers);
+  if (fault_settings_->requestAbort() != nullptr) {
+    const bool dry_run = isAbortDryRun();
+    std::optional<Http::Code> http_status;
+    std::optional<Grpc::Status::GrpcStatus> grpc_status;
+    std::tie(http_status, grpc_status) = abortStatus(request_headers);
 
-  if (http_status.has_value()) {
-    if (!isAbortDryRun()) {
-      abortWithStatus(http_status.value(), grpc_status);
-      return;
+    if (http_status.has_value()) {
+      recordAbortEvaluation(dry_run, /*matched=*/true);
+      if (!dry_run) {
+        abortWithStatus(http_status.value(), grpc_status);
+        return;
+      }
+      onAbortDryRun(http_status.value(), grpc_status);
+    } else {
+      recordAbortEvaluation(dry_run, /*matched=*/false);
     }
-    onAbortDryRun(http_status.value(), grpc_status);
   }
 
   // Should not continue to count as an active fault after the delay has elapsed if no other type
@@ -543,6 +558,13 @@ void FaultFilter::onAbortDryRun(Http::Code http_status_code,
   } else {
     dry_run_abort["http_status"].set_number_value(static_cast<uint64_t>(http_status_code));
   }
+}
+
+void FaultFilter::recordAbortEvaluation(bool dry_run, bool matched) {
+  decoder_callbacks_->streamInfo().filterState()->setData(
+      decoder_callbacks_->filterConfigName(),
+      std::make_shared<Filters::Common::Fault::FaultAbortEvaluationState>(dry_run, matched),
+      StreamInfo::FilterState::LifeSpan::FilterChain);
 }
 
 void FaultFilter::setFilterMetadata() {

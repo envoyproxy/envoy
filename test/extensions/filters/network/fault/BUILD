@@ -18,6 +18,7 @@ envoy_extension_cc_test(
     deps = [
         "//source/common/buffer:buffer_lib",
         "//source/common/stats:isolated_store_lib",
+        "//source/extensions/filters/common/fault:fault_evaluation_state_lib",
         "//source/extensions/filters/network:well_known_names",
         "//source/extensions/filters/network/fault:fault_filter_lib",
         "//test/mocks/network:network_mocks",

@@ -215,3 +215,16 @@ owning HTTP connection manager.
   <downstream-cluster>.delays_injected, Counter, Total delayed requests for the given downstream cluster
   <downstream-cluster>.aborts_injected, Counter, Total aborted requests for the given downstream cluster
   <downstream-cluster>.aborts_dry_run, Counter, Total requests matching an abort fault in dry-run mode for the given downstream cluster
+
+.. _config_http_filters_fault_injection_filter_state:
+
+Filter State
+------------
+
+Whenever an abort rule is configured and evaluated (whether the percentage roll matches or misses),
+the filter stores a ``FaultAbortEvaluationState`` object on the stream's filter state under the
+filter's configured name (by default ``envoy.filters.http.fault``) with field access support for
+access logs and CEL expressions:
+
+* ``%FILTER_STATE(<filter_name>:FIELD:mode)%``: ``enforced`` or ``dry_run``.
+* ``%FILTER_STATE(<filter_name>:FIELD:outcome)%``: ``matched`` or ``not_matched``.

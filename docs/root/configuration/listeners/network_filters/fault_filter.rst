@@ -74,3 +74,16 @@ is the configured prefix:
 
   aborts_injected, Counter, Total connections aborted by the network fault filter.
   aborts_dry_run, Counter, Total connections matching an abort fault in ``dry_run`` mode without being closed.
+
+.. _config_network_filters_fault_injection_filter_state:
+
+Filter State
+------------
+
+Whenever an :ref:`abort <envoy_v3_api_field_extensions.filters.network.fault.v3.NetworkFault.abort>`
+rule is configured and evaluated (whether the percentage roll matches or misses), the filter stores
+a ``FaultAbortEvaluationState`` object on the connection's filter state under
+``envoy.filters.network.fault`` with field access support for access logs and CEL expressions:
+
+* ``%FILTER_STATE(envoy.filters.network.fault:FIELD:mode)%``: ``enforced`` or ``dry_run``.
+* ``%FILTER_STATE(envoy.filters.network.fault:FIELD:outcome)%``: ``matched`` or ``not_matched``.

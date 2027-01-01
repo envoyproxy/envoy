@@ -93,6 +93,7 @@ public:
 
 private:
   bool isAbortEnabled() const;
+  void recordAbortEvaluation(bool matched);
   void recordDynamicMetadata();
   void recordAbortDryRun();
   void abortConnection();
