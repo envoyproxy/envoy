@@ -24,6 +24,12 @@ public:
   virtual MatcherConstPtr create(const Protobuf::Message& config,
                                  ProtobufMessage::ValidationVisitor& validation_visitor) PURE;
 
+  /**
+   * @return the data that matchers from this factory read. Filters reject a matcher whose data
+   * they cannot provide. The default declares every requirement.
+   */
+  virtual CheckRequirements requirements() const { return {}; }
+
   // @brief the category of the matcher extension type for factory registration.
   std::string category() const override { return "envoy.rbac.matchers"; }
 };

@@ -31,7 +31,7 @@ UpstreamIpPortMatcher::UpstreamIpPortMatcher(
   }
 }
 
-bool UpstreamIpPortMatcher::matches(const Network::Connection&,
+bool UpstreamIpPortMatcher::matches(OptRef<const Network::Connection>,
                                     const Envoy::Http::RequestHeaderMap&,
                                     const StreamInfo::StreamInfo& info) const {
   auto address_obj = info.filterState().getDataReadOnly<StreamInfo::UpstreamAddress>(

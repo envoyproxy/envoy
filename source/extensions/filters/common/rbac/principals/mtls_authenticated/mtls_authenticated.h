@@ -19,7 +19,8 @@ public:
       const envoy::extensions::rbac::principals::mtls_authenticated::v3::Config& auth,
       Server::Configuration::CommonFactoryContext& context);
 
-  bool matches(const Network::Connection& connection, const Envoy::Http::RequestHeaderMap& headers,
+  bool matches(OptRef<const Network::Connection> connection,
+               const Envoy::Http::RequestHeaderMap& headers,
                const StreamInfo::StreamInfo&) const override;
 
 private:
