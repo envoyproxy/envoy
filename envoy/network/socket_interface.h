@@ -23,9 +23,13 @@ struct SocketCreationOptions {
   // Is only valid for datagram sockets.
   size_t max_addresses_cache_size_{0};
 
+  // Whether the listen socket may be taken from the hot restart parent instead of being created.
+  bool inherit_existing_socket_{true};
+
   bool operator==(const SocketCreationOptions& rhs) const {
     return mptcp_enabled_ == rhs.mptcp_enabled_ &&
-           max_addresses_cache_size_ == rhs.max_addresses_cache_size_;
+           max_addresses_cache_size_ == rhs.max_addresses_cache_size_ &&
+           inherit_existing_socket_ == rhs.inherit_existing_socket_;
   }
 };
 
