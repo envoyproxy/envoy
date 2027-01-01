@@ -308,7 +308,7 @@ private:
   // Tracks the number of consecutive times that the concurrency limit is set to the minimum. This
   // is used to determine whether the controller should trigger an additional minRTT measurement
   // after remaining at the minimum limit for too long.
-  uint32_t consecutive_min_concurrency_set_ ABSL_GUARDED_BY(sample_mutation_mtx_);
+  uint32_t consecutive_min_concurrency_set_ ABSL_GUARDED_BY(sample_mutation_mtx_) = 0;
 
   // We will disregard sampling any requests admitted before this timestamp to prevent sampling
   // requests admitted before the start of a minRTT window and potentially skewing the minRTT.
