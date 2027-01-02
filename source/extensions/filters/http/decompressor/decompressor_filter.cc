@@ -161,7 +161,7 @@ void DecompressorFilter::decompress(
                    direction_config.logString(), input_buffer.length(), output_buffer.length());
 
   input_buffer.drain(input_buffer.length());
-  input_buffer.add(output_buffer);
+  input_buffer.move(output_buffer);
 
   if (trailers.has_value()) {
     byte_tracker.reportTotalBytes(trailers.value().get());
