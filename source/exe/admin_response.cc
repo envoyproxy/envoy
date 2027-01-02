@@ -10,8 +10,8 @@
 namespace Envoy {
 
 const char AdminResponse::BeforeMoveRequestSync[] = "before-move-request";
-const char AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync[] =
-    "before-wait-for-request-destruction";
+const char AdminResponse::PtrSet::WaitingForRequestDestructionSync[] =
+    "waiting-for-request-destruction";
 
 AdminResponse::AdminResponse(Server::Instance& server, absl::string_view path,
                              absl::string_view method, SharedPtrSet response_set)
@@ -205,7 +205,6 @@ void AdminResponse::PtrSet::terminateAdminRequests() {
   }
   requests_to_destroy.clear();
 
-  sync_.syncPoint(BeforeWaitForRequestDestructionSync);
   absl::MutexLock lock(mutex_);
   mutex_.Await(absl::Condition(this, &PtrSet::noActiveRequestDestructions));
 }

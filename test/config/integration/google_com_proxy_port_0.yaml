@@ -2,6 +2,7 @@ admin:
   allow_paths:
   - exact: /quitquitquit
   - exact: "/stats"
+  - exact: "/stats?format=json"
   - exact: "/contention"
   - exact: "/stream"
   - prefix: "/healthcheck"

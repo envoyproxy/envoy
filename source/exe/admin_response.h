@@ -82,10 +82,14 @@ public:
      */
     void terminateAdminRequests();
 
-    static const char BeforeWaitForRequestDestructionSync[];
+    static const char WaitingForRequestDestructionSync[];
 
     bool noActiveRequestDestructions() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
-      return active_request_destructions_ == 0;
+      if (active_request_destructions_ == 0) {
+        return true;
+      }
+      sync_.syncPoint(WaitingForRequestDestructionSync);
+      return false;
     }
 
     uint64_t activeRequestDestructionsForTest() const {

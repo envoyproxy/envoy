@@ -439,6 +439,22 @@ TEST_F(AdminStreamingTest, RetainedStatsResponseReleasedAfterShutdown) {
   response.reset();
 }
 
+// Retaining an unfinished /stats?format=json response past server shutdown must remain safe when
+// terminateAdminRequests() destroys StatsRequest while StatsJsonRender still holds response_.
+TEST_F(AdminStreamingTest, RetainedJsonStatsResponseReleasedAfterShutdown) {
+  AdminResponseSharedPtr response = streamingResponse("/stats?format=json");
+  absl::Notification headers_notify;
+  Http::Code code = Http::Code::InternalServerError;
+  response->getHeaders([&headers_notify, &code](Http::Code status, Http::ResponseHeaderMap&) {
+    code = status;
+    headers_notify.Notify();
+  });
+  headers_notify.WaitForNotification();
+  EXPECT_EQ(Http::Code::OK, code);
+  EXPECT_TRUE(quitAndWait());
+  response.reset();
+}
+
 // If another thread detaches a started response before terminateAdminRequests() acquires the set
 // mutex, termination must wait until that thread finishes destroying the request before returning.
 TEST_F(AdminStreamingTest, TerminateWaitsForInFlightRequestDestruction) {
@@ -458,16 +474,16 @@ TEST_F(AdminStreamingTest, TerminateWaitsForInFlightRequestDestruction) {
 
   AdminResponse::SharedPtrSet ptr_set = response->sharedResponseSetForTest();
   ptr_set->sync().enable();
-  ptr_set->sync().waitOn(AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync);
+  ptr_set->sync().waitOn(AdminResponse::PtrSet::WaitingForRequestDestructionSync);
 
   pause_after_run_ = true;
   std::thread destroy_thread([&response]() { response.reset(); });
   destroying_request.WaitForNotification();
 
   adminRequest("/quitquitquit", "POST");
-  ptr_set->sync().barrierOn(AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync);
-  EXPECT_GT(ptr_set->activeRequestDestructionsForTest(), 0U);
-  ptr_set->sync().signal(AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync);
+  ptr_set->sync().barrierOn(AdminResponse::PtrSet::WaitingForRequestDestructionSync);
+  EXPECT_FALSE(pause_point_.HasBeenNotified());
+  ptr_set->sync().signal(AdminResponse::PtrSet::WaitingForRequestDestructionSync);
   EXPECT_FALSE(pause_point_.WaitForNotificationWithTimeout(absl::Milliseconds(200)));
 
   allow_finish_destroy.Notify();
@@ -490,7 +506,7 @@ TEST_F(AdminStreamingTest, TerminateWaitsWhenPausedBeforeMovingRequest) {
 
   AdminResponse::SharedPtrSet ptr_set = response->sharedResponseSetForTest();
   ptr_set->sync().enable();
-  ptr_set->sync().waitOn(AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync);
+  ptr_set->sync().waitOn(AdminResponse::PtrSet::WaitingForRequestDestructionSync);
 
   AdminResponse* response_ptr = response.get();
   response_ptr->sync().enable();
@@ -501,9 +517,9 @@ TEST_F(AdminStreamingTest, TerminateWaitsWhenPausedBeforeMovingRequest) {
   response_ptr->sync().barrierOn(AdminResponse::BeforeMoveRequestSync);
 
   adminRequest("/quitquitquit", "POST");
-  ptr_set->sync().barrierOn(AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync);
-  EXPECT_GT(ptr_set->activeRequestDestructionsForTest(), 0U);
-  ptr_set->sync().signal(AdminResponse::PtrSet::BeforeWaitForRequestDestructionSync);
+  ptr_set->sync().barrierOn(AdminResponse::PtrSet::WaitingForRequestDestructionSync);
+  EXPECT_FALSE(pause_point_.HasBeenNotified());
+  ptr_set->sync().signal(AdminResponse::PtrSet::WaitingForRequestDestructionSync);
   EXPECT_FALSE(pause_point_.WaitForNotificationWithTimeout(absl::Milliseconds(200)));
 
   response_ptr->sync().signal(AdminResponse::BeforeMoveRequestSync);

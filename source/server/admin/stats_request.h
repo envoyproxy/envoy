@@ -105,7 +105,6 @@ public:
 
 private:
   StatsParams params_;
-  std::unique_ptr<StatsRender> render_;
   Stats::Store& stats_;
   ScopeVec scopes_;
   absl::btree_map<std::string, StatOrScopes> stat_map_;
@@ -113,6 +112,9 @@ private:
   uint64_t phase_stat_count_{0};
   absl::string_view phase_string_{"text readouts"};
   Buffer::OwnedImpl response_;
+  // Declared after response_ because StatsJsonRender writes closing delimiters
+  // to response_ when destroyed.
+  std::unique_ptr<StatsRender> render_;
   const Upstream::ClusterManager& cluster_manager_;
   UrlHandlerFn url_handler_fn_;
   uint64_t chunk_size_{DefaultChunkSize};
