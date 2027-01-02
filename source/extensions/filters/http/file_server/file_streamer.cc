@@ -165,25 +165,37 @@ void FileStreamer::readBodyChunk() {
   ASSERT(async_file_);
   static const uint64_t kMaxReadSize = 32 * 1024;
   uint64_t sz = std::min(end_ - pos_, kMaxReadSize);
-  auto queued = async_file_->read(dispatcher_, pos_, sz,
-                                  Envoy::CancelWrapper::cancelWrapped(
-                                      [this](absl::StatusOr<Buffer::InstancePtr> result) {
-                                        if (!result.ok()) {
-                                          client_.errorFromFile(
-                                              abslStatusToHttpStatus(result.status().code()),
-                                              "file_server_read_operation_failed");
-                                          return;
-                                        }
-                                        Buffer::InstancePtr buf = std::move(result.value());
-                                        pos_ += buf->length();
-                                        client_.bodyChunkFromFile(std::move(buf), pos_ == end_);
-                                        if (!paused_ && pos_ != end_) {
-                                          readBodyChunk();
-                                        } else if (paused_) {
-                                          action_has_been_postponed_by_pause_ = true;
-                                        }
-                                      },
-                                      &cancel_dispatcher_callbacks_));
+  auto queued = async_file_->read(
+      dispatcher_, pos_, sz,
+      Envoy::CancelWrapper::cancelWrapped(
+          [this](absl::StatusOr<Buffer::InstancePtr> result) {
+            if (!result.ok()) {
+              client_.errorFromFile(abslStatusToHttpStatus(result.status().code()),
+                                    "file_server_read_operation_failed");
+              return;
+            }
+            Buffer::InstancePtr buf = std::move(result.value());
+            if (buf->length() == 0) {
+              // The file became shorter after its size was sent in the headers, so the response
+              // can not be completed.
+              client_.errorFromFile(Http::Code::InternalServerError, "file_server_file_truncated");
+              return;
+            }
+            pos_ += buf->length();
+            const bool end_stream = pos_ == end_;
+            client_.bodyChunkFromFile(std::move(buf), end_stream);
+            if (end_stream) {
+              // There is nothing left to read, also not after a pause that was caused by this last
+              // chunk.
+              return;
+            }
+            if (paused_) {
+              action_has_been_postponed_by_pause_ = true;
+            } else {
+              readBodyChunk();
+            }
+          },
+          &cancel_dispatcher_callbacks_));
   ASSERT(queued.ok());
   cancel_callback_ = std::move(queued.value());
 }
