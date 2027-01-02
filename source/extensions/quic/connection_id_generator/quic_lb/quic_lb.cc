@@ -1,5 +1,8 @@
 #include "source/extensions/quic/connection_id_generator/quic_lb/quic_lb.h"
 
+#include <cstddef>
+#include <span>
+
 #include "envoy/server/transport_socket_config.h"
 
 #include "source/common/common/base64.h"
@@ -367,7 +370,7 @@ static uint32_t bpfEquivalentFunction(const Buffer::Instance& packet, uint8_t co
   }
 
   uint8_t first_octet;
-  packet.copyOut(0, sizeof(first_octet), &first_octet);
+  packet.copyOut(0, std::as_writable_bytes(std::span(&first_octet, 1)));
 
   if (first_octet & 0x80) {
     // IETF QUIC long header.
@@ -385,7 +388,7 @@ static uint32_t bpfEquivalentFunction(const Buffer::Instance& packet, uint8_t co
     uint8_t connection_id_snippet;
 
     uint8_t id_len;
-    packet.copyOut(kCIDLenOffset, sizeof(id_len), &id_len);
+    packet.copyOut(kCIDLenOffset, std::as_writable_bytes(std::span(&id_len, 1)));
 
     if (packet_length < (kCIDOffset + id_len)) {
       ENVOY_LOG_MISC(trace, "long header packet {} length less than CID length {}", packet_length,
@@ -394,7 +397,7 @@ static uint32_t bpfEquivalentFunction(const Buffer::Instance& packet, uint8_t co
     }
 
     packet.copyOut(kCIDOffset + id_len - sizeof(connection_id_snippet),
-                   sizeof(connection_id_snippet), &connection_id_snippet);
+                   std::as_writable_bytes(std::span(&connection_id_snippet, 1)));
     ENVOY_LOG_MISC(trace, "long header for worker {}", connection_id_snippet % concurrency);
     return connection_id_snippet % concurrency;
   } else {
@@ -404,7 +407,7 @@ static uint32_t bpfEquivalentFunction(const Buffer::Instance& packet, uint8_t co
     constexpr size_t kCIDOffset = 1;
 
     uint8_t config_version_and_length;
-    packet.copyOut(kCIDOffset, sizeof(config_version_and_length), &config_version_and_length);
+    packet.copyOut(kCIDOffset, std::as_writable_bytes(std::span(&config_version_and_length, 1)));
 
     // This length does not include the initial length byte or the trailing worker-id bytes.
     const uint8_t encrypted_cid_length = config_version_and_length & quic::kLoadBalancerLengthMask;
@@ -419,7 +422,7 @@ static uint32_t bpfEquivalentFunction(const Buffer::Instance& packet, uint8_t co
       return default_value;
     }
 
-    packet.copyOut(worker_id_offset, sizeof(worker_id), &worker_id);
+    packet.copyOut(worker_id_offset, std::as_writable_bytes(std::span(&worker_id, 1)));
     if (worker_id >= concurrency) {
       ENVOY_LOG_MISC(trace, "short header unexpected value {} >= {}", worker_id, concurrency);
       return default_value;

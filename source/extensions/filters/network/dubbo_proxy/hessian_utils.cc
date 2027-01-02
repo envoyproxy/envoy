@@ -1,5 +1,8 @@
 #include "source/extensions/filters/network/dubbo_proxy/hessian_utils.h"
 
+#include <cstddef>
+#include <span>
+
 namespace Envoy {
 namespace Extensions {
 namespace NetworkFilters {
@@ -61,7 +64,7 @@ void BufferWriter::rawWrite(absl::string_view data) { buffer_.add(data); }
 
 void BufferReader::rawReadNBytes(void* data, size_t len, size_t peek_offset) {
   ASSERT(byteAvailable() - peek_offset >= len);
-  buffer_.copyOut(offset() + peek_offset, len, data);
+  buffer_.copyOut(offset() + peek_offset, std::span<std::byte>(static_cast<std::byte*>(data), len));
 }
 
 } // namespace DubboProxy

@@ -3,6 +3,7 @@
 #include <lua.h>
 
 #include <cstdint>
+#include <span>
 
 #include "source/common/common/assert.h"
 #include "source/common/common/hex.h"
@@ -64,7 +65,7 @@ absl::StatusOr<int> BufferWrapper::luaGetBytes(lua_State* state) {
   // Note: Lua buffer API (`luaL_prepbuffsize`) could reduce copies here, but Envoy
   // uses luajit which does not expose this function.
   std::unique_ptr<char[]> data(new char[*length]);
-  data_.copyOut(*index, *length, data.get());
+  data_.copyOut(*index, std::as_writable_bytes(std::span<char>(data.get(), *length)));
   lua_pushlstring(state, data.get(), *length);
   return 1;
 }

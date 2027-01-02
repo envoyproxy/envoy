@@ -1,3 +1,5 @@
+#include <span>
+
 #include "envoy/compression/compressor/factory.h"
 #include "envoy/extensions/filters/http/compressor/v3/compressor.pb.h"
 
@@ -184,7 +186,7 @@ static std::vector<Buffer::OwnedImpl> generateChunks(const uint64_t chunk_count,
     Buffer::OwnedImpl chunk;
     std::unique_ptr<char[]> data(new char[chunk_size]);
 
-    test_data.copyOut(added, chunk_size, data.get());
+    test_data.copyOut(added, std::as_writable_bytes(std::span<char>(data.get(), chunk_size)));
     chunk.add(absl::string_view(data.get(), chunk_size));
     vec.push_back(std::move(chunk));
 

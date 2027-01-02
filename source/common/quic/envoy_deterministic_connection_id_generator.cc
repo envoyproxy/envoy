@@ -1,6 +1,7 @@
 #include "source/common/quic/envoy_deterministic_connection_id_generator.h"
 
 #include <cstdint>
+#include <span>
 
 #include "source/common/network/socket_option_impl.h"
 #include "source/common/quic/envoy_quic_utils.h"
@@ -107,7 +108,7 @@ static uint32_t bpfEquivalentFunction(const Buffer::Instance& packet, uint32_t c
   }
 
   uint8_t first_octet;
-  packet.copyOut(0, sizeof(first_octet), &first_octet);
+  packet.copyOut(0, std::as_writable_bytes(std::span(&first_octet, 1)));
 
   uint32_t connection_id_snippet;
   if (first_octet & 0x80) {
@@ -118,11 +119,11 @@ static uint32_t bpfEquivalentFunction(const Buffer::Instance& packet, uint32_t c
       return default_value;
     }
 
-    packet.copyOut(6, sizeof(connection_id_snippet), &connection_id_snippet);
+    packet.copyOut(6, std::as_writable_bytes(std::span(&connection_id_snippet, 1)));
   } else {
     // IETF QUIC short header, or gQUIC.
     // The connection id starts from 2nd byte.
-    packet.copyOut(1, sizeof(connection_id_snippet), &connection_id_snippet);
+    packet.copyOut(1, std::as_writable_bytes(std::span(&connection_id_snippet, 1)));
   }
 
   connection_id_snippet = htonl(connection_id_snippet);

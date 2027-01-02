@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -201,7 +202,7 @@ void CheckRequestUtils::setHttpRequest(
   if (max_request_bytes > 0 && decoding_buffer != nullptr) {
     const uint64_t length = std::min(decoding_buffer->length(), max_request_bytes);
     std::string data(length, 0);
-    decoding_buffer->copyOut(0, length, &data[0]);
+    decoding_buffer->copyOut(0, std::as_writable_bytes(std::span(data.data(), data.size())));
 
     // This pack_as_bytes flag allows us to switch the content type (bytes or string) of "body" to
     // be sent to the external authorization server without doing string encoding check (in this

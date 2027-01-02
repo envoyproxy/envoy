@@ -2,7 +2,10 @@
 
 #include <fcntl.h>
 
+#include <array>
+#include <cstddef>
 #include <optional>
+#include <span>
 
 #include "envoy/common/platform.h"
 
@@ -116,8 +119,8 @@ public:
     src.size_ = 0;
   }
 
-  void copyOut(size_t start, uint64_t size, void* data) const override {
-    ::memcpy(data, this->start() + start, size);
+  void copyOut(size_t start, std::span<std::byte> destination) const override {
+    ::memcpy(destination.data(), this->start() + start, destination.size());
   }
 
   uint64_t copyOutToSlices(uint64_t length, Buffer::RawSlice* slices,
@@ -348,7 +351,7 @@ uint32_t bufferAction(Context& ctxt, char insert_value, uint32_t max_alloc, Buff
         std::min(static_cast<uint32_t>(target_buffer.length() - start), action.copy_out().length());
     // Make this static to avoid potential continuous ASAN inspired allocation.
     static uint8_t copy_buffer[TotalMaxAllocation];
-    target_buffer.copyOut(start, length, copy_buffer);
+    target_buffer.copyOut(start, std::as_writable_bytes(std::span(copy_buffer)).first(length));
     const std::string data = target_buffer.toString();
     FUZZ_ASSERT(::memcmp(copy_buffer, data.data() + start, length) == 0);
     break;

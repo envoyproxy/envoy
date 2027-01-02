@@ -1,4 +1,7 @@
+#include <array>
+#include <cstddef>
 #include <memory>
+#include <span>
 #include <string>
 
 #include "envoy/api/io_error.h"
@@ -138,7 +141,7 @@ TEST_F(OwnedImplTest, AddEmptyFragment) {
 
   // Cover copyOut
   std::unique_ptr<char[]> outbuf(new char[buffer.length()]);
-  buffer.copyOut(0, buffer.length(), outbuf.get());
+  buffer.copyOut(0, std::as_writable_bytes(std::span<char>(outbuf.get(), buffer.length())));
 
   buffer.drain(22);
   EXPECT_EQ(0, buffer.length());
@@ -168,6 +171,32 @@ TEST_F(OwnedImplTest, AddBufferFragmentDynamicAllocation) {
   buffer.drain(6);
   EXPECT_EQ(0, buffer.length());
   EXPECT_TRUE(release_callback_called_);
+}
+
+// The destination view bounds how many bytes copyOut writes; cover empty, partial and
+// fragmented (multi-slice) copies.
+TEST_F(OwnedImplTest, CopyOut) {
+  const std::string data = "0123456789abcdefghij";
+  Buffer::OwnedImpl buffer;
+  // Force multiple slices so the copy below must span fragment boundaries.
+  buffer.add(data.substr(0, 5));
+  buffer.add(data.substr(5, 5));
+  buffer.add(data.substr(10));
+  ASSERT_EQ(20, buffer.length());
+
+  // Copy the whole buffer out of a fragmented buffer.
+  std::array<char, 20> whole{};
+  buffer.copyOut(0, std::as_writable_bytes(std::span(whole)));
+  EXPECT_EQ(std::string(whole.data(), whole.size()), data);
+
+  // Copy out fewer bytes than requested from the middle, spanning slices.
+  std::array<char, 6> partial{};
+  buffer.copyOut(3, std::as_writable_bytes(std::span(partial)));
+  EXPECT_EQ(std::string(partial.data(), partial.size()), "345678");
+
+  // Copy out zero bytes.
+  buffer.copyOut(4, std::span<std::byte>());
+  EXPECT_EQ(20, buffer.length());
 }
 
 TEST_F(OwnedImplTest, AddOwnedBufferFragmentWithCleanup) {

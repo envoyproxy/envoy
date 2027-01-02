@@ -1,8 +1,10 @@
 #include "source/extensions/filters/http/mcp/mcp_json_parser.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <optional>
+#include <span>
 
 #include "envoy/buffer/buffer.h"
 
@@ -1131,7 +1133,7 @@ absl::Status McpJsonParser::rewriteTraceContext(Buffer::Instance& body,
     return absl::InvalidArgumentError(absl::StrCat("Parsed traceparent of size ", tp_range.size(),
                                                    ", but expected ", traceparent.size()));
   }
-  body.copyOut(tp_range.start, tp_range.size(), traceparent.data());
+  body.copyOut(tp_range.start, std::as_writable_bytes(std::span(traceparent)));
 
   // Rewrite the body's traceparent with the new parent ID.
   std::string new_traceparent;

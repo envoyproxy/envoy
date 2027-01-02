@@ -1,4 +1,6 @@
 #include <array>
+#include <cstddef>
+#include <span>
 
 #include "source/common/api/os_sys_calls_impl.h"
 #include "source/common/buffer/buffer_impl.h"
@@ -32,14 +34,14 @@ TEST_F(WatermarkBufferTest, TestWatermark) { ASSERT_EQ(10, buffer_.highWatermark
 TEST_F(WatermarkBufferTest, CopyOut) {
   buffer_.add("hello world");
   std::array<char, 5> out;
-  buffer_.copyOut(0, out.size(), out.data());
+  buffer_.copyOut(0, std::as_writable_bytes(std::span(out)));
   EXPECT_EQ(std::string(out.data(), out.size()), "hello");
 
-  buffer_.copyOut(6, out.size(), out.data());
+  buffer_.copyOut(6, std::as_writable_bytes(std::span(out)));
   EXPECT_EQ(std::string(out.data(), out.size()), "world");
 
   // Copy out zero bytes.
-  buffer_.copyOut(4, 0, out.data());
+  buffer_.copyOut(4, std::span<std::byte>());
 }
 
 TEST_F(WatermarkBufferTest, AddChar) {

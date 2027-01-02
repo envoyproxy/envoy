@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <memory>
+#include <span>
 
 #include "source/common/grpc/common.h"
 
@@ -29,7 +30,7 @@ serializeResponseToBufferList(grpc::health::v1::HealthCheckResponse::ServingStat
       chunk_size = data->length() - i;
     }
     auto buffer = std::vector<uint8_t>(chunk_size, 0);
-    data->copyOut(i, chunk_size, &buffer[0]);
+    data->copyOut(i, std::as_writable_bytes(std::span(buffer)));
     bufferList.push_back(buffer);
   }
   return bufferList;

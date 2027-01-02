@@ -1,7 +1,9 @@
 #include "library/jni/jni_utility.h"
 
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/assert.h"
@@ -671,7 +673,9 @@ LocalRefUniquePtr<jobject> cppBufferInstanceToJavaNonDirectByteBuffer(
       java_byte_buffer_class, "wrap", "([B)Ljava/nio/ByteBuffer;");
   auto java_byte_array = jni_helper.newByteArray(static_cast<jsize>(cpp_buffer_instance.length()));
   auto java_byte_array_elements = jni_helper.getByteArrayElements(java_byte_array.get(), nullptr);
-  cpp_buffer_instance.copyOut(0, length, static_cast<void*>(java_byte_array_elements.get()));
+  cpp_buffer_instance.copyOut(
+      0, std::span<std::byte>(
+             static_cast<std::byte*>(static_cast<void*>(java_byte_array_elements.get())), length));
   return jni_helper.callStaticObjectMethod(java_byte_buffer_class, java_byte_buffer_wrap_method_id,
                                            java_byte_array.get());
 }

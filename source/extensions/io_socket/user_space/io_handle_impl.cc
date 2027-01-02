@@ -1,6 +1,8 @@
 #include "source/extensions/io_socket/user_space/io_handle_impl.h"
 
+#include <cstddef>
 #include <optional>
+#include <span>
 
 #include "envoy/buffer/buffer.h"
 #include "envoy/common/platform.h"
@@ -152,7 +154,8 @@ Api::IoCallUint64Result IoHandleImpl::readv(uint64_t max_length, Buffer::RawSlic
     auto bytes_to_read_in_this_slice =
         std::min(max_bytes_to_read - bytes_offset, uint64_t(slices[i].len_));
     // Copy and drain, so pending_received_data_ always copy from offset 0.
-    pending_received_data_.copyOut(0, bytes_to_read_in_this_slice, slices[i].mem_);
+    pending_received_data_.copyOut(0, std::span<std::byte>(static_cast<std::byte*>(slices[i].mem_),
+                                                           bytes_to_read_in_this_slice));
     pending_received_data_.drain(bytes_to_read_in_this_slice);
     bytes_offset += bytes_to_read_in_this_slice;
   }
@@ -301,7 +304,8 @@ Api::IoCallUint64Result IoHandleImpl::recv(void* buffer, size_t length, int flag
   }
   // Specify uint64_t since the latter length may not have the same type.
   const auto max_bytes_to_read = std::min<uint64_t>(pending_received_data_.length(), length);
-  pending_received_data_.copyOut(0, max_bytes_to_read, buffer);
+  pending_received_data_.copyOut(
+      0, std::span<std::byte>(static_cast<std::byte*>(buffer), max_bytes_to_read));
   if (!(flags & MSG_PEEK)) {
     pending_received_data_.drain(max_bytes_to_read);
   }

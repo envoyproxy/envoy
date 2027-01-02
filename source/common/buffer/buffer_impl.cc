@@ -1,7 +1,9 @@
 #include "source/common/buffer/buffer_impl.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 
 #include "source/common/common/assert.h"
@@ -116,11 +118,11 @@ void OwnedImpl::prepend(Instance& data) {
   other.postProcess();
 }
 
-void OwnedImpl::copyOut(size_t start, uint64_t size, void* data) const {
+void OwnedImpl::copyOut(size_t start, std::span<std::byte> destination) const {
   uint64_t bytes_to_skip = start;
-  uint8_t* dest = static_cast<uint8_t*>(data);
+  std::span<std::byte> remaining = destination;
   for (const auto& slice : slices_) {
-    if (size == 0) {
+    if (remaining.empty()) {
       break;
     }
     uint64_t data_size = slice.dataSize();
@@ -130,16 +132,15 @@ void OwnedImpl::copyOut(size_t start, uint64_t size, void* data) const {
       bytes_to_skip -= data_size;
       continue;
     }
-    uint64_t copy_size = std::min(size, data_size - bytes_to_skip);
-    memcpy(dest, slice.data() + bytes_to_skip, copy_size); // NOLINT(safe-memcpy)
-    size -= copy_size;
-    dest += copy_size;
+    uint64_t copy_size = std::min<uint64_t>(remaining.size(), data_size - bytes_to_skip);
+    memcpy(remaining.data(), slice.data() + bytes_to_skip, copy_size); // NOLINT(safe-memcpy)
+    remaining = remaining.subspan(copy_size);
     // Now that we've started copying, there are no bytes left to skip over. If there
     // is any more data to be copied, the next iteration can start copying from the very
     // beginning of the next slice.
     bytes_to_skip = 0;
   }
-  ASSERT(size == 0);
+  ASSERT(remaining.empty());
 }
 
 uint64_t OwnedImpl::copyOutToSlices(uint64_t size, Buffer::RawSlice* dest_slices,
@@ -307,7 +308,7 @@ void* OwnedImpl::linearize(uint32_t size) {
     Slice::Reservation reservation = new_slice.reserve(size);
     ASSERT(reservation.mem_ != nullptr);
     ASSERT(reservation.len_ == size);
-    copyOut(0, size, reservation.mem_);
+    copyOut(0, std::span<std::byte>(static_cast<std::byte*>(reservation.mem_), reservation.len_));
     new_slice.commit(reservation);
 
     // Replace the first 'size' bytes in the buffer with the new slice. Since new_slice re-adds the

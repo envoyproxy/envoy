@@ -1,6 +1,8 @@
 #include "source/extensions/bootstrap/reverse_tunnel/downstream_socket_interface/downstream_reverse_connection_io_handle.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <span>
 
 #include "source/common/common/assert.h"
 #include "source/common/common/logger.h"
@@ -65,7 +67,8 @@ Api::IoCallUint64Result DownstreamReverseConnectionIOHandle::readv(uint64_t max_
     uint64_t copied = 0;
     for (uint64_t i = 0; i < num_slice && copied < to_copy; i++) {
       const uint64_t n = std::min<uint64_t>(slices[i].len_, to_copy - copied);
-      residual_bytes_->copyOut(copied, n, slices[i].mem_);
+      residual_bytes_->copyOut(copied,
+                               std::span<std::byte>(static_cast<std::byte*>(slices[i].mem_), n));
       copied += n;
     }
     residual_bytes_->drain(copied);

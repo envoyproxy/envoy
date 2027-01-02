@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -242,14 +243,15 @@ public:
       return std::nullopt;
     }
     PeerMetadataHeader header;
-    injected_write_data_.copyOut(0, sizeof(header), &header);
+    injected_write_data_.copyOut(0, std::as_writable_bytes(std::span(&header, 1)));
     if (header.magic != PeerMetadataHeader::magic_number || header.data_size == 0 ||
         injected_write_data_.length() < sizeof(header) + header.data_size) {
       return std::nullopt;
     }
     std::string serialized;
     serialized.resize(header.data_size);
-    injected_write_data_.copyOut(sizeof(header), header.data_size, serialized.data());
+    injected_write_data_.copyOut(
+        sizeof(header), std::as_writable_bytes(std::span(serialized.data(), serialized.size())));
     return decodePeerMetadata(serialized);
   }
 

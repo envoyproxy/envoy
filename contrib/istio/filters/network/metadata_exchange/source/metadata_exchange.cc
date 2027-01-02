@@ -1,6 +1,7 @@
 #include "contrib/istio/filters/network/metadata_exchange/source/metadata_exchange.h"
 
 #include <cstdint>
+#include <span>
 #include <string>
 
 #include "envoy/network/connection.h"
@@ -215,7 +216,7 @@ void MetadataExchangeFilter::tryReadInitialProxyHeader(Buffer::Instance& data) {
     return;
   }
   MetadataExchangeInitialHeader initial_header;
-  data.copyOut(0, initial_header_length, &initial_header);
+  data.copyOut(0, std::as_writable_bytes(std::span(&initial_header, 1)));
   if (absl::gntohl(initial_header.magic) != MetadataExchangeInitialHeader::magic_number) {
     config_->stats().initial_header_not_found_.inc();
     setMetadataNotFoundFilterState();

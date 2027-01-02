@@ -1,3 +1,6 @@
+#include <cstddef>
+#include <span>
+
 #include "envoy/common/exception.h"
 
 #include "source/common/buffer/buffer_impl.h"
@@ -1003,12 +1006,12 @@ TEST_F(LaxBinaryProtocolTest, ReadMessageBegin) {
         writeBEInt<uint32_t>(name_len);
       }
       uint64_t length() const override { return reported_len_; }
-      void copyOut(size_t start, uint64_t size, void* data) const override {
-        if (start == msg_type_offset_ && size == 1) {
-          *static_cast<int8_t*>(data) = msg_type_;
+      void copyOut(size_t start, std::span<std::byte> destination) const override {
+        if (start == msg_type_offset_ && destination.size() == 1) {
+          destination[0] = static_cast<std::byte>(static_cast<uint8_t>(msg_type_));
           return;
         }
-        Buffer::OwnedImpl::copyOut(start, size, data);
+        Buffer::OwnedImpl::copyOut(start, destination);
       }
 
     private:

@@ -2,6 +2,9 @@
 
 #include <pybind11/stl.h>
 
+#include <pybind11/stl.h>
+#include <span>
+
 namespace Envoy {
 namespace Python {
 
@@ -63,7 +66,7 @@ Platform::StreamSharedPtr startStreamShim(Platform::StreamPrototype& self, py::o
       py::gil_scoped_acquire acquire;
       // Extract buffer contents as Python bytes.
       std::string data(length, '\0');
-      buffer.copyOut(0, length, data.data());
+      buffer.copyOut(0, std::as_writable_bytes(std::span(data.data(), data.size())));
       (*shared_cb)(py::bytes(data), length, end_stream, intel);
     };
   }

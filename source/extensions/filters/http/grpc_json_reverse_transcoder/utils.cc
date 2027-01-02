@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -80,7 +81,7 @@ std::string BuildGrpcMessage(Envoy::Buffer::Instance& body_data) {
   std::string message;
   message.reserve(message_length);
   message.resize(message_length);
-  body_data.copyOut(0, message_length, message.data());
+  body_data.copyOut(0, std::as_writable_bytes(std::span(message.data(), message.size())));
 
   return Envoy::Http::Utility::PercentEncoding::encode(message);
 }

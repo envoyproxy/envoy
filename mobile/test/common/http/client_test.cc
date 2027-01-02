@@ -1,5 +1,6 @@
 #include <cstdint>
 #include <memory>
+#include <span>
 
 #include "envoy/http/header_map.h"
 #include "envoy/stream_info/filter_state.h"
@@ -119,7 +120,8 @@ protected:
                                     bool /* end_stream */, envoy_stream_intel) -> void {
       callbacks_called.on_data_calls_++;
       std::string response_body(length, ' ');
-      buffer.copyOut(0, length, response_body.data());
+      buffer.copyOut(0,
+                     std::as_writable_bytes(std::span(response_body.data(), response_body.size())));
       callbacks_called.body_data_ += response_body;
     };
     stream_callbacks.on_trailers_ = [&](const ResponseTrailerMap&, envoy_stream_intel) -> void {
@@ -259,7 +261,8 @@ TEST_P(ClientTest, BasicStreamData) {
                                   envoy_stream_intel) -> void {
     EXPECT_TRUE(end_stream);
     std::string response_body(length, ' ');
-    buffer.copyOut(0, length, response_body.data());
+    buffer.copyOut(0,
+                   std::as_writable_bytes(std::span(response_body.data(), response_body.size())));
     EXPECT_EQ(response_body, "response body");
     callbacks_called.on_data_calls_++;
   };

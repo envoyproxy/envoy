@@ -1,9 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <span>
 #include <string>
 
 #include "envoy/buffer/buffer.h"
@@ -660,7 +662,7 @@ public:
   void add(const Instance& data) override;
   void prepend(absl::string_view data) override;
   void prepend(Instance& data) override;
-  void copyOut(size_t start, uint64_t size, void* data) const override;
+  void copyOut(size_t start, std::span<std::byte> destination) const override;
   uint64_t copyOutToSlices(uint64_t size, Buffer::RawSlice* slices,
                            uint64_t num_slice) const override;
   void drain(uint64_t size) override;

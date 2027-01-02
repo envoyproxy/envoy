@@ -1,5 +1,6 @@
 #include "source/extensions/filters/network/zookeeper_proxy/utils.h"
 
+#include <span>
 #include <string>
 
 namespace Envoy {
@@ -65,7 +66,7 @@ absl::StatusOr<std::string> BufferHelper::peekString(Buffer::Instance& buffer, u
   RETURN_INVALID_ARG_ERR_IF_STATUS_NOT_OK(status, fmt::format("peekString: {}", status.message()));
 
   std::unique_ptr<char[]> data(new char[len.value()]);
-  buffer.copyOut(offset, len.value(), data.get());
+  buffer.copyOut(offset, std::as_writable_bytes(std::span<char>(data.get(), len.value())));
   val.assign(data.get(), len.value());
   offset += len.value();
 

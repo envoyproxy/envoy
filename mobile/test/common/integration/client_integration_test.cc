@@ -1,3 +1,5 @@
+#include <span>
+
 #include "envoy/common/logger.h"
 #include "envoy/config/core/v3/extension.pb.h"
 
@@ -994,7 +996,8 @@ TEST_P(ClientIntegrationTest, BasicHttps) {
                                      bool end_stream, envoy_stream_intel) {
     if (end_stream) {
       std::string response_body(length, ' ');
-      buffer.copyOut(0, length, response_body.data());
+      buffer.copyOut(0,
+                     std::as_writable_bytes(std::span(response_body.data(), response_body.size())));
       EXPECT_EQ(response_body, "");
     } else {
       EXPECT_EQ(length, 10);

@@ -1,6 +1,7 @@
 #include "source/common/common/base64.h"
 
 #include <cstdint>
+#include <span>
 #include <string>
 
 #include "source/common/common/empty_string.h"
@@ -110,7 +111,7 @@ std::string Base64::encode(const Buffer::Instance& buffer, uint64_t length) {
   } else {
     std::string tmp;
     tmp.resize(encode_length);
-    buffer.copyOut(0, encode_length, tmp.data());
+    buffer.copyOut(0, std::as_writable_bytes(std::span(tmp.data(), tmp.size())));
     absl::Base64Escape(tmp, &ret);
   }
   return ret;

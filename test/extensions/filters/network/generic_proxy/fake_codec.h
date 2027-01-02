@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 
 #include "envoy/access_log/access_log_config.h"
 
@@ -86,7 +87,7 @@ public:
   public:
     bool parseRequestBody() {
       std::string body(message_size_.value(), 0);
-      buffer_.copyOut(0, message_size_.value(), body.data());
+      buffer_.copyOut(0, std::as_writable_bytes(std::span(body.data(), body.size())));
       buffer_.drain(message_size_.value());
       message_size_.reset();
 
@@ -256,7 +257,7 @@ public:
   public:
     bool parseResponseBody() {
       std::string body(message_size_.value(), 0);
-      buffer_.copyOut(0, message_size_.value(), body.data());
+      buffer_.copyOut(0, std::as_writable_bytes(std::span(body.data(), body.size())));
       buffer_.drain(message_size_.value());
       message_size_.reset();
 

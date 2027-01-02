@@ -6,7 +6,9 @@
 #include <openssl/x509.h>
 
 #include <chrono>
+#include <cstddef>
 #include <format>
+#include <span>
 
 #include "source/common/buffer/buffer_impl.h"
 #include "source/common/http/headers.h"
@@ -73,7 +75,8 @@ bool EncoderImpl::loadContent(Buffer::Instance& data) {
   if (!sxg_buffer_resize(size, &raw_response_.payload)) {
     return false;
   }
-  data.copyOut(0, size, raw_response_.payload.data);
+  data.copyOut(
+      0, std::span<std::byte>(reinterpret_cast<std::byte*>(raw_response_.payload.data), size));
 
   return true;
 }

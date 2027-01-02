@@ -1,5 +1,6 @@
 #include "contrib/postgres_proxy/filters/network/source/postgres_decoder.h"
 
+#include <span>
 #include <vector>
 
 #include "absl/strings/str_split.h"
@@ -312,7 +313,7 @@ Decoder::Result DecoderImpl::onDataInit(Buffer::Instance& data, bool frontend) {
       return Decoder::Result::Stopped;
     }
     message_.resize(message_len_ - 4);
-    data.copyOut(4, message_.size(), message_.data());
+    data.copyOut(4, std::as_writable_bytes(std::span(message_.data(), message_.size())));
     onStartup();
     message_.clear();
   }
@@ -455,7 +456,7 @@ Decoder::Result DecoderImpl::onDataInSync(Buffer::Instance& data, bool frontend)
     return Decoder::Result::NeedMoreData;
   }
 
-  data.copyOut(0, 1, &command_);
+  data.copyOut(0, std::as_writable_bytes(std::span(&command_, 1)));
   ENVOY_LOG(trace, "postgres_proxy: command is {}", command_);
 
   // The 1 byte message type and message length should be in the buffer
