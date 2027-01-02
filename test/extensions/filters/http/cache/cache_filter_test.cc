@@ -609,6 +609,33 @@ MATCHER_P2(RangeMatcher, begin, end, "") {
          testing::ExplainMatchResult(end, arg.end(), result_listener);
 }
 
+TEST_F(CacheFilterTest, ResetsStreamIfCacheFailsToReadBody) {
+  request_headers_.setHost("ResetsStreamIfCacheFailsToReadBody");
+  auto mock_http_cache = std::make_shared<MockHttpCache>();
+  MockLookupContext* mock_lookup_context = mock_http_cache->mockLookupContext();
+  EXPECT_CALL(*mock_lookup_context, getHeaders(_)).WillOnce([&](LookupHeadersCallback&& cb) {
+    dispatcher_->post([cb = std::move(cb), this]() mutable {
+      std::move(cb)(
+          LookupResult{CacheEntryStatus::Ok,
+                       std::make_unique<Http::TestResponseHeaderMapImpl>(response_headers_), 5,
+                       std::nullopt},
+          /* end_stream = */ false);
+    });
+  });
+  EXPECT_CALL(*mock_lookup_context, getBody(RangeMatcher(0, 5), _))
+      .WillOnce([&](AdjustedByteRange, LookupBodyCallback&& cb) {
+        dispatcher_->post([cb = std::move(cb)]() mutable { std::move(cb)(nullptr, false); });
+      });
+  EXPECT_CALL(decoder_callbacks_, encodeHeaders_(IsSupersetOfHeaders(response_headers_), false));
+  EXPECT_CALL(decoder_callbacks_, encodeData).Times(0);
+  EXPECT_CALL(decoder_callbacks_, resetStream(_, _));
+
+  CacheFilterSharedPtr filter = makeFilter(mock_http_cache);
+  EXPECT_EQ(filter->decodeHeaders(request_headers_, true),
+            Http::FilterHeadersStatus::StopAllIterationAndWatermark);
+  pumpDispatcher();
+}
+
 TEST_F(CacheFilterTest, CacheEntryStreamedWithTrailersAndNoContentLengthCanDeliverTrailers) {
   request_headers_.setHost("CacheEntryStreamedWithTrailers");
   const std::string body = "abcde";

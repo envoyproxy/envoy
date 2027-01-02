@@ -356,7 +356,13 @@ void CacheFilter::onBody(Buffer::InstancePtr&& body, bool end_stream) {
     getTrailers();
     return;
   }
-  ASSERT(body, "Cache said it had a body, but isn't giving it to us.");
+  if (body == nullptr) {
+    // The headers are already sent, so the response can not be completed.
+    ENVOY_STREAM_LOG(debug, "CacheFilter failed to read the body from the cache",
+                     *decoder_callbacks_);
+    decoder_callbacks_->resetStream();
+    return;
+  }
 
   const uint64_t bytes_from_cache = body->length();
   if (bytes_from_cache < remaining_ranges_[0].length()) {
