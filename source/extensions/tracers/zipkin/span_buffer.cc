@@ -67,9 +67,9 @@ JsonV2Serializer::JsonV2Serializer(const bool shared_span_context)
     : shared_span_context_{shared_span_context} {}
 
 std::string JsonV2Serializer::serialize(const std::vector<Span>& zipkin_spans) {
-  Util::Replacements replacements;
   const std::string serialized_elements = absl::StrJoin(
-      zipkin_spans, ",", [this, &replacements](std::string* out, const Span& zipkin_span) {
+      zipkin_spans, ",", [this](std::string* out, const Span& zipkin_span) {
+        Util::Replacements replacements;
         const auto& replacement_values = replacements;
         absl::StrAppend(
             out, absl::StrJoin(
