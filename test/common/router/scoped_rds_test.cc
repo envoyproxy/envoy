@@ -2698,6 +2698,117 @@ key:
   EXPECT_TRUE(resumed);
 }
 
+// A scope renamed to a new route_configuration_name while a request is paused on
+// it makes the request wait on the new name: the replacing helper subscribes to
+// it, the paused request resumes when it arrives, and the thread-local scope
+// serves it.
+TEST_F(ScopedRdsTest, OnDemandPausedRequestFollowsRenamedRouteConfig) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({lazy_resource}, "1");
+
+  // A request pauses on the scope; the RDS subscription for foo_routes starts.
+  bool resumed = false;
+  ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
+      TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      std::move(scope_key), event_dispatcher_,
+      [&resumed](bool scope_exist) { resumed = scope_exist; });
+  EXPECT_FALSE(resumed);
+  ASSERT_TRUE(rds_subscription_by_name_.contains("foo_routes"));
+
+  // The scope is renamed to another route configuration before its table
+  // arrives. The replacing helper must subscribe to the new name; in particular
+  // it must not reuse the old subscription, which nothing pushes anymore.
+  const std::string renamed_resource = R"EOF(
+name: foo_scope
+route_configuration_name: bar_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({renamed_resource}, "2");
+  EXPECT_EQ(1UL, all_scopes_.value());
+  EXPECT_FALSE(resumed);
+  EXPECT_TRUE(rds_subscription_by_name_.contains("bar_routes"));
+
+  // The new route configuration arrives: the paused request resumes with it.
+  EXPECT_CALL(event_dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
+  pushRdsConfig({"bar_routes"}, "111");
+  EXPECT_TRUE(resumed);
+  EXPECT_EQ(getScopedRdsProvider()
+                ->config<ScopedConfigImpl>()
+                ->getRouteConfig(scope_key_builder_->computeScopeKey(
+                    TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}))
+                ->name(),
+            "bar_routes");
+}
+
+// If the route configuration the scope was renamed to is already available
+// (shared with another scope), the paused request resumes as soon as the scope
+// update is applied.
+TEST_F(ScopedRdsTest, OnDemandPausedRequestResumesWhenRenamedTableAlreadyLoaded) {
+  setup();
+  init_watcher_.expectReady();
+  context_init_manager_.initialize(init_watcher_);
+  const std::string eager_resource = R"EOF(
+name: other_scope
+route_configuration_name: bar_routes
+key:
+  fragments:
+    - string_key: x-bar-key
+)EOF";
+  const std::string lazy_resource = R"EOF(
+name: foo_scope
+route_configuration_name: foo_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  srdsUpdateWithYaml({eager_resource, lazy_resource}, "1");
+  pushRdsConfig({"bar_routes"}, "1");
+
+  // A request pauses on the on-demand scope, whose table never arrives.
+  bool resumed = false;
+  ScopeKeyPtr scope_key = scope_key_builder_->computeScopeKey(
+      TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}});
+  getScopedRdsProvider()->onDemandRdsUpdate(
+      std::move(scope_key), event_dispatcher_,
+      [&resumed](bool scope_exist) { resumed = scope_exist; });
+  EXPECT_FALSE(resumed);
+
+  // Renaming the scope to the route configuration the other scope already has
+  // resumes the paused request with it right away.
+  const std::string renamed_resource = R"EOF(
+name: foo_scope
+route_configuration_name: bar_routes
+on_demand: true
+key:
+  fragments:
+    - string_key: x-foo-key
+)EOF";
+  EXPECT_CALL(event_dispatcher_, post(_)).WillOnce([](Event::PostCb cb) { cb(); });
+  srdsUpdateWithYaml({renamed_resource}, "2");
+  EXPECT_TRUE(resumed);
+  EXPECT_EQ(getScopedRdsProvider()
+                ->config<ScopedConfigImpl>()
+                ->getRouteConfig(scope_key_builder_->computeScopeKey(
+                    TestRequestHeaderMapImpl{{"Addr", "x-foo-key;x-foo-key"}}))
+                ->name(),
+            "bar_routes");
+}
+
 // A scope updated to eager (on_demand: false) while a request is paused on it
 // resumes the request as soon as the eager scope's route table arrives.
 TEST_F(ScopedRdsTest, OnDemandCallbackSurvivesUpdateToEagerScope) {

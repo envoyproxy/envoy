@@ -174,13 +174,24 @@ private:
 
     // Hands the callbacks still waiting for a route configuration over to the
     // helper that replaces this one for the same scope, so that a scope update
-    // while a request is paused on it does not strand the request. The
-    // callbacks run right away if the new helper already has a route
-    // configuration, otherwise when its RDS update arrives.
-    void transferOnDemandUpdateCallbacksTo(RdsRouteConfigProviderHelper& successor);
+    // while a request is paused on it does not strand the request. The callbacks
+    // are moved without being run and without initializing the successor: it is
+    // initialized by addOrUpdateScopes once the scope maps carry the replacing
+    // configuration, so that a scope updated to a new route_configuration_name
+    // waits on (and resumes with) the new name. Returns true if any callback was
+    // moved.
+    bool transferOnDemandUpdateCallbacksTo(RdsRouteConfigProviderHelper& successor);
 
     // If route provider has not been initialized, initialize it.
     void maybeInitRdsConfigProvider();
+
+    // Initializes the RDS provider if needed and, if the scope's route
+    // configuration is already available, runs the requests paused on this
+    // helper. Used when a scope update moved paused requests to a new helper:
+    // the initialization must wait until the scope maps carry the update, so
+    // that the provider subscribes to the scope's new route_configuration_name,
+    // and a route configuration that is already available resumes them at once.
+    void maybeInitRdsConfigProviderAndResume();
 
     // Returns an on-demand scope whose route configuration the server removed
     // to the state it had before the first request: the RDS provider (and with

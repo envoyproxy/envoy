@@ -261,17 +261,36 @@ void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::runOnDemandUpdat
   on_demand_update_callbacks_.clear();
 }
 
-void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::transferOnDemandUpdateCallbacksTo(
+bool ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::transferOnDemandUpdateCallbacksTo(
     RdsRouteConfigProviderHelper& successor) {
   if (on_demand_update_callbacks_.empty()) {
-    return;
+    return false;
   }
   ENVOY_LOG(debug, "Scope {} replaced with {} on demand update(s) pending", scope_name_,
             on_demand_update_callbacks_.size());
+  // The callbacks are moved without being run and without initializing the
+  // successor's provider: initializing here would read the scope's route
+  // configuration name from scoped_route_map_ before addOrUpdateScopes updates
+  // it, and a scope renamed to a new route_configuration_name would wait on the
+  // old one. addOrUpdateScopes initializes the successor once the maps carry the
+  // replacing configuration.
   for (auto& callback : on_demand_update_callbacks_) {
-    successor.addOnDemandUpdateCallback(std::move(callback));
+    successor.on_demand_update_callbacks_.push_back(std::move(callback));
   }
   on_demand_update_callbacks_.clear();
+  return true;
+}
+
+void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::
+    maybeInitRdsConfigProviderAndResume() {
+  maybeInitRdsConfigProvider();
+  // The route configuration can already be available without an RDS update: the
+  // new route_configuration_name may be shared with another scope, or the
+  // successor may be an eager scope whose provider was initialized when it was
+  // added. Requests paused on the previous helper resume with it right away.
+  if (route_provider_ != nullptr && !routeConfig()->name().empty()) {
+    runOnDemandUpdateCallback();
+  }
 }
 
 void ScopedRdsConfigSubscription::RdsRouteConfigProviderHelper::initRdsConfigProvider(
@@ -370,6 +389,9 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
   updated_scopes.reserve(resources.size());
   std::list<RdsRouteConfigProviderHelperPtr> to_be_removed_rds_providers;
   std::vector<std::string> exception_msgs;
+  // Scopes whose update moved paused requests to a new RDS provider helper. They
+  // are initialized after the scopes below are applied to the threads.
+  std::vector<std::string> scopes_with_paused_requests;
   const bool map_initially_empty = scoped_route_map_.empty();
   const bool rds_providers_initially_empty = route_provider_by_scope_.empty();
   size_t net_new_scopes = map_initially_empty ? resources.size() : 0;
@@ -463,11 +485,19 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
             std::make_shared<ScopedRouteInfo>(std::move(scoped_route_config), nullptr);
       }
       // A scope updated while requests are paused on it (waiting for its route
-      // configuration) keeps those requests: the old helper would otherwise be
-      // destroyed with them.
+      // configuration) keeps those requests: they are moved to the new helper,
+      // which is initialized below, once the scope maps carry this update. The
+      // replaced helper is held until the end of this function so that a later
+      // scope in this batch, or the new helper itself, can still reuse its RDS
+      // subscription instead of unsubscribing and subscribing again.
       auto old_helper_iter = route_provider_by_scope_.find(scoped_route_info->scopeName());
       if (old_helper_iter != route_provider_by_scope_.end() && old_helper_iter->second != nullptr) {
-        old_helper_iter->second->transferOnDemandUpdateCallbacksTo(*rds_config_provider_helper);
+        if (old_helper_iter->second->transferOnDemandUpdateCallbacksTo(
+                *rds_config_provider_helper)) {
+          scopes_with_paused_requests.push_back(std::string(scoped_route_info->scopeName()));
+        }
+        to_be_removed_rds_providers.emplace_back(std::move(old_helper_iter->second));
+        route_provider_by_scope_.erase(old_helper_iter);
       }
       route_provider_by_scope_[scoped_route_info->scopeName()] =
           std::move(rds_config_provider_helper);
@@ -496,6 +526,21 @@ absl::StatusOr<bool> ScopedRdsConfigSubscription::addOrUpdateScopes(
       thread_local_scoped_config->addOrUpdateRoutingScopes(updated_scopes);
       return config;
     });
+  }
+  // Initialize the helpers that now hold requests paused on a replaced helper of
+  // the same scope. This runs after scoped_route_map_ was updated above, so that
+  // a scope updated to a new route_configuration_name subscribes to the new name
+  // instead of the one its previous helper was waiting on, and after the routing
+  // scopes were applied to the threads, so that a route configuration that is
+  // already available is applied last and resumes the requests right away.
+  for (const auto& scope_name : scopes_with_paused_requests) {
+    auto provider_iter = route_provider_by_scope_.find(scope_name);
+    // The scope can be missing if a later resource in this batch replaced it with
+    // an inline route configuration; its paused requests resume when the replaced
+    // helper is destroyed.
+    if (provider_iter != route_provider_by_scope_.end() && provider_iter->second != nullptr) {
+      provider_iter->second->maybeInitRdsConfigProviderAndResume();
+    }
   }
   if (!exception_msgs.empty()) {
     // Update config info (for /config_dump) and the all_scopes_ gauge to reflect the scopes
