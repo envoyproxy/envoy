@@ -476,6 +476,13 @@ Decoder::Result DecoderImpl::onDataInSync(Buffer::Instance& data, bool frontend)
   // Validate the message before processing.
   const MsgBodyReader& f = std::get<1>(msg.get());
   message_len_ = data.peekBEInt<uint32_t>(1);
+  // The length field counts itself, so it cannot be smaller than its own size.
+  if (message_len_ < sizeof(uint32_t)) {
+    ENVOY_LOG(debug, "postgres_proxy: invalid message length {}", message_len_);
+    data.drain(data.length());
+    state_ = State::OutOfSyncState;
+    return Decoder::Result::ReadyForNext;
+  }
   const auto msgParser = f();
   // Run the validation.
   // Because the message validation may return NeedMoreData error, data must stay intact (no

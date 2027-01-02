@@ -386,6 +386,24 @@ TEST_F(PostgresProxyDecoderTest, IncorrectMessages) {
   ASSERT_THAT(decoder_->state(), DecoderImpl::State::OutOfSyncState);
 }
 
+// The length field of a message includes itself. Test verifies that decoder goes
+// into OutOfSyncState when the length is smaller than that, instead of waiting for
+// more data.
+TEST_F(PostgresProxyDecoderTest, MessageLengthTooSmall) {
+  for (const bool frontend : {true, false}) {
+    for (uint32_t length = 0; length < 4; length++) {
+      decoder_->state(DecoderImpl::State::InSyncState);
+      data_.add("d");
+      data_.writeBEInt<uint32_t>(length);
+      data_.add("test");
+
+      ASSERT_THAT(decoder_->onData(data_, frontend), Decoder::Result::ReadyForNext);
+      ASSERT_THAT(decoder_->state(), DecoderImpl::State::OutOfSyncState);
+      ASSERT_THAT(data_.length(), 0);
+    }
+  }
+}
+
 // Test if frontend command calls incMessagesFrontend() method.
 TEST_F(PostgresProxyFrontendDecoderTest, FrontendInc) {
   decoder_->state(DecoderImpl::State::InSyncState);
