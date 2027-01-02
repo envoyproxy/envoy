@@ -401,7 +401,7 @@ Api::IoCallUint64Result IoSocketHandleImpl::recvmsg(Buffer::RawSlice* slices,
   hdr.msg_iovlen = num_slices_for_read;
   hdr.msg_flags = 0;
   hdr.msg_control = cbuf.begin();
-  hdr.msg_controllen = cmsg_space_;
+  hdr.msg_controllen = cmsg_space;
   Api::SysCallSizeResult result =
       Api::OsSysCallsSingleton::get().recvmsg(fd_, &hdr, messageTruncatedOption());
   if (result.return_value_ < 0) {
@@ -542,16 +542,13 @@ Api::IoCallUint64Result IoSocketHandleImpl::recvmmsg(RawSliceArrays& slices, uin
           Buffer::OwnedImpl cmsg_slice{CMSG_DATA(cmsg), cmsg->cmsg_len};
           output.msg_[i].saved_cmsg_ = std::move(cmsg_slice);
         }
-        Address::InstanceConstSharedPtr addr = maybeGetDstAddressFromHeader(*cmsg, self_port);
-        std::optional<uint8_t> maybe_tos = maybeGetTosFromHeader(*cmsg);
-        if (maybe_tos) {
-          output.msg_[0].tos_ = *maybe_tos;
-          continue;
-        }
-        if (addr != nullptr) {
+        if (std::optional<uint8_t> maybe_tos = maybeGetTosFromHeader(*cmsg); maybe_tos) {
+          output.msg_[i].tos_ = *maybe_tos;
+        } else if (Address::InstanceConstSharedPtr addr =
+                       maybeGetDstAddressFromHeader(*cmsg, self_port);
+                   addr != nullptr) {
           // This is a IP packet info message.
           output.msg_[i].local_address_ = std::move(addr);
-          continue;
         }
       }
     }
