@@ -566,6 +566,88 @@ TEST_F(FileServerFilterTest, BufferLimitsDontPauseIfClearedBeforeActionCompletes
   EXPECT_EQ(responseCodeDetails(), "file_server");
 }
 
+// The last chunk can fill the write buffer. Nothing must be read or written after it when the
+// buffer drains.
+TEST_F(FileServerFilterTest, NothingIsSentAfterLastChunkThatCausesPause) {
+  auto filter = testFilter();
+  Http::TestRequestHeaderMapImpl request_headers{
+      {":path", "/path1/foo/index.html"},
+      {":method", "GET"},
+      {":host", "test.host"},
+      {":scheme", "https"},
+  };
+  makeMockFile();
+  const std::string content(1000, 'A');
+  {
+    InSequence seq;
+    EXPECT_CALL(*mock_async_file_manager_, stat);
+    EXPECT_CALL(*mock_async_file_manager_, openExistingFile(_, "fs1/foo/index.html", _, _));
+    EXPECT_CALL(*mock_file_handle_, stat);
+    EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, false));
+    EXPECT_CALL(*mock_file_handle_, read(_, 0, content.length(), _));
+    EXPECT_CALL(decoder_callbacks_, encodeData(BufferString(content), true))
+        .WillOnce([&](Buffer::Instance&, bool) { filter->onAboveWriteBufferHighWatermark(); });
+  }
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, true));
+  struct stat stat_result = {};
+  stat_result.st_size = content.length();
+  mock_async_file_manager_->nextActionCompletes(absl::StatusOr<struct stat>{stat_result});
+  pumpDispatcher();
+  mock_async_file_manager_->nextActionCompletes(absl::StatusOr<AsyncFileHandle>{mock_file_handle_});
+  pumpDispatcher();
+  mock_async_file_manager_->nextActionCompletes(absl::StatusOr<struct stat>{stat_result});
+  pumpDispatcher();
+  mock_async_file_manager_->nextActionCompletes(
+      absl::StatusOr<Buffer::InstancePtr>{std::make_unique<Buffer::OwnedImpl>(content)});
+  pumpDispatcher();
+  filter->onBelowWriteBufferLowWatermark();
+  EXPECT_TRUE(mock_async_file_manager_->queue_.empty())
+      << "no action should have been queued after the end of the file";
+  EXPECT_EQ(responseCodeDetails(), "file_server");
+}
+
+TEST_F(FileServerFilterTest, GetRequestResetsStreamIfFileIsTruncatedWhileReading) {
+  auto filter = testFilter();
+  Http::TestRequestHeaderMapImpl request_headers{
+      {":path", "/path1/foo/index.html"},
+      {":method", "GET"},
+      {":host", "test.host"},
+      {":scheme", "https"},
+  };
+  makeMockFile();
+  const std::string content(1000, 'A');
+  {
+    InSequence seq;
+    EXPECT_CALL(*mock_async_file_manager_, stat);
+    EXPECT_CALL(*mock_async_file_manager_, openExistingFile(_, "fs1/foo/index.html", _, _));
+    EXPECT_CALL(*mock_file_handle_, stat);
+    EXPECT_CALL(decoder_callbacks_, encodeHeaders_(_, false));
+    EXPECT_CALL(*mock_file_handle_, read(_, 0, 1500, _));
+    EXPECT_CALL(decoder_callbacks_, encodeData(BufferString(content), false));
+    EXPECT_CALL(*mock_file_handle_, read(_, content.length(), 500, _));
+    EXPECT_CALL(decoder_callbacks_, resetStream(_, "file_server_file_truncated"));
+  }
+  EXPECT_EQ(Http::FilterHeadersStatus::StopIteration, filter->decodeHeaders(request_headers, true));
+  struct stat stat_result = {};
+  stat_result.st_size = 1500;
+  mock_async_file_manager_->nextActionCompletes(absl::StatusOr<struct stat>{stat_result});
+  pumpDispatcher();
+  mock_async_file_manager_->nextActionCompletes(absl::StatusOr<AsyncFileHandle>{mock_file_handle_});
+  pumpDispatcher();
+  mock_async_file_manager_->nextActionCompletes(absl::StatusOr<struct stat>{stat_result});
+  pumpDispatcher();
+  // The file has only 1000 bytes now.
+  mock_async_file_manager_->nextActionCompletes(
+      absl::StatusOr<Buffer::InstancePtr>{std::make_unique<Buffer::OwnedImpl>(content)});
+  pumpDispatcher();
+  mock_async_file_manager_->nextActionCompletes(
+      absl::StatusOr<Buffer::InstancePtr>{std::make_unique<Buffer::OwnedImpl>()});
+  pumpDispatcher();
+  EXPECT_TRUE(mock_async_file_manager_->queue_.empty())
+      << "no action should have been queued after the end of the file";
+  EXPECT_EQ(responseCodeDetails(), "file_server_file_truncated");
+}
+
 } // namespace FileServer
 } // namespace HttpFilters
 } // namespace Extensions
