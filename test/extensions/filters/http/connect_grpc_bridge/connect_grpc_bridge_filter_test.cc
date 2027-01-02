@@ -549,6 +549,22 @@ TEST_F(ConnectGrpcBridgeFilterTest, StreamingErrorTranslation) {
   EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_.encodeTrailers(response_trailers_));
 }
 
+TEST_F(ConnectGrpcBridgeFilterTest, StreamingMissingGrpcStatus) {
+  request_headers_.setContentType("application/connect+json");
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_.decodeHeaders(request_headers_, false));
+
+  response_headers_.setStatus(200);
+  response_headers_.setContentType(Http::Headers::get().ContentTypeValues.Grpc);
+  EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_.encodeHeaders(response_headers_, false));
+
+  EXPECT_CALL(encoder_callbacks_, addEncodedData(_, true)).WillOnce([&](Buffer::Instance& d, bool) {
+    EXPECT_EQ('\2', d.drainInt<uint8_t>());
+    d.drainBEInt<uint32_t>();
+    EXPECT_TRUE(jsonEqual(R"EOF({"error": {"code": "unknown"}})EOF", d.toString()));
+  });
+  EXPECT_EQ(Http::FilterTrailersStatus::Continue, filter_.encodeTrailers(response_trailers_));
+}
+
 TEST_F(ConnectGrpcBridgeFilterTest, StreamingHeaderOnlyErrorTranslation) {
   request_headers_.setContentType("application/connect+json");
   EXPECT_EQ(Http::FilterHeadersStatus::Continue, filter_.decodeHeaders(request_headers_, false));

@@ -126,10 +126,10 @@ Buffer::OwnedImpl convertGrpcResponseToConnectStreamingResponse(const T& headers
   EndStreamResponse connect_response;
   const auto grpc_status = Grpc::Common::getGrpcStatus(headers);
 
-  // If status is 0, we don't write an error at all.
+  // If status is 0, we don't write an error at all. A missing status is an unknown error.
   if (!grpc_status || *grpc_status != 0) {
     Error error;
-    error.code = *grpc_status;
+    error.code = grpc_status.value_or(Grpc::Status::WellKnownGrpcStatus::Unknown);
     error.message = Grpc::Common::getGrpcMessage(headers);
 
     if (const auto status_bin = Grpc::Common::getGrpcStatusDetailsBin(headers)) {
