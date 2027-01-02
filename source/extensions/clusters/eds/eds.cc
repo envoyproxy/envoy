@@ -561,29 +561,62 @@ void EdsClusterImpl::reloadHealthyHostsHelper(const HostSharedPtr& host) {
   }
 
   const auto& host_sets = prioritySet().hostSetsPerPriority();
-  for (size_t priority = 0; priority < host_sets.size(); ++priority) {
+  auto reload_priority = [&](size_t priority) {
     const auto& host_set = host_sets[priority];
 
-    // Filter current hosts in case we need to exclude a host.
-    HostVectorSharedPtr hosts_copy(new HostVector());
-    std::copy_if(host_set->hosts().begin(), host_set->hosts().end(),
-                 std::back_inserter(*hosts_copy),
-                 [&host_to_exclude](const HostSharedPtr& host) { return host_to_exclude != host; });
-
-    // Setup a hosts to remove vector in case we need to exclude a host.
-    HostVector hosts_to_remove;
-    if (hosts_copy->size() != host_set->hosts().size()) {
-      ASSERT(hosts_copy->size() == host_set->hosts().size() - 1);
-      hosts_to_remove.emplace_back(host_to_exclude);
+    if (host_to_exclude == nullptr) {
+      prioritySet().updateHosts(
+          priority,
+          HostSetImpl::partitionHosts(host_set->hostsPtr(), host_set->hostsPerLocalityPtr()),
+          host_set->localityWeights(), {}, {}, std::nullopt, std::nullopt);
+      return;
     }
 
-    // Filter hosts per locality in case we need to exclude a host.
+    const auto& current_hosts = host_set->hosts();
+    auto excluded_it = std::find(current_hosts.begin(), current_hosts.end(), host_to_exclude);
+    if (excluded_it == current_hosts.end()) {
+      prioritySet().updateHosts(
+          priority,
+          HostSetImpl::partitionHosts(host_set->hostsPtr(), host_set->hostsPerLocalityPtr()),
+          host_set->localityWeights(), {}, {}, std::nullopt, std::nullopt);
+      return;
+    }
+
+    // Filter current hosts to exclude the host being removed.
+    HostVectorSharedPtr hosts_copy = std::make_shared<HostVector>();
+    hosts_copy->reserve(current_hosts.size() - 1);
+    hosts_copy->insert(hosts_copy->end(), current_hosts.begin(), excluded_it);
+    hosts_copy->insert(hosts_copy->end(), excluded_it + 1, current_hosts.end());
+    ASSERT(hosts_copy->size() == current_hosts.size() - 1);
+
+    HostVector hosts_to_remove;
+    hosts_to_remove.emplace_back(host_to_exclude);
+
+    // Filter hosts per locality to exclude the host being removed while preserving empty locality
+    // buckets.
     HostsPerLocalityConstSharedPtr hosts_per_locality_copy = host_set->hostsPerLocality().filter(
         {[&host_to_exclude](const Host& host) { return &host != host_to_exclude.get(); }})[0];
 
     prioritySet().updateHosts(
         priority, HostSetImpl::partitionHosts(hosts_copy, hosts_per_locality_copy),
         host_set->localityWeights(), {}, hosts_to_remove, std::nullopt, std::nullopt);
+  };
+
+  // A health change re-partitions only the host's priority. A null host re-partitions every
+  // priority.
+  if (host != nullptr &&
+      Runtime::runtimeFeatureEnabled("envoy.reloadable_features.incremental_health_transition")) {
+    const uint32_t priority = host->priority();
+    if (priority < host_sets.size()) {
+      reload_priority(priority);
+      return;
+    }
+    IS_ENVOY_BUG(fmt::format("health change for host at priority {} beyond {} host sets", priority,
+                             host_sets.size()));
+  }
+
+  for (size_t priority = 0; priority < host_sets.size(); ++priority) {
+    reload_priority(priority);
   }
 }
 
