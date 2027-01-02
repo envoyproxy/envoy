@@ -264,13 +264,21 @@ TEST(VarByteN, BasicTest) {
   ASSERT_THAT(field.validate(data, 0, pos, left), Message::ValidationFailed);
 
   // Simulate that VarByteN length is 6, there are 6 bytes left to the
-  // message boundary, but buffer contains only 4 bytes.
+  // message boundary after the length field, but buffer contains only 4 bytes.
   data.drain(data.length());
   data.writeBEInt<int32_t>(6);
   data.writeBEInt<uint32_t>(16);
   pos = 0;
-  left = 6;
+  left = 4 + 6;
   ASSERT_THAT(field.validate(data, 0, pos, left), Message::ValidationNeedMoreData);
+
+  // The same VarByteN, but the message ends 1 byte before the end of the value.
+  // The position and the number of bytes left must not change.
+  pos = 0;
+  left = 4 + 5;
+  ASSERT_THAT(field.validate(data, 0, pos, left), Message::ValidationFailed);
+  ASSERT_THAT(pos, 0);
+  ASSERT_THAT(left, 4 + 5);
 
   data.drain(data.length());
   // Write first value.

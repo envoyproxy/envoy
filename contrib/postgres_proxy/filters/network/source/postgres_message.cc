@@ -127,7 +127,8 @@ Message::ValidationResult VarByteN::validate(const Buffer::Instance& data, const
 
   // Read length of the VarByteN structure.
   len_ = data.peekBEInt<int32_t>(pos);
-  if (static_cast<int64_t>(len_) > static_cast<int64_t>(left)) {
+  // "left" still includes the length field, which was checked above to fit.
+  if (static_cast<int64_t>(len_) > static_cast<int64_t>(left - sizeof(int32_t))) {
     // VarByteN would extend past the current message boundaries.
     // Lengths of message and individual fields do not match.
     return Message::ValidationFailed;
