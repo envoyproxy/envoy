@@ -84,6 +84,8 @@ areas:
     title: compressor
   config:
     title: config
+  connect_grpc_bridge:
+    title: connect_grpc_bridge
   contrib:
     title: contrib
   cpu_utilization:
