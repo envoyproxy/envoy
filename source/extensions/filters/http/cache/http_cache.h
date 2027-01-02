@@ -226,8 +226,9 @@ public:
   // LookupContext was created, the cache should pass a null buffer pointer to the
   // LookupBodyCallback (when getBody is called with a range starting beyond the
   // end of the actual content-length) to indicate that no more body is available
-  // and the filter should request trailers. It is invalid to pass a null buffer
-  // pointer other than in this case.
+  // and the filter should request trailers. In all other cases a null buffer
+  // pointer indicates that the cache failed to read the body, and the filter
+  // resets the stream.
   //
   // If a cache happens to load data in fragments of a set size, it may be
   // efficient to respond with fewer than the requested number of bytes. For
