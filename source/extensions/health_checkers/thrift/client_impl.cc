@@ -1,5 +1,6 @@
 #include "source/extensions/health_checkers/thrift/client_impl.h"
 
+#include "source/common/common/thread.h"
 #include "source/extensions/filters/network/thrift_proxy/thrift.h"
 
 namespace Envoy {
@@ -126,7 +127,19 @@ void ClientImpl::onData(Buffer::Instance& data) {
     response_decoder_ =
         std::make_unique<SimpleResponseDecoder>(createTransport(), createProtocol());
   }
-  if (response_decoder_->onData(data)) {
+
+  bool complete = false;
+  // The Thrift decoder reports invalid data with exceptions.
+  TRY_NEEDS_AUDIT { complete = response_decoder_->onData(data); }
+  END_TRY catch (const EnvoyException& e) {
+    ENVOY_CONN_LOG(debug, "ThriftHealthChecker invalid response: {}", *connection_, e.what());
+    // The decoder can not be used any more. The close event reports the failure and deletes this
+    // client.
+    connection_->close(Network::ConnectionCloseType::Abort);
+    return;
+  }
+
+  if (complete) {
     ENVOY_CONN_LOG(trace, "Response complete. Result={} ", *connection_,
                    response_decoder_->responseSuccess());
     parent_.onResponseResult(response_decoder_->responseSuccess());
