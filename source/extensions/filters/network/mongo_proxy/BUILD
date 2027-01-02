@@ -48,6 +48,7 @@ envoy_cc_library(
         ":bson_lib",
         ":codec_interface",
         "//envoy/buffer:buffer_interface",
+        "//source/common/buffer:buffer_lib",
         "//source/common/common:assert_lib",
         "//source/common/common:minimal_logger_lib",
     ],

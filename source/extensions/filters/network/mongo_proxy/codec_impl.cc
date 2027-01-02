@@ -9,6 +9,7 @@
 #include "envoy/buffer/buffer.h"
 #include "envoy/common/exception.h"
 
+#include "source/common/buffer/buffer_impl.h"
 #include "source/common/common/assert.h"
 #include "source/common/common/fmt.h"
 #include "source/extensions/filters/network/mongo_proxy/bson_impl.h"
@@ -350,16 +351,16 @@ bool DecoderImpl::decode(Buffer::Instance& data) {
 
   uint32_t message_length = Bson::BufferHelper::peekInt32(data);
   ENVOY_LOG(trace, "message is {} bytes", message_length);
+  // Check the length before waiting for the rest of the message, so that an invalid length does not
+  // make the filter buffer data for a message that never completes.
+  if (message_length < Message::MessageHeaderSize || message_length > Message::MaxMessageSize) {
+    throw EnvoyException(fmt::format("invalid mongo message length {}", message_length));
+  }
   if (data.length() < message_length) {
     return false;
   }
 
   data.drain(sizeof(int32_t));
-  if (message_length < Message::MessageHeaderSize) {
-    ENVOY_LOG(debug, "message size {} less than min. message size {}", message_length,
-              Message::MessageHeaderSize);
-    return false;
-  }
   int32_t request_id = Bson::BufferHelper::removeInt32(data);
   int32_t response_to = Bson::BufferHelper::removeInt32(data);
   Message::OpCode op_code = static_cast<Message::OpCode>(Bson::BufferHelper::removeInt32(data));
@@ -369,11 +370,15 @@ bool DecoderImpl::decode(Buffer::Instance& data) {
   // parsed off before passing the final value.
   message_length -= Message::MessageHeaderSize;
 
+  // Decode the body from its own buffer, so that nothing in it can extend into the next message.
+  Buffer::OwnedImpl body;
+  body.move(data, message_length);
+
   switch (op_code) {
   case Message::OpCode::Reply: {
     std::unique_ptr<ReplyMessageImpl> message(
         new ReplyMessageImpl(request_id, response_to, max_bson_depth_));
-    message->fromBuffer(message_length, data);
+    message->fromBuffer(message_length, body);
     callbacks_.decodeReply(std::move(message));
     break;
   }
@@ -381,7 +386,7 @@ bool DecoderImpl::decode(Buffer::Instance& data) {
   case Message::OpCode::Query: {
     std::unique_ptr<QueryMessageImpl> message(
         new QueryMessageImpl(request_id, response_to, max_bson_depth_));
-    message->fromBuffer(message_length, data);
+    message->fromBuffer(message_length, body);
     callbacks_.decodeQuery(std::move(message));
     break;
   }
@@ -389,7 +394,7 @@ bool DecoderImpl::decode(Buffer::Instance& data) {
   case Message::OpCode::GetMore: {
     std::unique_ptr<GetMoreMessageImpl> message(
         new GetMoreMessageImpl(request_id, response_to, max_bson_depth_));
-    message->fromBuffer(message_length, data);
+    message->fromBuffer(message_length, body);
     callbacks_.decodeGetMore(std::move(message));
     break;
   }
@@ -397,7 +402,7 @@ bool DecoderImpl::decode(Buffer::Instance& data) {
   case Message::OpCode::Insert: {
     std::unique_ptr<InsertMessageImpl> message(
         new InsertMessageImpl(request_id, response_to, max_bson_depth_));
-    message->fromBuffer(message_length, data);
+    message->fromBuffer(message_length, body);
     callbacks_.decodeInsert(std::move(message));
     break;
   }
@@ -405,7 +410,7 @@ bool DecoderImpl::decode(Buffer::Instance& data) {
   case Message::OpCode::KillCursors: {
     std::unique_ptr<KillCursorsMessageImpl> message(
         new KillCursorsMessageImpl(request_id, response_to, max_bson_depth_));
-    message->fromBuffer(message_length, data);
+    message->fromBuffer(message_length, body);
     callbacks_.decodeKillCursors(std::move(message));
     break;
   }
@@ -413,7 +418,7 @@ bool DecoderImpl::decode(Buffer::Instance& data) {
   case Message::OpCode::Command: {
     std::unique_ptr<CommandMessageImpl> message(
         new CommandMessageImpl(request_id, response_to, max_bson_depth_));
-    message->fromBuffer(message_length, data);
+    message->fromBuffer(message_length, body);
     callbacks_.decodeCommand(std::move(message));
     break;
   }
@@ -421,7 +426,7 @@ bool DecoderImpl::decode(Buffer::Instance& data) {
   case Message::OpCode::CommandReply: {
     std::unique_ptr<CommandReplyMessageImpl> message(
         new CommandReplyMessageImpl(request_id, response_to, max_bson_depth_));
-    message->fromBuffer(message_length, data);
+    message->fromBuffer(message_length, body);
     callbacks_.decodeCommandReply(std::move(message));
     break;
   }
