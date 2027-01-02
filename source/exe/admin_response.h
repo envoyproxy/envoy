@@ -5,6 +5,7 @@
 #include "envoy/server/instance.h"
 
 #include "source/common/buffer/buffer_impl.h"
+#include "source/common/common/thread_synchronizer.h"
 #include "source/common/http/header_map_impl.h"
 
 #include "absl/container/flat_hash_set.h"
@@ -64,8 +65,15 @@ public:
      * from the set that will be used by terminateAdminRequests below.
      *
      * @param response the response pointer to be removed from the set.
+     * @param destroying_request whether the caller is about to destroy an active request and
+     *                           will call finishRequestDestruction() afterward.
      */
-    void detachResponse(AdminResponse* response);
+    void detachResponse(AdminResponse* response, bool destroying_request = false);
+
+    /**
+     * Called after destroying a request tracked by detachResponse().
+     */
+    void finishRequestDestruction();
 
     /**
      * Called after the server run-loop finishes; any outstanding streaming
@@ -74,11 +82,32 @@ public:
      */
     void terminateAdminRequests();
 
+    static const char WaitingForRequestDestructionSync[];
+
+    bool noActiveRequestDestructions() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+      if (active_request_destructions_ == 0) {
+        return true;
+      }
+      sync_.syncPoint(WaitingForRequestDestructionSync);
+      return false;
+    }
+
+    uint64_t activeRequestDestructionsForTest() const {
+      absl::MutexLock lock(mutex_);
+      return active_request_destructions_;
+    }
+
+    Thread::ThreadSynchronizer& sync() { return sync_; }
+
     mutable absl::Mutex mutex_;
     absl::flat_hash_set<AdminResponse*> response_set_ ABSL_GUARDED_BY(mutex_);
+    uint64_t active_request_destructions_ ABSL_GUARDED_BY(mutex_) = 0;
     bool accepting_admin_requests_ ABSL_GUARDED_BY(mutex_) = true;
+    mutable Thread::ThreadSynchronizer sync_;
   };
   using SharedPtrSet = std::shared_ptr<PtrSet>;
+
+  static const char BeforeMoveRequestSync[];
 
   AdminResponse(Server::Instance& server, absl::string_view path, absl::string_view method,
                 SharedPtrSet response_set);
@@ -136,14 +165,26 @@ public:
    */
   bool cancelled() const;
 
+  /**
+   * @return a thread synchronizer for forcing interleavings in tests.
+   */
+  Thread::ThreadSynchronizer& sync() { return sync_; }
+
+  /**
+   * @return the shared response set, for synchronizing termination waits in tests.
+   */
+  SharedPtrSet sharedResponseSetForTest() const { return shared_response_set_; }
+
 private:
   /**
    * Called when the server is terminated. This calls any outstanding
    * callbacks to be called. If nextChunk is called after termination,
    * its callback is called false for the second arg, indicating
-   * end of stream.
+   * end of stream. Returns the active request so the caller can destroy it
+   * after releasing PtrSet::mutex_, in case its destructor drops another
+   * AdminResponse and reenters detachResponse().
    */
-  void terminate();
+  Server::Admin::RequestPtr terminate();
 
   void requestHeaders();
   void requestNextChunk();
@@ -181,6 +222,7 @@ private:
   mutable absl::Mutex mutex_;
 
   SharedPtrSet shared_response_set_;
+  mutable Thread::ThreadSynchronizer sync_;
 };
 using AdminResponseSharedPtr = std::shared_ptr<AdminResponse>;
 

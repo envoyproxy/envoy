@@ -135,6 +135,7 @@ envoy_cc_library(
     hdrs = ["admin_response.h"],
     deps = [
         "//source/common/buffer:buffer_lib",
+        "//source/common/common:thread_synchronizer_lib",
         "//source/common/http:header_map_lib",
         "//source/server:server_lib",
         "//source/server/admin:admin_lib",

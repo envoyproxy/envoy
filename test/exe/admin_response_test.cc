@@ -1,3 +1,5 @@
+#include <thread>
+
 #include "test/exe/main_common_test_base.h"
 
 #include "gtest/gtest.h"
@@ -14,9 +16,11 @@ protected:
     static constexpr uint64_t BytesPerChunk = 10000;
 
     StreamingAdminRequest(std::function<void()>& get_headers_hook,
-                          std::function<void()>& next_chunk_hook)
+                          std::function<void()>& next_chunk_hook,
+                          std::function<void()>& destroy_hook)
         : chunk_(BytesPerChunk, 'a'), get_headers_hook_(get_headers_hook),
-          next_chunk_hook_(next_chunk_hook) {}
+          next_chunk_hook_(next_chunk_hook), destroy_hook_(destroy_hook) {}
+    ~StreamingAdminRequest() override { destroy_hook_(); }
     Http::Code start(Http::ResponseHeaderMap&) override {
       get_headers_hook_();
       return Http::Code::OK;
@@ -32,6 +36,7 @@ protected:
     uint64_t chunks_remaining_{NumChunks};
     std::function<void()>& get_headers_hook_;
     std::function<void()>& next_chunk_hook_;
+    std::function<void()> destroy_hook_;
   };
 
   AdminStreamingTest() : AdminRequestTestBase(Network::Address::IpVersion::v4) {
@@ -41,7 +46,8 @@ protected:
     admin.addStreamingHandler(
         std::string(StreamingEndpoint), "streaming api",
         [this](Server::AdminStream&) -> Server::Admin::RequestPtr {
-          return std::make_unique<StreamingAdminRequest>(get_headers_hook_, next_chunk_hook_);
+          return std::make_unique<StreamingAdminRequest>(get_headers_hook_, next_chunk_hook_,
+                                                         destroy_hook_);
         },
         true, false);
   }
@@ -145,6 +151,7 @@ protected:
   // handler.
   std::function<void()> get_headers_hook_ = []() {};
   std::function<void()> next_chunk_hook_ = []() {};
+  std::function<void()> destroy_hook_ = []() {};
 };
 
 TEST_F(AdminStreamingTest, RequestGetStatsAndQuit) {
@@ -367,6 +374,189 @@ TEST_F(AdminStreamingTest, TimeoutGettingResponse) {
   resume_.Notify();
   pause_point_.WaitForNotification();
   EXPECT_TRUE(quitAndWait());
+}
+
+// Termination runs on the main thread while the server is still alive, and releases the request
+// there so a response released afterwards no longer holds the request's stats.
+TEST_F(AdminStreamingTest, TerminateReleasesRequestOnMainThread) {
+  std::thread::id main_thread_id;
+  absl::Notification main_synced;
+  main_common_->dispatcherForTest().post([&main_thread_id, &main_synced]() {
+    main_thread_id = std::this_thread::get_id();
+    main_synced.Notify();
+  });
+  main_synced.WaitForNotification();
+
+  std::thread::id destroyed_thread_id;
+  absl::Notification request_destroyed;
+  destroy_hook_ = [&destroyed_thread_id, &request_destroyed]() {
+    destroyed_thread_id = std::this_thread::get_id();
+    request_destroyed.Notify();
+  };
+
+  AdminResponseSharedPtr response = streamingResponse();
+  waitForHeaders(response);
+  EXPECT_FALSE(request_destroyed.HasBeenNotified());
+  EXPECT_TRUE(quitAndWait());
+  EXPECT_TRUE(request_destroyed.HasBeenNotified());
+  EXPECT_EQ(main_thread_id, destroyed_thread_id);
+  response.reset();
+}
+
+// A request destroyed during terminateAdminRequests() may drop the last reference to another
+// AdminResponse, whose destructor reenters PtrSet::detachResponse(). Destroy requests only after
+// releasing PtrSet::mutex_ so this does not deadlock.
+TEST_F(AdminStreamingTest, TerminateRequestDestructorDetachesOtherResponse) {
+  AdminResponseSharedPtr secondary = streamingResponse();
+  waitForHeaders(secondary);
+  absl::Notification main_synced;
+  main_common_->dispatcherForTest().post([&main_synced]() { main_synced.Notify(); });
+  main_synced.WaitForNotification();
+  auto secondary_holder = std::make_shared<AdminResponseSharedPtr>(std::move(secondary));
+  ASSERT_EQ(1, (*secondary_holder).use_count());
+
+  destroy_hook_ = [secondary_holder]() { secondary_holder->reset(); };
+  AdminResponseSharedPtr primary = streamingResponse();
+  waitForHeaders(primary);
+
+  EXPECT_TRUE(quitAndWait());
+  EXPECT_EQ(nullptr, *secondary_holder);
+}
+
+// Retaining a /stats response past server shutdown must remain safe when the response is released
+// after stats_store_ has been destroyed.
+TEST_F(AdminStreamingTest, RetainedStatsResponseReleasedAfterShutdown) {
+  AdminResponseSharedPtr response = streamingResponse("/stats");
+  absl::Notification headers_notify;
+  Http::Code code = Http::Code::InternalServerError;
+  response->getHeaders([&headers_notify, &code](Http::Code status, Http::ResponseHeaderMap&) {
+    code = status;
+    headers_notify.Notify();
+  });
+  headers_notify.WaitForNotification();
+  EXPECT_EQ(Http::Code::OK, code);
+  EXPECT_TRUE(quitAndWait());
+  response.reset();
+}
+
+// Retaining an unfinished /stats?format=json response past server shutdown must remain safe when
+// terminateAdminRequests() destroys StatsRequest while StatsJsonRender still holds response_.
+TEST_F(AdminStreamingTest, RetainedJsonStatsResponseReleasedAfterShutdown) {
+  AdminResponseSharedPtr response = streamingResponse("/stats?format=json");
+  absl::Notification headers_notify;
+  Http::Code code = Http::Code::InternalServerError;
+  response->getHeaders([&headers_notify, &code](Http::Code status, Http::ResponseHeaderMap&) {
+    code = status;
+    headers_notify.Notify();
+  });
+  headers_notify.WaitForNotification();
+  EXPECT_EQ(Http::Code::OK, code);
+  EXPECT_TRUE(quitAndWait());
+  response.reset();
+}
+
+// If another thread detaches a started response before terminateAdminRequests() acquires the set
+// mutex, termination must wait until that thread finishes destroying the request before returning.
+TEST_F(AdminStreamingTest, TerminateWaitsForInFlightRequestDestruction) {
+  absl::Notification destroying_request;
+  absl::Notification allow_finish_destroy;
+  destroy_hook_ = [&destroying_request, &allow_finish_destroy]() {
+    destroying_request.Notify();
+    allow_finish_destroy.WaitForNotification();
+  };
+
+  AdminResponseSharedPtr response = streamingResponse();
+  waitForHeaders(response);
+  absl::Notification main_synced;
+  main_common_->dispatcherForTest().post([&main_synced]() { main_synced.Notify(); });
+  main_synced.WaitForNotification();
+  ASSERT_EQ(1, response.use_count());
+
+  AdminResponse::SharedPtrSet ptr_set = response->sharedResponseSetForTest();
+  ptr_set->sync().enable();
+  ptr_set->sync().waitOn(AdminResponse::PtrSet::WaitingForRequestDestructionSync);
+
+  pause_after_run_ = true;
+  std::thread destroy_thread([&response]() { response.reset(); });
+  destroying_request.WaitForNotification();
+
+  adminRequest("/quitquitquit", "POST");
+  ptr_set->sync().barrierOn(AdminResponse::PtrSet::WaitingForRequestDestructionSync);
+  EXPECT_FALSE(pause_point_.HasBeenNotified());
+  ptr_set->sync().signal(AdminResponse::PtrSet::WaitingForRequestDestructionSync);
+  EXPECT_FALSE(pause_point_.WaitForNotificationWithTimeout(absl::Milliseconds(200)));
+
+  allow_finish_destroy.Notify();
+  destroy_thread.join();
+  pause_point_.WaitForNotification();
+  EXPECT_EQ(0U, ptr_set->activeRequestDestructionsForTest());
+  resume_.Notify();
+  EXPECT_TRUE(waitForEnvoyToExit());
+}
+
+// Pausing between detachResponse() and moving request_ must still keep terminateAdminRequests()
+// blocked, because destruction is registered before request_ is cleared.
+TEST_F(AdminStreamingTest, TerminateWaitsWhenPausedBeforeMovingRequest) {
+  AdminResponseSharedPtr response = streamingResponse();
+  waitForHeaders(response);
+  absl::Notification main_synced;
+  main_common_->dispatcherForTest().post([&main_synced]() { main_synced.Notify(); });
+  main_synced.WaitForNotification();
+  ASSERT_EQ(1, response.use_count());
+
+  AdminResponse::SharedPtrSet ptr_set = response->sharedResponseSetForTest();
+  ptr_set->sync().enable();
+  ptr_set->sync().waitOn(AdminResponse::PtrSet::WaitingForRequestDestructionSync);
+
+  AdminResponse* response_ptr = response.get();
+  response_ptr->sync().enable();
+  response_ptr->sync().waitOn(AdminResponse::BeforeMoveRequestSync);
+
+  pause_after_run_ = true;
+  std::thread destroy_thread([&response]() { response.reset(); });
+  response_ptr->sync().barrierOn(AdminResponse::BeforeMoveRequestSync);
+
+  adminRequest("/quitquitquit", "POST");
+  ptr_set->sync().barrierOn(AdminResponse::PtrSet::WaitingForRequestDestructionSync);
+  EXPECT_FALSE(pause_point_.HasBeenNotified());
+  ptr_set->sync().signal(AdminResponse::PtrSet::WaitingForRequestDestructionSync);
+  EXPECT_FALSE(pause_point_.WaitForNotificationWithTimeout(absl::Milliseconds(200)));
+
+  response_ptr->sync().signal(AdminResponse::BeforeMoveRequestSync);
+  destroy_thread.join();
+  pause_point_.WaitForNotification();
+  EXPECT_EQ(0U, ptr_set->activeRequestDestructionsForTest());
+  resume_.Notify();
+  EXPECT_TRUE(waitForEnvoyToExit());
+}
+
+// An already-detached request destructor may wait for cleanup of another active request collected
+// during terminateAdminRequests(). Collected requests must be destroyed before waiting for
+// in-flight destruction, or shutdown deadlocks.
+TEST_F(AdminStreamingTest, TerminateDestroysCollectedRequestsBeforeWaiting) {
+  absl::Notification secondary_destroyed;
+  destroy_hook_ = [&secondary_destroyed]() { secondary_destroyed.Notify(); };
+  AdminResponseSharedPtr secondary = streamingResponse();
+  waitForHeaders(secondary);
+
+  absl::Notification primary_destroying;
+  destroy_hook_ = [&primary_destroying, &secondary_destroyed]() {
+    primary_destroying.Notify();
+    secondary_destroyed.WaitForNotification();
+  };
+  AdminResponseSharedPtr primary = streamingResponse();
+  waitForHeaders(primary);
+  absl::Notification main_synced;
+  main_common_->dispatcherForTest().post([&main_synced]() { main_synced.Notify(); });
+  main_synced.WaitForNotification();
+  ASSERT_EQ(1, primary.use_count());
+
+  std::thread destroy_thread([&primary]() { primary.reset(); });
+  primary_destroying.WaitForNotification();
+
+  EXPECT_TRUE(quitAndWait());
+  destroy_thread.join();
+  EXPECT_TRUE(secondary_destroyed.HasBeenNotified());
 }
 
 } // namespace Envoy

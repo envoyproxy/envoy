@@ -1,11 +1,17 @@
 #include "source/exe/admin_response.h"
 
+#include <vector>
+
 #include "envoy/server/admin.h"
 
 #include "source/server/admin/admin_filter.h"
 #include "source/server/admin/utils.h"
 
 namespace Envoy {
+
+const char AdminResponse::BeforeMoveRequestSync[] = "before-move-request";
+const char AdminResponse::PtrSet::WaitingForRequestDestructionSync[] =
+    "waiting-for-request-destruction";
 
 AdminResponse::AdminResponse(Server::Instance& server, absl::string_view path,
                              absl::string_view method, SharedPtrSet response_set)
@@ -16,7 +22,17 @@ AdminResponse::AdminResponse(Server::Instance& server, absl::string_view path,
 
 AdminResponse::~AdminResponse() {
   cancel();
-  shared_response_set_->detachResponse(this);
+  // Register destruction while detaching before moving request_, so terminateAdminRequests() cannot
+  // observe both a null request_ and no active request destruction while stats are released.
+  shared_response_set_->detachResponse(this, /*destroying_request=*/true);
+  sync_.syncPoint(BeforeMoveRequestSync);
+  Server::Admin::RequestPtr request;
+  {
+    absl::MutexLock lock(mutex_);
+    request = std::move(request_);
+  }
+  request.reset();
+  shared_response_set_->finishRequestDestruction();
 }
 
 void AdminResponse::getHeaders(HeadersFn fn) {
@@ -86,14 +102,19 @@ bool AdminResponse::cancelled() const {
 // terminates. After this is called, the caller may need to complete the
 // admin response, and so calls to getHeader and nextChunk remain valid,
 // resulting in 503 and an empty body.
-void AdminResponse::terminate() {
+Server::Admin::RequestPtr AdminResponse::terminate() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
+  // Requests may hold stats, which must be released on the main thread while the server is alive.
+  // Once terminated, the response may be released on any thread, even after the server is
+  // destroyed, so return the request for the caller to destroy after releasing both mutexes.
   absl::MutexLock lock(mutex_);
   if (!terminated_) {
     terminated_ = true;
     sendErrorLockHeld();
     sendAbortChunkLockHeld();
+    return std::move(request_);
   }
+  return nullptr;
 }
 
 void AdminResponse::requestHeaders() {
@@ -162,30 +183,56 @@ void AdminResponse::sendErrorLockHeld() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
 void AdminResponse::PtrSet::terminateAdminRequests() {
   ASSERT_IS_MAIN_OR_TEST_THREAD();
 
-  absl::MutexLock lock(mutex_);
-  accepting_admin_requests_ = false;
-  for (AdminResponse* response : response_set_) {
-    // Consider the possibility of response being deleted due to its creator
-    // dropping its last reference right here. From its destructor it will call
-    // detachResponse(), which is mutex-ed against this loop, so before the
-    // memory becomes invalid, the call to terminate will complete.
-    response->terminate();
+  // Destroy terminated requests after releasing mutex_, since a request destructor may drop the
+  // last reference to another AdminResponse and reenter detachResponse(). Destroy them before
+  // waiting for already-detached request destruction, in case a detached destructor waits for
+  // cleanup of one of the collected requests.
+  std::vector<Server::Admin::RequestPtr> requests_to_destroy;
+  {
+    absl::MutexLock lock(mutex_);
+    accepting_admin_requests_ = false;
+    requests_to_destroy.reserve(response_set_.size());
+    for (AdminResponse* response : response_set_) {
+      // Consider the possibility of response being deleted due to its creator
+      // dropping its last reference right here. From its destructor it will call
+      // detachResponse(), which is mutex-ed against this loop, so before the
+      // memory becomes invalid, the call to terminate will complete.
+      if (Server::Admin::RequestPtr request = response->terminate()) {
+        requests_to_destroy.push_back(std::move(request));
+      }
+    }
+    response_set_.clear();
   }
-  response_set_.clear();
+  requests_to_destroy.clear();
+
+  absl::MutexLock lock(mutex_);
+  mutex_.Await(absl::Condition(this, &PtrSet::noActiveRequestDestructions));
 }
 
 void AdminResponse::PtrSet::attachResponse(AdminResponse* response) {
-  absl::MutexLock lock(mutex_);
-  if (accepting_admin_requests_) {
-    response_set_.insert(response);
-  } else {
-    response->terminate();
+  Server::Admin::RequestPtr request_to_destroy;
+  {
+    absl::MutexLock lock(mutex_);
+    if (accepting_admin_requests_) {
+      response_set_.insert(response);
+    } else {
+      request_to_destroy = response->terminate();
+    }
   }
 }
 
-void AdminResponse::PtrSet::detachResponse(AdminResponse* response) {
+void AdminResponse::PtrSet::detachResponse(AdminResponse* response, bool destroying_request) {
   absl::MutexLock lock(mutex_);
   response_set_.erase(response);
+  if (destroying_request) {
+    ++active_request_destructions_;
+  }
+}
+
+void AdminResponse::PtrSet::finishRequestDestruction() {
+  absl::MutexLock lock(mutex_);
+  ASSERT(active_request_destructions_ > 0);
+  --active_request_destructions_;
 }
 
 } // namespace Envoy
