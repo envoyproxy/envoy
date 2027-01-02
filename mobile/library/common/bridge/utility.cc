@@ -1,6 +1,7 @@
 #include "library/common/bridge/utility.h"
 
 #include <cstdlib>
+#include <span>
 #include <string>
 
 #include "source/common/buffer/buffer_impl.h"
@@ -57,7 +58,7 @@ envoy_data copyToBridgeData(absl::string_view str) {
 envoy_data copyToBridgeData(const Buffer::Instance& data, uint32_t max_bytes) {
   updateMaxBytes(max_bytes, data);
   uint8_t* buffer = static_cast<uint8_t*>(safe_malloc(sizeof(uint8_t) * max_bytes));
-  data.copyOut(0, max_bytes, buffer);
+  data.copyOut(0, std::as_writable_bytes(std::span<uint8_t>(buffer, max_bytes)));
   return {static_cast<size_t>(max_bytes), buffer, free, buffer};
 }
 

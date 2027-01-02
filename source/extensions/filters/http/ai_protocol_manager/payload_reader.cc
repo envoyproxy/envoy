@@ -1,8 +1,10 @@
 #include "source/extensions/filters/http/ai_protocol_manager/payload_reader.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 
 #include "envoy/buffer/buffer.h"
@@ -149,7 +151,8 @@ Coroutine::Task<absl::StatusOr<Buffer::InstancePtr>> PayloadReader::readChunk(ui
   if (!pending_permit_.hasPermits() && buffer_ == nullptr) {
     auto data = std::make_unique<Buffer::OwnedImpl>();
     Buffer::ReservationSingleSlice reservation = data->reserveSingleSlice(length);
-    in_memory_.copyOut(offset, length, reservation.slice().mem_);
+    in_memory_.copyOut(
+        offset, std::span<std::byte>(static_cast<std::byte*>(reservation.slice().mem_), length));
     reservation.commit(length);
     co_return data;
   }

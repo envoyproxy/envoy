@@ -1,6 +1,7 @@
 #include "contrib/postgres_proxy/filters/network/source/postgres_message.h"
 
 #include <format>
+#include <span>
 
 namespace Envoy {
 namespace Extensions {
@@ -18,7 +19,7 @@ bool String::read(const Buffer::Instance& data, uint64_t& pos, uint64_t& left) {
   const uint64_t size = end_ - start_;
   value_.resize(size);
   // Now copy from buffer to string.
-  data.copyOut(pos, size, value_.data());
+  data.copyOut(pos, std::as_writable_bytes(std::span(value_.data(), value_.size())));
   pos += (size + 1);
   left -= (size + 1);
 
@@ -62,7 +63,7 @@ bool ByteN::read(const Buffer::Instance& data, uint64_t& pos, uint64_t& left) {
     return false;
   }
   value_.resize(left);
-  data.copyOut(pos, left, value_.data());
+  data.copyOut(pos, std::as_writable_bytes(std::span(value_.data(), value_.size())));
   pos += left;
   left = 0;
   return true;
@@ -100,7 +101,7 @@ bool VarByteN::read(const Buffer::Instance& data, uint64_t& pos, uint64_t& left)
   }
 
   value_.resize(len_);
-  data.copyOut(pos, len_, value_.data());
+  data.copyOut(pos, std::as_writable_bytes(std::span(value_.data(), value_.size())));
   pos += len_;
   left -= len_;
   return true;

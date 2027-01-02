@@ -1,4 +1,5 @@
 #include <iostream>
+#include <span>
 
 #include "envoy/http/protocol.h"
 
@@ -33,7 +34,8 @@ makeLoggingStreamCallbacks(envoy_status_t* status, absl::Notification* request_f
   stream_callbacks.on_data_ = [](const Envoy::Buffer::Instance& buffer, uint64_t length,
                                  bool end_stream, envoy_stream_intel) {
     std::string response_body(length, ' ');
-    buffer.copyOut(0, length, response_body.data());
+    buffer.copyOut(0,
+                   std::as_writable_bytes(std::span(response_body.data(), response_body.size())));
     std::cerr << response_body << "\n";
     if (end_stream) {
       std::cerr << "Received final data\n";

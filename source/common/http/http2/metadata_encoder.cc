@@ -1,5 +1,7 @@
 #include "source/common/http/http2/metadata_encoder.h"
 
+#include <span>
+
 #include "source/common/common/assert.h"
 
 #include "absl/container/fixed_array.h"
@@ -20,7 +22,7 @@ public:
 
   std::pair<int64_t, bool> Pack(uint8_t* dest, size_t dest_len) override {
     const size_t to_copy = std::min(dest_len, static_cast<size_t>(payload_.length()));
-    payload_.copyOut(0, to_copy, dest);
+    payload_.copyOut(0, std::as_writable_bytes(std::span(dest, to_copy)));
     payload_.drain(to_copy);
     return std::make_pair(static_cast<int64_t>(to_copy), payload_.length() == 0);
   }

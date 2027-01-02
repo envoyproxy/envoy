@@ -1,3 +1,5 @@
+#include <span>
+
 #include "source/common/common/empty_string.h"
 #include "source/common/common/enum_to_int.h"
 #include "source/common/network/address_impl.h"
@@ -517,7 +519,8 @@ TEST_F(RocketmqCodecTest, EncodeResponseSendMessageSuccess) {
   std::unique_ptr<char[]> header_data = std::make_unique<char[]>(header_length);
   const uint32_t frame_header_content_offset =
       Decoder::FRAME_LENGTH_FIELD_SIZE + Decoder::FRAME_HEADER_LENGTH_FIELD_SIZE;
-  response_buffer.copyOut(frame_header_content_offset, header_length, header_data.get());
+  response_buffer.copyOut(frame_header_content_offset, std::as_writable_bytes(std::span<char>(
+                                                           header_data.get(), header_length)));
   std::string header_json(header_data.get(), header_length);
   Protobuf::Struct doc;
   MessageUtil::loadFromJson(header_json, doc);

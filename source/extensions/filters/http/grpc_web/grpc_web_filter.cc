@@ -2,6 +2,8 @@
 
 #ifndef WIN32
 #include <arpa/inet.h>
+
+#include <span>
 #endif
 
 #include "source/common/common/assert.h"
@@ -32,7 +34,7 @@ std::string buildGrpcMessage(Buffer::Instance& body_data) {
   std::string message;
   message.reserve(message_length);
   message.resize(message_length);
-  body_data.copyOut(0, message_length, message.data());
+  body_data.copyOut(0, std::as_writable_bytes(std::span(message.data(), message.size())));
 
   return Http::Utility::PercentEncoding::encode(message);
 }

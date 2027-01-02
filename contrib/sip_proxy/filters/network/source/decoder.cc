@@ -1,5 +1,7 @@
 #include "contrib/sip_proxy/filters/network/source/decoder.h"
 
+#include <span>
+
 namespace Envoy {
 namespace Extensions {
 namespace NetworkFilters {
@@ -125,7 +127,8 @@ int Decoder::reassemble(Buffer::Instance& data) {
       if (value_len > sizeof(len) - 1) {
         value_len = sizeof(len) - 1;
       }
-      remaining_data.copyOut(content_length_start + strlen("Content-Length:"), value_len, len);
+      remaining_data.copyOut(content_length_start + strlen("Content-Length:"),
+                             std::as_writable_bytes(std::span(len)).first(value_len));
 
       clen = std::atoi(len);
 

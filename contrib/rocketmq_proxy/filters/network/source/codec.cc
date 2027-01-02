@@ -1,5 +1,6 @@
 #include "contrib/rocketmq_proxy/filters/network/source/codec.h"
 
+#include <span>
 #include <string>
 
 #include "source/common/common/assert.h"
@@ -175,14 +176,16 @@ std::string Decoder::decodeTopic(Buffer::Instance& buffer, int32_t cursor) {
     topic_length = buffer.peekBEInt<int8_t>(cursor + offset);
     topic.reserve(topic_length);
     topic.resize(topic_length);
-    buffer.copyOut(cursor + offset + sizeof(int8_t), topic_length, &topic[0]);
+    buffer.copyOut(cursor + offset + sizeof(int8_t),
+                   std::as_writable_bytes(std::span(topic.data(), topic.size())));
     break;
   }
   case V2: {
     topic_length = buffer.peekBEInt<int16_t>(cursor + offset);
     topic.reserve(topic_length);
     topic.resize(topic_length);
-    buffer.copyOut(cursor + offset + sizeof(int16_t), topic_length, &topic[0]);
+    buffer.copyOut(cursor + offset + sizeof(int16_t),
+                   std::as_writable_bytes(std::span(topic.data(), topic.size())));
     break;
   }
   }

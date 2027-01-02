@@ -1,6 +1,8 @@
 #include "source/common/network/win32_socket_handle_impl.h"
 
+#include <cstddef>
 #include <optional>
+#include <span>
 
 #include "envoy/buffer/buffer.h"
 
@@ -154,7 +156,7 @@ Api::IoCallUint64Result Win32SocketHandleImpl::drainToPeekBuffer(size_t length) 
 
 Api::IoCallUint64Result Win32SocketHandleImpl::readFromPeekBuffer(void* buffer, size_t length) {
   uint64_t copy_size = std::min(peek_buffer_.length(), static_cast<uint64_t>(length));
-  peek_buffer_.copyOut(0, copy_size, buffer);
+  peek_buffer_.copyOut(0, std::span<std::byte>(static_cast<std::byte*>(buffer), copy_size));
   peek_buffer_.drain(copy_size);
   return {copy_size, Api::IoError::none()};
 }
@@ -176,7 +178,7 @@ Api::IoCallUint64Result Win32SocketHandleImpl::readFromPeekBuffer(Buffer::Instan
 
 Api::IoCallUint64Result Win32SocketHandleImpl::peekFromPeekBuffer(void* buffer, size_t length) {
   uint64_t copy_size = std::min(peek_buffer_.length(), static_cast<uint64_t>(length));
-  peek_buffer_.copyOut(0, copy_size, buffer);
+  peek_buffer_.copyOut(0, std::span<std::byte>(static_cast<std::byte*>(buffer), copy_size));
   return {copy_size, Api::IoError::none()};
 }
 

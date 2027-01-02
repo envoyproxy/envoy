@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <utility>
 
 #include "envoy/extensions/ai_protocol_manager/external_buffer/in_memory/v3/in_memory.pb.h"
@@ -48,7 +49,7 @@ void InMemoryExternalBuffer::read(uint64_t offset, uint64_t length, ReadCallback
   // again (the store is append-only, reads are non-destructive).
   if (length > 0) {
     auto slice = std::make_unique<uint8_t[]>(length);
-    data_.copyOut(offset, length, slice.get());
+    data_.copyOut(offset, std::as_writable_bytes(std::span<uint8_t>(slice.get(), length)));
     out->add(slice.get(), length);
   }
 

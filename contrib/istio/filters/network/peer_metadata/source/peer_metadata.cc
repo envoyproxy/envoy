@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 
 #include "envoy/runtime/runtime.h"
 #include "envoy/stream_info/uint64_accessor.h"
@@ -403,7 +404,7 @@ bool UpstreamFilter::consumePeerMetadata(Buffer::Instance& buffer, bool end_stre
   }
 
   PeerMetadataHeader header;
-  buffer.copyOut(0, sizeof(PeerMetadataHeader), &header);
+  buffer.copyOut(0, std::as_writable_bytes(std::span(&header, 1)));
 
   if (header.magic != PeerMetadataHeader::magic_number) {
     ENVOY_LOG(trace, "Magic number in the peer metadata header didn't match expected value");

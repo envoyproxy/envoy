@@ -1,6 +1,8 @@
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -58,7 +60,8 @@ public:
     auto out = std::make_unique<Buffer::OwnedImpl>();
     if (length > 0) {
       Buffer::ReservationSingleSlice reservation = out->reserveSingleSlice(length);
-      data_.copyOut(offset, length, reservation.slice().mem_);
+      data_.copyOut(
+          offset, std::span<std::byte>(static_cast<std::byte*>(reservation.slice().mem_), length));
       reservation.commit(length);
     }
     dispatcher_.post([alive = alive_, out = std::move(out), cb = std::move(cb)]() mutable {

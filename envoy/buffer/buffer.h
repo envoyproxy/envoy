@@ -1,9 +1,13 @@
 #pragma once
 
+#include <array>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 
 #include "envoy/api/os_sys_calls.h"
@@ -216,10 +220,10 @@ public:
   /**
    * Copy out a section of the buffer.
    * @param start supplies the buffer index to start copying from.
-   * @param size supplies the size of the output buffer.
-   * @param data supplies the output buffer to fill.
+   * @param destination supplies the writable byte view to fill; its size determines how many
+   *   bytes are copied.
    */
-  virtual void copyOut(size_t start, uint64_t size, void* data) const PURE;
+  virtual void copyOut(size_t start, std::span<std::byte> destination) const PURE;
 
   /**
    * Copy out a section of the buffer to  dynamic array of slices.
@@ -405,11 +409,13 @@ public:
 
     constexpr const auto displacement = Endianness == ByteOrder::BigEndian ? sizeof(T) - Size : 0;
 
-    auto result = static_cast<T>(0);
     constexpr const auto all_bits_enabled = static_cast<T>(~static_cast<T>(0));
 
-    int8_t* bytes = reinterpret_cast<int8_t*>(std::addressof(result));
-    copyOut(start, Size, &bytes[displacement]);
+    // The destination view bounds the copy at Size bytes; the value is reassembled from the
+    // fixed-size array so the remaining bytes (if any) stay zeroed.
+    std::array<std::byte, sizeof(T)> bytes{};
+    copyOut(start, std::span<std::byte>(bytes).subspan(displacement, Size));
+    auto result = std::bit_cast<T>(bytes);
 
     constexpr const auto most_significant_read_byte =
         Endianness == ByteOrder::BigEndian ? displacement : Size - 1;
@@ -419,7 +425,8 @@ public:
     // not be taken. Size % sizeof(T) gives us the correct left shift when Size < sizeof(T),
     // and generates a left shift of 0 bits when Size == sizeof(T)
     const auto sign_extension_bits =
-        std::is_signed<T>::value && Size < sizeof(T) && bytes[most_significant_read_byte] < 0
+        std::is_signed<T>::value && Size < sizeof(T) &&
+                std::to_integer<int8_t>(bytes[most_significant_read_byte]) < 0
             ? static_cast<T>(static_cast<typename std::make_unsigned<T>::type>(all_bits_enabled)
                              << ((Size % sizeof(T)) * CHAR_BIT))
             : static_cast<T>(0);

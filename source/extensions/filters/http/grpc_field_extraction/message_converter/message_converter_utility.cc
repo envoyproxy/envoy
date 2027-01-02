@@ -2,6 +2,7 @@
 
 #include <limits>
 #include <memory>
+#include <span>
 #include <string>
 
 #include "source/common/common/logger.h"
@@ -29,7 +30,7 @@ absl::StatusOr<ParsedGrpcMessage> parseGrpcMessage(CreateMessageDataFunc& factor
     return ret;
   }
   unsigned char frame_header[kGrpcDelimiterByteSize];
-  request_in.copyOut(0, kGrpcDelimiterByteSize, &frame_header);
+  request_in.copyOut(0, std::as_writable_bytes(std::span(frame_header)));
 
   // Parse the message size.
   auto message_size_status = delimiterToSize(frame_header);

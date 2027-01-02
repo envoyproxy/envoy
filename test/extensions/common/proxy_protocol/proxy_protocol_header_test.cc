@@ -1,3 +1,5 @@
+#include <span>
+
 #include "envoy/network/address.h"
 
 #include "source/common/buffer/buffer_impl.h"
@@ -310,7 +312,7 @@ TEST(ProxyProtocolHeaderTest, SkippedTLVs) {
   // The 2-byte length at offset 14-15 (big-endian) advertises everything after.
   ASSERT_GE(buff.length(), 16u);
   uint8_t hdr[16];
-  buff.copyOut(0, 16, hdr);
+  buff.copyOut(0, std::as_writable_bytes(std::span(hdr)));
   uint16_t advertised_len = (static_cast<uint16_t>(hdr[14]) << 8) | hdr[15];
 
   uint64_t actual_body_len = buff.length() - 16;
@@ -350,7 +352,7 @@ TEST(ProxyProtocolHeaderTest, SkipsTLVThatWouldOverflowAddrPlusExtensionLength) 
   // after the 16-byte fixed prefix.
   ASSERT_GE(buff.length(), 16u);
   uint8_t hdr[16];
-  buff.copyOut(0, 16, hdr);
+  buff.copyOut(0, std::as_writable_bytes(std::span(hdr)));
   uint16_t advertised_len = (static_cast<uint16_t>(hdr[14]) << 8) | hdr[15];
   uint64_t actual_body_len = buff.length() - 16;
   EXPECT_EQ(actual_body_len, advertised_len);
@@ -382,7 +384,7 @@ TEST(ProxyProtocolHeaderTest, SkipsTLVThatWouldOverflowAddrPlusExtensionLengthIP
 
   ASSERT_GE(buff.length(), 16u);
   uint8_t hdr[16];
-  buff.copyOut(0, 16, hdr);
+  buff.copyOut(0, std::as_writable_bytes(std::span(hdr)));
   uint16_t advertised_len = (static_cast<uint16_t>(hdr[14]) << 8) | hdr[15];
   uint64_t actual_body_len = buff.length() - 16;
   EXPECT_EQ(actual_body_len, advertised_len);
@@ -409,7 +411,7 @@ TEST(ProxyProtocolHeaderTest, KeepsTLVAtExactBoundary) {
 
   ASSERT_GE(buff.length(), 16u);
   uint8_t hdr[16];
-  buff.copyOut(0, 16, hdr);
+  buff.copyOut(0, std::as_writable_bytes(std::span(hdr)));
   uint16_t advertised_len = (static_cast<uint16_t>(hdr[14]) << 8) | hdr[15];
   uint64_t actual_body_len = buff.length() - 16;
   EXPECT_EQ(advertised_len, std::numeric_limits<uint16_t>::max());
@@ -428,7 +430,7 @@ TEST(ProxyProtocolHeaderTest, LowLevelGenerateV2HeaderRejectsOverflow) {
                          /*extension_length=*/65530, buff);
         ASSERT_EQ(buff.length(), 16u);
         uint8_t hdr[16];
-        buff.copyOut(0, 16, hdr);
+        buff.copyOut(0, std::as_writable_bytes(std::span(hdr)));
         // Bytes 0-11: v2 signature so the peer recognizes this as proxy protocol v2.
         EXPECT_EQ(0, ::memcmp(hdr, PROXY_PROTO_V2_SIGNATURE, PROXY_PROTO_V2_SIGNATURE_LEN));
         // Byte 12: version=2 in the upper nibble, command=0xF (unassigned) in the lower nibble.

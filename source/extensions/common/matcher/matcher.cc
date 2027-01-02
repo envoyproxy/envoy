@@ -1,5 +1,7 @@
 #include "source/extensions/common/matcher/matcher.h"
 
+#include <span>
+
 #include "source/common/common/assert.h"
 
 namespace Envoy {
@@ -278,13 +280,15 @@ void HttpGenericBodyMatcher::bufferLastBytes(const Buffer::Instance& data,
     // Case 1:
     // Just overwrite the entire overlap_ buffer with new data.
     ctx->overlap_.resize(ctx->capacity_);
-    data.copyOut(data.length() - ctx->capacity_, ctx->capacity_, ctx->overlap_.data());
+    data.copyOut(data.length() - ctx->capacity_,
+                 std::as_writable_bytes(std::span(ctx->overlap_.data(), ctx->overlap_.size())));
   } else {
     if (data.length() <= (ctx->capacity_ - ctx->overlap_.size())) {
       // Case 2. Just add the new data on top of already buffered.
       const auto size = ctx->overlap_.size();
       ctx->overlap_.resize(ctx->overlap_.size() + data.length());
-      data.copyOut(0, data.length(), ctx->overlap_.data() + size);
+      data.copyOut(0,
+                   std::as_writable_bytes(std::span(ctx->overlap_.data() + size, data.length())));
     } else {
       // Case 3. First shift data to make room for new data and then copy
       // entire new buffer.
@@ -294,7 +298,8 @@ void HttpGenericBodyMatcher::bufferLastBytes(const Buffer::Instance& data,
       }
       const auto size = ctx->overlap_.size();
       ctx->overlap_.resize(ctx->capacity_);
-      data.copyOut(0, data.length(), ctx->overlap_.data() + (size - shift));
+      data.copyOut(0, std::as_writable_bytes(
+                          std::span(ctx->overlap_.data() + (size - shift), data.length())));
     }
   }
 }

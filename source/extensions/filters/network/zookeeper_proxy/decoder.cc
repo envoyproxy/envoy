@@ -1,5 +1,6 @@
 #include "source/extensions/filters/network/zookeeper_proxy/decoder.h"
 
+#include <span>
 #include <string>
 
 #include "source/common/common/enum_to_int.h"
@@ -954,13 +955,13 @@ absl::Status DecoderImpl::decodeAndBufferHelper(Buffer::Instance& data, DecodeTy
 
     // Copy out the rest of the data to the ZooKeeper filter buffer.
     temp_data.resize(data_len - offset);
-    data.copyOut(offset, data_len - offset, temp_data.data());
+    data.copyOut(offset, std::as_writable_bytes(std::span(temp_data.data(), temp_data.size())));
     zk_filter_buffer.add(temp_data.data(), temp_data.length());
   } else {
     // Copy out all the data to the ZooKeeper filter buffer, since after prepending the ZooKeeper
     // filter buffer is drained by the prepend() method.
     temp_data.resize(data_len);
-    data.copyOut(0, data_len, temp_data.data());
+    data.copyOut(0, std::as_writable_bytes(std::span(temp_data.data(), temp_data.size())));
     zk_filter_buffer.add(temp_data.data(), temp_data.length());
   }
 

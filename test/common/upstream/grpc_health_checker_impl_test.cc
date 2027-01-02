@@ -1,6 +1,7 @@
 #include <chrono>
 #include <memory>
 #include <ostream>
+#include <span>
 #include <string>
 
 #include "envoy/config/core/v3/base.pb.h"
@@ -139,7 +140,7 @@ public:
       response.set_status(grpc::health::v1::HealthCheckResponse::SERVING);
       const auto data = Grpc::Common::serializeToGrpcFrame(response);
       std::vector<uint8_t> buffer_vector = std::vector<uint8_t>(data->length(), 0);
-      data->copyOut(0, data->length(), &buffer_vector[0]);
+      data->copyOut(0, std::as_writable_bytes(std::span(buffer_vector)));
       // Invalid frame here
       for (size_t i = 0; i < 6; i++) {
         buffer_vector.push_back(48); // Represents ASCII Character of 0
@@ -170,7 +171,7 @@ public:
       response.set_status(status);
       const auto data = Grpc::Common::serializeToGrpcFrame(response);
       auto ret = std::vector<uint8_t>(data->length(), 0);
-      data->copyOut(0, data->length(), &ret[0]);
+      data->copyOut(0, std::as_writable_bytes(std::span(ret)));
       return ret;
     }
 

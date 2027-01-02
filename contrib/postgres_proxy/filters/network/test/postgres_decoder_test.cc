@@ -1,7 +1,9 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <optional>
+#include <span>
 
 #include "contrib/postgres_proxy/filters/network/source/postgres_decoder.h"
 #include "contrib/postgres_proxy/filters/network/test/postgres_test_utils.h"
@@ -803,7 +805,7 @@ public:
   MOCK_METHOD(void, add, (const Instance&), (override));
   MOCK_METHOD(void, prepend, (absl::string_view), (override));
   MOCK_METHOD(void, prepend, (Instance&), (override));
-  MOCK_METHOD(void, copyOut, (size_t, uint64_t, void*), (const, override));
+  MOCK_METHOD(void, copyOut, (size_t, std::span<std::byte>), (const, override));
   MOCK_METHOD(uint64_t, copyOutToSlices,
               (uint64_t size, Buffer::RawSlice* slices, uint64_t num_slice), (const, override));
   MOCK_METHOD(void, drain, (uint64_t), (override));
@@ -845,20 +847,21 @@ TEST_F(PostgresProxyDecoderTest, Linearize) {
   // The decoder will first ask for 1-byte message type
   // Then for length and finally for message body.
   EXPECT_CALL(fake_buf, copyOut)
-      .WillOnce([](size_t start, uint64_t size, void* data) {
+      .WillOnce([](size_t start, std::span<std::byte> destination) {
         ASSERT_THAT(start, 0);
-        ASSERT_THAT(size, 1);
-        *(static_cast<char*>(data)) = 'Q';
+        ASSERT_THAT(destination.size(), 1);
+        destination[0] = static_cast<std::byte>(static_cast<uint8_t>('Q'));
       })
-      .WillOnce([](size_t start, uint64_t size, void* data) {
+      .WillOnce([](size_t start, std::span<std::byte> destination) {
         ASSERT_THAT(start, 1);
-        ASSERT_THAT(size, 4);
-        *(static_cast<uint32_t*>(data)) = htonl(9);
+        ASSERT_THAT(destination.size(), 4);
+        const uint32_t value = htonl(9);
+        memcpy(destination.data(), &value, destination.size());
       })
-      .WillRepeatedly([=](size_t start, uint64_t size, void* data) {
+      .WillRepeatedly([=](size_t start, std::span<std::byte> destination) {
         ASSERT_THAT(start, 0);
-        ASSERT_THAT(size, 5);
-        memcpy(data, body, 5);
+        ASSERT_THAT(destination.size(), 5);
+        memcpy(destination.data(), body, destination.size());
       });
 
   // It should call "Buffer::linearize".
@@ -873,15 +876,16 @@ TEST_F(PostgresProxyDecoderTest, Linearize) {
   EXPECT_CALL(fake_buf, length).WillRepeatedly(testing::Return(5));
   // The decoder will first ask for 1-byte message type and next for length.
   EXPECT_CALL(fake_buf, copyOut)
-      .WillOnce([](size_t start, uint64_t size, void* data) {
+      .WillOnce([](size_t start, std::span<std::byte> destination) {
         ASSERT_THAT(start, 0);
-        ASSERT_THAT(size, 1);
-        *(static_cast<char*>(data)) = '2';
+        ASSERT_THAT(destination.size(), 1);
+        destination[0] = static_cast<std::byte>(static_cast<uint8_t>('2'));
       })
-      .WillOnce([](size_t start, uint64_t size, void* data) {
+      .WillOnce([](size_t start, std::span<std::byte> destination) {
         ASSERT_THAT(start, 1);
-        ASSERT_THAT(size, 4);
-        *(static_cast<uint32_t*>(data)) = htonl(4);
+        ASSERT_THAT(destination.size(), 4);
+        const uint32_t value = htonl(4);
+        memcpy(destination.data(), &value, destination.size());
       });
 
   // Make sure that decoder does not call linearize.

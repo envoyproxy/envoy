@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <cstring>
 #include <ctime>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -134,7 +136,8 @@ WasmResult Buffer::copyTo(WasmBase* wasm, size_t start, size_t length, uint64_t 
     if (!p) {
       return WasmResult::InvalidMemoryAccess;
     }
-    const_buffer_instance_->copyOut(start, length, p);
+    const_buffer_instance_->copyOut(start,
+                                    std::span<std::byte>(static_cast<std::byte*>(p), length));
     if (!wasm->wasm_vm()->setWord(ptr_ptr, Word(pointer))) {
       return WasmResult::InvalidMemoryAccess;
     }

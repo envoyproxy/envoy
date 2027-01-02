@@ -1,5 +1,7 @@
 #include "source/extensions/filters/network/thrift_proxy/auto_transport_impl.h"
 
+#include <span>
+
 #include "envoy/common/exception.h"
 
 #include "source/common/common/assert.h"
@@ -50,7 +52,7 @@ bool AutoTransportImpl::decodeFrameStart(Buffer::Instance& buffer, MessageMetada
 
     if (transport_ == nullptr) {
       uint8_t start[9] = {0};
-      buffer.copyOut(0, 8, start);
+      buffer.copyOut(0, std::as_writable_bytes(std::span(start)).first(8));
 
       throw EnvoyException(fmt::format("unknown thrift auto transport frame start "
                                        "{:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x} {:02x}",

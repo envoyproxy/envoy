@@ -1,5 +1,7 @@
 #include "contrib/mysql_proxy/filters/network/source/mysql_utils.h"
 
+#include <span>
+
 #include "envoy/common/exception.h"
 
 #include "source/common/buffer/buffer_impl.h"
@@ -225,7 +227,7 @@ DecodeStatus BufferHelper::readSecureBytes(Buffer::Instance& buffer, size_t len,
   out = std::make_unique<SecureBytes>(len);
 
   // Copy data into secure memory, then zero the source buffer slices.
-  buffer.copyOut(0, len, out->data());
+  buffer.copyOut(0, std::as_writable_bytes(std::span(out->data(), out->size())));
 
   uint64_t zeroed = 0;
   for (const auto& slice : buffer.getRawSlices()) {
