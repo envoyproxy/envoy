@@ -192,6 +192,23 @@ TEST_F(ThriftClientImplTest, Error) {
   client_->close();
 }
 
+// A response that is not Thrift closes the connection, which fails the health check.
+TEST_F(ThriftClientImplTest, InvalidResponse) {
+  InSequence s;
+
+  setup();
+
+  EXPECT_CALL(*connection_, write(_, _));
+  EXPECT_TRUE(client_->sendRequest());
+
+  EXPECT_CALL(client_callback_, onResponseResult(_)).Times(0);
+  EXPECT_CALL(*connection_, close(Network::ConnectionCloseType::Abort));
+  EXPECT_CALL(client_callback_, onEvent(Network::ConnectionEvent::LocalClose));
+
+  Buffer::OwnedImpl invalid_response("HTTP/1.1 400 Bad Request\r\n\r\n");
+  read_filter_->onData(invalid_response, false);
+}
+
 TEST_F(ThriftClientImplTest, SuccessWithMaxSeqId) {
   InSequence s;
 

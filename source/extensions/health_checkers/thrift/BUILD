@@ -26,6 +26,7 @@ envoy_cc_library(
     hdrs = ["client_impl.h"],
     deps = [
         ":client_interface",
+        "//source/common/common:thread_lib",
         "//source/common/network:filter_lib",
         "//source/extensions/filters/network/thrift_proxy:config",
         "//source/extensions/filters/network/thrift_proxy:passthrough_decoder_event_handler_lib",
