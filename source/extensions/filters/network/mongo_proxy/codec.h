@@ -42,6 +42,9 @@ public:
 
   // Define some constants used in mongo messages encoding
   constexpr static uint32_t MessageHeaderSize = 16;
+
+  // The largest message a MongoDB server accepts (maxMessageSizeBytes).
+  constexpr static uint32_t MaxMessageSize = 48000000;
   constexpr static uint32_t Int32Length = 4;
   constexpr static uint32_t Int64Length = 8;
   constexpr static uint32_t StringPaddingLength = 1;

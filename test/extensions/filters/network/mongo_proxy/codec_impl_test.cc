@@ -11,6 +11,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 
+using testing::_;
 using testing::Eq;
 using testing::NiceMock;
 using testing::Pointee;
@@ -322,6 +323,40 @@ TEST_F(MongoCodecImplTest, InvalidMessage) {
   Bson::BufferHelper::writeInt32(output_, 1);  // Response to
   Bson::BufferHelper::writeInt32(output_, 2);  // Invalid op
   EXPECT_THROW(decoder_.onData(output_), EnvoyException);
+}
+
+TEST_F(MongoCodecImplTest, InvalidMessageLength) {
+  for (const int32_t length : {-1, 0, 15, 48000001}) {
+    Bson::BufferHelper::writeInt32(output_, length);
+    EXPECT_THROW(decoder_.onData(output_), EnvoyException);
+    output_.drain(output_.length());
+  }
+
+  // The largest message is valid, the decoder waits for the rest of it.
+  Bson::BufferHelper::writeInt32(output_, 48000000);
+  decoder_.onData(output_);
+  EXPECT_EQ(4U, output_.length());
+}
+
+// A document must not extend past the end of its message, even if there is another message in the
+// buffer.
+TEST_F(MongoCodecImplTest, DocumentLongerThanMessage) {
+  InsertMessageImpl insert(15, 16);
+  insert.flags(0x8);
+  insert.fullCollectionName("test");
+  insert.documents().push_back(Bson::DocumentImpl::create()->addString("hello", "world"));
+  encoder_.encodeInsert(insert);
+
+  // Make the message 1 byte shorter than its content and add another message after it.
+  const int32_t length = Bson::BufferHelper::removeInt32(output_);
+  Buffer::OwnedImpl data;
+  Bson::BufferHelper::writeInt32(data, length - 1);
+  data.move(output_);
+  encoder_.encodeInsert(insert);
+  data.move(output_);
+
+  EXPECT_CALL(callbacks_, decodeInsert_(_)).Times(0);
+  EXPECT_THROW(decoder_.onData(data), EnvoyException);
 }
 
 TEST_F(MongoCodecImplTest, QueryToStringWithEscape) {

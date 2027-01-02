@@ -187,6 +187,8 @@ areas:
     title: mcp_transcoder
   memory:
     title: memory
+  mongo_proxy:
+    title: mongo_proxy
   mysql_proxy:
     title: mysql_proxy
 
